@@ -25,7 +25,7 @@ import pytest
 
 import quadrat
 from quadrat import tables
-from tests import PROJECT_ROOT, load_build_hook, run_child
+from tests import PROJECT_ROOT, builders, load_build_hook, run_child
 
 # What the ``pileup`` extra installs, by import name, against what the
 # base install carries but still declines to import at package import
@@ -36,17 +36,19 @@ from tests import PROJECT_ROOT, load_build_hook, run_child
 EXTRA_MODULES = ("polars_bio", "giql")
 
 
-DEFERRED_MODULES = ("polars", "pyfaidx")
+DEFERRED_MODULES = ("polars", "pyfaidx", "figwig")
 
 
 PILEUP_MODULES = EXTRA_MODULES + DEFERRED_MODULES
 
 
 # A public call that reaches each deferred module's first import, for a
-# child interpreter in which that module will not import. Two calls
-# rather than one, because no single entry point reaches all four:
-# grouping needs polars, polars-bio and giql, and a sequence read is
-# the one that opens a reference.
+# child interpreter in which that module will not import. Several calls
+# rather than one, because no single entry point reaches them all:
+# grouping needs polars, polars-bio and giql, a sequence read is the
+# one that opens a reference, and opening a bigWig that holds data is
+# the one that needs figwig. ``BIGWIG`` is such a file, which the test
+# writes and names in the child.
 REACHES = {
     "polars": "tables.track_contigs(42)",
     "polars_bio": (
@@ -55,6 +57,7 @@ REACHES = {
         "[polars.DataFrame({'chrom': ['chr1'], 'pos': [1], 'value': [1.0]})])"
     ),
     "pyfaidx": "stores.SequenceStore('absent.fa').window('chr1', 0, 4)",
+    "figwig": "stores.open_track(BIGWIG)",
 }
 REACHES["giql"] = REACHES["polars_bio"]
 
@@ -288,7 +291,9 @@ class TestDistribution:
 
     @pytest.mark.packaging
     @pytest.mark.parametrize("name", PILEUP_MODULES)
-    def test_deferred_import_should_name_the_extra_only_for_an_extra_module(self, name):
+    def test_deferred_import_should_name_the_extra_only_for_an_extra_module(
+        self, name, tmp_path
+    ):
         """Test the remedy a deferred import reports a missing module with.
 
         Given:
@@ -313,15 +318,19 @@ class TestDistribution:
             if other != name and REACHES[name] == REACHES.get(other):
                 pytest.importorskip(other)
         extra, _ = declared_partition()
+        bigwig = builders.write_bigwig(
+            tmp_path / "s.bw", {"chr1": 100}, [("chr1", 5, 1.0)]
+        )
         program = (
             "import sys\n"
+            "BIGWIG = {!r}\n"
             "sys.modules[{!r}] = None\n"
             "from quadrat import cache, stores, tables\n"
             "polars = None if {!r} == 'polars' else __import__('polars')\n"
             "try:\n"
             "    {}\n"
             "except ImportError as error:\n"
-            "    print(error)\n".format(name, name, REACHES[name])
+            "    print(error)\n".format(bigwig, name, name, REACHES[name])
         )
 
         # Act
@@ -358,6 +367,45 @@ class TestDistribution:
         # Arrange
         pytest.importorskip(name)
         program = "import sys, quadrat\nprint({!r} in sys.modules)\n".format(name)
+
+        # Act
+        result = run_child(
+            [sys.executable, "-c", program], "the child interpreter failed"
+        )
+
+        # Assert
+        assert result.stdout.strip() == "False"
+
+    @pytest.mark.packaging
+    def test_quadrat_cache_should_read_tracks_with_figwig_unimportable(self, tmp_path):
+        """Test that reading tables of counts never reaches for the bigWig reader.
+
+        Given:
+            A Parquet table of counts, and a fresh interpreter in which
+            figwig will not import.
+        When:
+            The table is grouped and totalled over a window.
+        Then:
+            Nothing should be raised, so a build from tracks alone never
+            needs figwig.
+        """
+
+        # Arrange
+        pytest.importorskip("polars_bio")
+        track = builders.write_flat_track(
+            str(tmp_path / "s.parquet"), [("chr1", 10, 1.0)]
+        )
+        program = (
+            "import sys\n"
+            "sys.modules['figwig'] = None\n"
+            "import polars\n"
+            "from quadrat import cache\n"
+            "windows = polars.DataFrame({{'chrom': ['chr1'], 'sig_start': [0],"
+            " 'sig_end': [20]}})\n"
+            "cache.group_track(windows, [{track!r}])\n"
+            "cache.window_group_sums(windows, [{track!r}], [1])\n"
+            "print('figwig' in sys.modules and sys.modules['figwig'] is not None)\n"
+        ).format(track=track)
 
         # Act
         result = run_child(

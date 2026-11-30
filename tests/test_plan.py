@@ -15,8 +15,10 @@ the planner reports when there is no work to do, which is the floor by
 construction.
 
 This module needs none of the ``pileup`` extra: `quadrat.pileup.plan`
-is a leaf whose only import is `os`, so unlike the file these came from
-it runs on a base install.
+is a leaf whose only import from the package is
+`quadrat._engine.n_cpus`, so unlike the file these came from it runs
+on a base install. The core count a budget is computed for is the one
+each test pins through ``machine``, a literal the test chose.
 """
 
 import math
@@ -697,9 +699,7 @@ def test_plan_pileup_should_admit_fewer_workers_when_the_input_is_larger(machine
     # machine. The bound that binds here is the one the single-multiple
     # model had no way to express.
     assert small < 32
-    assert small * plan.PEAK_BYTES_PER_WORKER <= budget(
-        plan, 64 * 1024**3, plan.n_cpus()
-    )
+    assert small * plan.PEAK_BYTES_PER_WORKER <= budget(plan, 64 * 1024**3, 64)
 
 
 def test_plan_pileup_should_bound_the_fan_out_conservatively_when_no_size_is_given(
@@ -770,15 +770,15 @@ def test_plan_pileup_should_admit_fewer_workers_when_the_machine_has_more_cores(
     machine(16, ram)
     few_cores, small_budget = (
         plan.plan_pileup(16, job)[0],
-        budget(plan, ram, plan.n_cpus()),
+        budget(plan, ram, 16),
     )
     machine(64, ram)
     many_cores, mid_budget = (
         plan.plan_pileup(16, job)[0],
-        budget(plan, ram, plan.n_cpus()),
+        budget(plan, ram, 64),
     )
     machine(256, ram)
-    large_budget = budget(plan, ram, plan.n_cpus())
+    large_budget = budget(plan, ram, 256)
 
     # Assert
     assert many_cores < few_cores
@@ -811,7 +811,7 @@ def test_memory_budget_should_keep_room_for_a_worker_when_the_cores_outweigh_it(
     machine(4096, 8 * 1024**3)
 
     # Act
-    allowance = budget(plan, 8 * 1024**3, plan.n_cpus())
+    allowance = budget(plan, 8 * 1024**3, 4096)
 
     # Assert
     assert allowance > plan.PEAK_BYTES_PER_WORKER
@@ -849,7 +849,7 @@ def test_plan_pileup_should_split_the_genome_when_a_memory_cap_meets_many_cores(
     assert plan_for_one.contig_groups > 1
     assert plan_for_one.workers * plan.projected_peak(
         3_900_000_000, plan_for_one.contig_groups
-    ) <= budget(plan, 8 * 1024**3, plan.n_cpus())
+    ) <= budget(plan, 8 * 1024**3, 64)
 
 
 def test_plan_pileup_should_keep_one_batch_when_splitting_buys_a_marginal_gain(machine):
@@ -871,7 +871,7 @@ def test_plan_pileup_should_keep_one_batch_when_splitting_buys_a_marginal_gain(m
     # Arrange
     machine(64, 64 * 1024**3)
     size = 256 * 1024**2
-    free = budget(plan, 64 * 1024**3, plan.n_cpus())
+    free = budget(plan, 64 * 1024**3, 64)
 
     # Act
     workers, groups = plan.plan_pileup(32, size)
@@ -909,7 +909,7 @@ def test_plan_pileup_should_spend_batches_when_they_buy_the_required_gain(machin
     big, big_groups = plan.plan_pileup(32, size)
 
     # Assert
-    whole = budget(plan, 64 * 1024**3, plan.n_cpus()) // plan.projected_peak(size, 1)
+    whole = budget(plan, 64 * 1024**3, 64) // plan.projected_peak(size, 1)
     assert big_groups > 1
     assert big >= whole * plan.CONTIG_GROUP_GAIN
 
@@ -969,7 +969,7 @@ def test_plan_pileup_should_spend_batches_until_one_worker_fits_the_budget(machi
     # Arrange
     machine(32, 16 * 1024**3)
     size = 4 * 1024**3
-    free = budget(plan, 16 * 1024**3, plan.n_cpus())
+    free = budget(plan, 16 * 1024**3, 32)
     floor = plan.group_floor(size)
     assert plan.projected_peak(size, floor) > free
 
@@ -1004,8 +1004,7 @@ def test_memory_floor_should_report_the_count_and_whether_it_fits(machine):
     assert floor.groups == min(
         groups
         for groups in range(1, plan.MAX_CONTIG_GROUPS + 1)
-        if 2 * plan.projected_peak(4 * 1024**3, groups)
-        <= budget(plan, 64 * 1024**3, plan.n_cpus())
+        if 2 * plan.projected_peak(4 * 1024**3, groups) <= budget(plan, 64 * 1024**3, 8)
     )
 
 
@@ -1084,9 +1083,7 @@ def test_memory_floor_should_solve_against_a_budget_it_is_handed(machine, mocker
     )
 
     # Act
-    floor = plan.memory_floor(
-        4 * 1024**3, 2, budget=budget(plan, 64 * 1024**3, plan.n_cpus())
-    )
+    floor = plan.memory_floor(4 * 1024**3, 2, budget=budget(plan, 64 * 1024**3, 8))
 
     # Assert
     assert floor == plan.MemoryFloor(1, True)
@@ -1115,7 +1112,7 @@ def test_memory_floor_should_solve_a_record_weight_of_two_as_twice_the_bytes(
 
     # Arrange
     machine(16, 64 * 1024**3)
-    held = budget(plan, 64 * 1024**3, plan.n_cpus())
+    held = budget(plan, 64 * 1024**3, 16)
     doubled = None if input_bytes is None else 2 * input_bytes
 
     # Act
@@ -1147,7 +1144,7 @@ def test_memory_floor_should_project_a_fractional_record_weight_as_given_when_me
 
     # Arrange
     machine(16, 64 * 1024**3)
-    held = budget(plan, 64 * 1024**3, plan.n_cpus())
+    held = budget(plan, 64 * 1024**3, 16)
     size = 3 * 1024**3
 
     # Act
@@ -1234,7 +1231,7 @@ def test_plan_pileup_should_solve_against_a_budget_it_is_handed(machine, mocker)
 
     # Arrange
     machine(8, 64 * 1024**3)
-    free = budget(plan, 64 * 1024**3, plan.n_cpus())
+    free = budget(plan, 64 * 1024**3, 8)
     expected = plan.plan_pileup(4, 4 * 1024**3)
     mocker.patch.object(
         plan, "memory_budget", side_effect=AssertionError("budget re-read")
@@ -1271,7 +1268,7 @@ def test_plan_pileup_should_take_the_lowest_peak_when_no_batch_count_fits(machin
     # Arrange
     machine(8, 8 * 1024**3)
     size = 32 * 1024**3
-    free = budget(plan, 8 * 1024**3, plan.n_cpus())
+    free = budget(plan, 8 * 1024**3, 8)
     assert all(
         plan.projected_peak(size, groups) > free
         for groups in range(1, plan.MAX_CONTIG_GROUPS + 1)

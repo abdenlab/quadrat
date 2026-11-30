@@ -6,14 +6,16 @@ it, so one builder serves every fixture that needs that shape of input
 rather than each fixture carrying its own copy.
 
 `pysam` and `polars` are imported under a guard, so this module
-imports without either.
+imports without either. figwig, a base dependency, is not.
 """
 
 import gzip
 import json
 import os
 import random
+import struct
 
+import figwig
 import numpy
 
 try:
@@ -313,6 +315,343 @@ def write_track(path, rows, *, parameters=None, signal="counts", scale=None):
     ) as writer:
         writer.write(track_rows_frame(rows))
     return str(path)
+
+
+def write_bigwig(path, chrom_sizes, rows, *, missing=0.0):
+    """Write ``(chrom, start, end, value)`` intervals as one bigWig, and return the path.
+
+    The bigWig equivalent of `write_track`, written through figwig, the
+    writer ``cherimoya pipeline`` converts alignments with, so a bigWig
+    the suite builds is the artifact a caller arrives with. A row of
+    three fields, ``(chrom, pos, value)``, is one base, so the rows a
+    track is written from write the bigWig holding the same values.
+
+    Every contig in ``chrom_sizes`` is named in the file's chromosome
+    tree, whether or not a row is on it. Rows need not be sorted; they
+    are put in the tree's order here, which the writer requires.
+
+    ``missing`` reaches the writer, which leaves out an interval whose
+    value equals it. At the default of zero an interval of zero, or of
+    ``-0.0``, is not written; at NaN both are.
+    """
+
+    order = {chrom: index for index, chrom in enumerate(chrom_sizes)}
+    spans = sorted(
+        (
+            (str(row[0]), int(row[1]), int(row[1]) + 1, float(row[2]))
+            if len(row) == 3
+            else (str(row[0]), int(row[1]), int(row[2]), float(row[3]))
+            for row in rows
+        ),
+        key=lambda span: (order[span[0]], span[1]),
+    )
+    figwig.write_bigwig(
+        str(path),
+        dict(chrom_sizes),
+        numpy.array([span[0] for span in spans], dtype=str),
+        numpy.array([span[1] for span in spans], dtype=numpy.int64),
+        numpy.array([span[3] for span in spans], dtype=numpy.float32),
+        ends=numpy.array([span[2] for span in spans], dtype=numpy.int64),
+        missing=missing,
+    )
+    return str(path)
+
+
+def write_bigwigs(root, chrom_sizes, row_sets):
+    """Write each of ``row_sets`` as a bigWig ``t<n>.bw`` under ``root``, and return their paths.
+
+    The bigWig counterpart of the ``tracks`` a corpus carries: one file
+    per channel, in channel order.
+    """
+
+    return [
+        write_bigwig(os.path.join(str(root), "t{}.bw".format(index)), chrom_sizes, rows)
+        for index, rows in enumerate(row_sets)
+    ]
+
+
+def interval_bases(rows):
+    """Return ``(chrom, start, end, value)`` intervals as one ``(chrom, pos, value)`` row a base.
+
+    What a bigWig written by `write_bigwig` from ``rows`` reads as,
+    base by base, in the shape `write_track` takes, so a track and a
+    bigWig holding the same values can be compared through every
+    reader. A three-field row is already one base and passes through.
+    Values are rounded to ``float32``, which is what a bigWig stores.
+    """
+
+    out = []
+    for row in rows:
+        if len(row) == 3:
+            out.append((row[0], int(row[1]), float(numpy.float32(row[2]))))
+            continue
+        chrom, start, end, value = row
+        out.extend(
+            (chrom, pos, float(numpy.float32(value))) for pos in range(start, end)
+        )
+    return out
+
+
+def write_bigwig_and_track(root, chrom_sizes, rows):
+    """Write ``rows`` as a bigWig and as the counts track of the same values, and return both.
+
+    The pair every comparison of the two kinds is made over: the bigWig
+    from `write_bigwig` and the track from `interval_bases` of the same
+    rows, ``s.bw`` and ``s.track.parquet`` under ``root``.
+    """
+
+    return (
+        write_bigwig(os.path.join(str(root), "s.bw"), chrom_sizes, rows),
+        write_track(os.path.join(str(root), "s.track.parquet"), interval_bases(rows)),
+    )
+
+
+def bigwig_layout(path):
+    """Return where a bigWig's two trees are, and its chromosome tree's key size.
+
+    A `dict` of offsets read from the header, which records the
+    chromosome tree's at byte 8 and the data index's at byte 24:
+    ``chrom_tree`` and ``index_tree``, the trees' own headers, 32 and 48
+    bytes long; ``chroms`` and ``index``, their root nodes just past
+    them; and ``key_size``, the chromosome tree's, from byte 8 of its
+    header.
+    """
+
+    with open(path, "rb") as handle:
+        header = handle.read(32)
+        chrom_tree = int.from_bytes(header[8:16], "little")
+        index_tree = int.from_bytes(header[24:32], "little")
+        handle.seek(chrom_tree + 8)
+        key_size = int.from_bytes(handle.read(4), "little")
+    return {
+        "chrom_tree": chrom_tree,
+        "chroms": chrom_tree + 32,
+        "index_tree": index_tree,
+        "index": index_tree + 48,
+        "key_size": key_size,
+    }
+
+
+def bigwig_root_is_leaf(path, tree):
+    """Return whether the root node of one of a bigWig's trees is a leaf.
+
+    ``tree`` is ``"chroms"`` or ``"index"``, as `bigwig_layout` names
+    them. The first byte of a node says which it is.
+    """
+
+    with open(path, "rb") as handle:
+        handle.seek(bigwig_layout(path)[tree])
+        return handle.read(1) == b"\x01"
+
+
+def cut_bigwig_before_index(path):
+    """Cut a bigWig short where its data index begins, and return the path.
+
+    The file keeps its header and chromosome tree and loses the index
+    and everything after it.
+    """
+
+    index_tree = bigwig_layout(path)["index_tree"]
+    with open(path, "rb") as handle:
+        data = handle.read()
+    with open(path, "wb") as handle:
+        handle.write(data[:index_tree])
+    return path
+
+
+def loop_bigwig_tree(path, tree):
+    """Rewrite one of a bigWig's trees so its root is an inner node whose one child is itself.
+
+    ``tree`` is ``"chroms"`` or ``"index"``. The node written is no
+    longer than the root it replaces, so nothing else in the file moves;
+    a reader that does not remember the nodes it has walked never ends.
+    Returns ``path``.
+    """
+
+    layout = bigwig_layout(path)
+    if tree == "index":
+        node = struct.pack("<BBHIIIIQ", 0, 0, 1, 0, 0, 0, 1, layout["index"])
+    else:
+        node = (
+            struct.pack("<BBH", 0, 0, 1)
+            + bytes(layout["key_size"])
+            + struct.pack("<Q", layout["chroms"])
+        )
+    with open(path, "r+b") as handle:
+        handle.seek(layout[tree])
+        handle.write(node)
+    return path
+
+
+def nest_bigwig_chrom_tree(path):
+    """Move a bigWig's chromosome-tree root to the end of the file, below a new inner root.
+
+    The tree then has two levels, as a file naming more contigs than
+    one node holds does, and names the same contigs. Returns ``path``.
+    """
+
+    layout = bigwig_layout(path)
+    chroms, key_size = layout["chroms"], layout["key_size"]
+    with open(path, "r+b") as handle:
+        handle.seek(chroms)
+        is_leaf, _, count = struct.unpack("<BBH", handle.read(4))
+        leaf = struct.pack("<BBH", is_leaf, 0, count) + handle.read(
+            count * (key_size + 8)
+        )
+        moved = handle.seek(0, os.SEEK_END)
+        handle.write(leaf)
+        handle.seek(chroms)
+        handle.write(
+            struct.pack("<BBH", 0, 0, 1)
+            + leaf[4 : 4 + key_size]
+            + struct.pack("<Q", moved)
+        )
+    return path
+
+
+def span_bigwig_leaf(path):
+    """Rewrite the first leaf item of a bigWig's data index so its block spans two contigs.
+
+    The index's root must be a leaf, as it is for a small file. figwig
+    refuses such a block. Returns ``path``.
+    """
+
+    index = bigwig_layout(path)["index"]
+    with open(path, "r+b") as handle:
+        handle.seek(index + 4)
+        first = int.from_bytes(handle.read(4), "little")
+        handle.seek(index + 4 + 8)
+        handle.write((first + 1).to_bytes(4, "little"))
+    return path
+
+
+def swap_bigwig_leaves(path):
+    """Swap the first two leaf items of a bigWig's data index, so its blocks are out of order.
+
+    The index's root must be a leaf of at least two items, as it is for
+    a small file holding data on two contigs. figwig refuses such an
+    index. Returns ``path``.
+    """
+
+    index = bigwig_layout(path)["index"]
+    with open(path, "r+b") as handle:
+        handle.seek(index + 4)
+        items = handle.read(64)
+        handle.seek(index + 4)
+        handle.write(items[32:] + items[:32])
+    return path
+
+
+def set_bigwig_leaf_field(path, offset, size, value):
+    """Overwrite one field of a leaf item of a bigWig's data index, and return the path.
+
+    ``offset`` is the field's byte offset from the first item's start:
+    within an item of 32 bytes, first contig id 0, start 4, last contig
+    id 8, end 12, block offset 16, block size 24, and the second item's
+    fields 32 further. ``size`` is the field's width in bytes and
+    ``value`` what it is set to. The index's root must be a leaf, as it
+    is for a small file.
+    """
+
+    index = bigwig_layout(path)["index"]
+    with open(path, "r+b") as handle:
+        handle.seek(index + 4 + offset)
+        handle.write(value.to_bytes(size, "little"))
+    return path
+
+
+def clear_bigwig_magic(path, tree):
+    """Zero the magic number of one of a bigWig's trees, and return the path.
+
+    ``tree`` is ``"chroms"`` or ``"index"``; the magic is the first four
+    bytes of the tree's header, so a reader looking for the tree where
+    the file's header says it is finds none.
+    """
+
+    layout = bigwig_layout(path)
+    with open(path, "r+b") as handle:
+        handle.seek(layout["chrom_tree" if tree == "chroms" else "index_tree"])
+        handle.write(bytes(4))
+    return path
+
+
+def zero_bigwig_block(path):
+    """Overwrite the first data block a bigWig's index points to with zeros, and return the path.
+
+    The index is untouched, so the file opens as it did; the block no
+    longer decompresses, so the first read of it fails. The index's
+    root must be a leaf, as it is for a small file.
+    """
+
+    index = bigwig_layout(path)["index"]
+    with open(path, "r+b") as handle:
+        handle.seek(index + 4 + 16)
+        offset = int.from_bytes(handle.read(8), "little")
+        size = int.from_bytes(handle.read(8), "little")
+        handle.seek(offset)
+        handle.write(bytes(size))
+    return path
+
+
+def move_bigwig_block_past_end(path):
+    """Point the first leaf item of a bigWig's data index past the end of the file.
+
+    The index's root must be a leaf, as it is for a small file. figwig
+    refuses such a block. Returns ``path``.
+    """
+
+    index = bigwig_layout(path)["index"]
+    with open(path, "r+b") as handle:
+        size = handle.seek(0, os.SEEK_END)
+        handle.seek(index + 4 + 16)
+        handle.write(size.to_bytes(8, "little"))
+    return path
+
+
+def corrupt_bigwig_chrom_tree(path, key_size=None, value_size=None, count=None):
+    """Rewrite a bigWig chromosome tree's key size, value size or root item count.
+
+    Each given field replaces the one in the file and nothing else
+    moves: the sizes are bytes 8 and 12 of the tree's header and the
+    count bytes 2 and 3 of its root. Returns ``path``.
+    """
+
+    layout = bigwig_layout(path)
+    with open(path, "r+b") as handle:
+        for at, value, size in (
+            (layout["chrom_tree"] + 8, key_size, 4),
+            (layout["chrom_tree"] + 12, value_size, 4),
+            (layout["chroms"] + 2, count, 2),
+        ):
+            if value is not None:
+                handle.seek(at)
+                handle.write(value.to_bytes(size, "little"))
+    return path
+
+
+def overlap_bigwig_index(path):
+    """Give a bigWig a new data index of two leaves that overlap, each about 2 MB, and return the path.
+
+    The index is appended to the file and the header pointed at it: an
+    inner root whose two children start 4 bytes apart in a run of
+    ``01 00 FF FF``, so each child reads as a leaf of 65,535 items and
+    the two together hold about twice the file. Real nodes never
+    overlap, so no real file holds more node bytes than it has.
+    """
+
+    with open(path, "r+b") as handle:
+        end = handle.seek(0, os.SEEK_END)
+        region = end + 48 + 4 + 2 * 24
+        handle.write(
+            struct.pack("<IIQIIIIQII", 0x2468ACE0, 256, 0, 0, 0, 0, 0, 0, 0, 0)
+            + struct.pack("<BBH", 0, 0, 2)
+            + struct.pack("<IIIIQ", 0, 0, 0, 0, region)
+            + struct.pack("<IIIIQ", 0, 0, 0, 0, region + 4)
+            + b"\x01\x00\xff\xff" * (65535 * 8 + 2)
+        )
+        handle.seek(24)
+        handle.write(end.to_bytes(8, "little"))
+    return path
 
 
 def relabel_track(path, **fields):

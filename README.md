@@ -15,7 +15,7 @@ Under construction. The data path is being extracted from [cherimoya](https://gi
 Nothing is published yet. Once the data path lands, the two installs will be:
 
 ```bash
-pip install quadrat            # verify and inspect tracks
+pip install quadrat            # verify and inspect tracks, and train from bigWigs
 pip install "quadrat[pileup]"  # also build them from alignments
 ```
 
@@ -24,6 +24,8 @@ The `pileup` extra is the engine: [polars-bio](https://github.com/biodatageeks/p
 The base install is for a track that already exists: it verifies one, lists the contigs it holds, and reads the record it was written with. That is enough to inspect a corpus someone else piled up, and it is the install `quadrat`'s package docstring states the import guarantee about.
 
 The extra resolves with `uv` and not yet with pip, because one of its dependencies is pinned to a git revision that only `uv` reads — the comment on `[tool.uv.sources]` in `pyproject.toml` says why and when that changes.
+
+A bigWig is the other form a track takes. Wherever the loader, `extract_loci` or `TrackStore` takes a track, it takes a bigWig, told by its first bytes rather than its name and read through [figwig](https://pypi.org/project/figwig/), which the base install brings, only over the windows it needs. Signal converted elsewhere, by `figwig bam2bw` or downloaded from ENCODE, trains without a pileup, and its values reach a batch byte for byte as tangermeme's `extract_loci` reads them. Training from bigWigs alone needs only the base install, given a reference that is indexed or can be; `group_track`, `load_windows` and `extract_loci` state when the `pileup` extra is needed.
 
 ## Development
 

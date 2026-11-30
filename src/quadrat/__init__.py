@@ -21,15 +21,17 @@ The vocabulary used throughout:
     One measured track.
 
 ``track``
-    The intermediate representation: a per-contig, position-sorted
-    Parquet table of ``(position, value)`` pairs for one channel,
-    written once by the pileup and read many times by the loader.
+    One channel's per-base signal, in either of two forms. A table is
+    the intermediate representation: a per-contig, position-sorted
+    Parquet table of ``(position, value)`` pairs, written once by the
+    pileup and read many times by the loader. Which records count and
+    what each contributes (e.g., a 5' end for ATAC or DNase, a fragment
+    midpoint for ChIP, a 3' end for 3' RNA-seq, or coverage over the
+    span) is the caller's choice through an `Aggregate` rather than
+    this package's. The format carries no assay, only what its values
+    mean.
 
-    Which records count and what each contributes (e.g., a 5' end
-    for ATAC or DNase, a fragment midpoint for ChIP, a 3' end for 3'
-    RNA-seq, or coverage over the span) is the caller's choice through
-    an `Aggregate` rather than this package's. The format carries no
-    assay, only what its values mean.
+    A bigWig is the other form, written elsewhere and read by window.
 
 ``draw``
     One ``(locus, jitter offset, strand)`` triple the sampler emits, so
@@ -47,9 +49,10 @@ time, so a caller who only reads tracks by coordinate pays for none of
 it. The extra is the engine, which reads alignments through polars-bio
 and transpiles interval joins with giql, and it is loaded on first use.
 Anything that joins intervals through it needs it, e.g., building
-tracks from alignments, grouping a track's rows by window, or joining
-windows against exclusion lists; reading a track or a reference by
-coordinate does not.
+tracks from alignments, grouping a table of counts by window, or
+joining windows against exclusion lists; reading a track or a
+reference by coordinate does not. `quadrat.cache.group_track` states
+when reading tracks needs it.
 
 Three kinds of signal are declined rather than unbuilt. Splice
 junctions and contact maps are not tracks: a junction is a ``(donor,

@@ -275,9 +275,10 @@ def build_training_loader(
     ``sampler`` is the `quadrat.sampling.PeakNegativeMixSampler`, whose
     ``set_epoch`` resumes or pins an epoch.
 
-    A build needs the ``pileup`` extra and is unsupported concurrently
-    in one process, as `quadrat.cache.group_track` states. Reading an
-    entry needs neither.
+    A build needs the ``pileup`` extra where `quadrat.loci.load_windows`
+    or `quadrat.loci.extract_loci` states it does, and is unsupported
+    concurrently in one process, as `quadrat.cache.group_track` states.
+    Reading an entry needs neither.
 
     :param peaks: The peak loci, as `quadrat.loci.load_windows` takes
         them. A frame can be given only with ``cache_dir=False``, an
@@ -295,9 +296,11 @@ def build_training_loader(
         states.
     :param signals: The signal tracks, as
         `quadrat.groups.normalize_signal_groups` takes them, each track
-        of any shape `quadrat.stores.track_frame` accepts, an in-memory
-        one only with ``cache_dir=False``, or a
-        `quadrat.managed.Alignments`, piled up as stated above.
+        of any shape `quadrat.stores.open_track` accepts, a bigWig
+        among them, an in-memory one only with ``cache_dir=False``, or
+        a `quadrat.managed.Alignments`, piled up as stated above. A
+        bigWig is read as `quadrat.cache.group_track` states and keyed
+        as `quadrat.cache.window_cache_key` states.
     :param controls: The control tracks, in the same form, or ``None``
         or empty for none.
     :param chroms: The contigs to keep, as `quadrat.loci.load_windows`
@@ -429,10 +432,10 @@ def build_training_loader(
         `quadrat.managed.alignments_key` refuses, whatever ``cache_dir``
         is, where a channel is a `quadrat.managed.Alignments`, or one
         `quadrat.loci.load_windows` cannot examine; for a track
-        `quadrat.stores.track_frame` cannot read; or for an entry
+        `quadrat.stores.open_track` cannot read; or for an entry
         `quadrat.managed.managed_tracks` cannot write.
-    :raises ImportError: if a build or a pileup is needed and the
-        ``pileup`` extra is not installed.
+    :raises ImportError: if a pileup is needed, or a build needs the
+        ``pileup`` extra as stated above, and it is not installed.
 
     .. rubric:: Implementation notes
 

@@ -21,7 +21,7 @@ from hypothesis import strategies as st
 
 import quadrat
 from quadrat import tables
-from tests import FILE_BACKED, NOT_PARQUET, builders
+from tests import FILE_BACKED, NOT_A_TRACK, builders
 
 
 def manifest_for(table, rows, files):
@@ -245,13 +245,14 @@ def test_require_complete_should_say_what_a_track_is_for_a_directory_of_no_parqu
         Completeness is required.
     Then:
         It should raise `ValueError` naming the path and saying what a
-        track is, rather than telling the caller to pile up again.
+        track is, rather than telling the caller to pile up again, a
+        bigWig being a track only as a file of its own.
     """
 
     # Arrange
     folder = tmp_path / "bigwigs"
     folder.mkdir()
-    (folder / "signal.bw").write_bytes(NOT_PARQUET["bigwig"])
+    builders.write_bigwig(folder / "signal.bw", {"chr1": 100}, [("chr1", 5, 2.0)])
 
     # Act & assert
     with pytest.raises(ValueError, match=r"bigwigs is not a track: a track is a"):
@@ -583,13 +584,13 @@ def test_require_complete_should_return_the_path_of_a_single_file_table(tmp_path
     assert tables.require_complete(str(table)) == str(table)
 
 
-@pytest.mark.parametrize("kind", sorted(NOT_PARQUET))
-def test_require_complete_should_raise_when_a_single_file_is_not_parquet(tmp_path, kind):
+@pytest.mark.parametrize("kind", sorted(NOT_A_TRACK))
+def test_require_complete_should_raise_when_a_single_file_is_no_track(tmp_path, kind):
     """Test the refusal of a file that is no track, by its content.
 
     Given:
-        A file beginning as a bigWig does, or an empty file, under a
-        name a single-file table could have.
+        A file beginning as a big-endian bigWig does, or an empty
+        file, under a name a single-file table could have.
     When:
         Completeness is required.
     Then:
@@ -599,7 +600,7 @@ def test_require_complete_should_raise_when_a_single_file_is_not_parquet(tmp_pat
 
     # Arrange
     path = tmp_path / "signal.parquet"
-    path.write_bytes(NOT_PARQUET[kind])
+    path.write_bytes(NOT_A_TRACK[kind])
 
     # Act & assert
     with pytest.raises(ValueError, match=r"signal\.parquet is not a track: a track is"):
@@ -625,11 +626,344 @@ def test_require_complete_should_pass_a_parquet_file_under_any_name(tmp_path):
     assert tables.require_complete(table) == table
 
 
-def test_track_contigs_should_raise_when_a_single_file_is_not_parquet(tmp_path):
+@pytest.mark.parametrize("name", ["signal.bw", "signal.data"], ids=["bw", "no-suffix"])
+def test_require_complete_should_return_the_path_of_a_bigwig(tmp_path, name):
+    """Test that a bigWig passes as a track, told by its content.
+
+    Given:
+        A bigWig written by figwig, under its usual suffix or under a
+        name with none.
+    When:
+        Completeness is required.
+    Then:
+        It should return the path, a bigWig being complete by its own
+        index rather than by a record beside it.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / name, {"chr1": 100}, [("chr1", 5, 2.0)])
+
+    # Act & assert
+    assert tables.require_complete(path) == path
+
+
+def test_require_complete_should_raise_value_error_for_a_bigwig_cut_short(tmp_path):
+    """Test a bigWig whose header reads and whose data index does not.
+
+    Given:
+        A bigWig cut short where its data index begins.
+    When:
+        Completeness is required.
+    Then:
+        It should raise `ValueError` naming the file, a bigWig being
+        complete by its own index, which is not there.
+    """
+
+    # Arrange
+    path = builders.cut_bigwig_before_index(
+        builders.write_bigwig(tmp_path / "s.bw", {"chr1": 100}, [("chr1", 5, 2.0)])
+    )
+
+    # Act & assert
+    with pytest.raises(ValueError, match=r"s\.bw is not a bigWig that can be read"):
+        tables.require_complete(path)
+
+
+def set_second_leaf_item(path, first, start, last, end):
+    """Set the second data-index leaf item's contig ids and bases, and return the path."""
+
+    for offset, value in ((32, first), (36, start), (40, last), (44, end)):
+        builders.set_bigwig_leaf_field(path, offset, 4, value)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("rewrite", "match"),
+    [
+        (lambda path: builders.loop_bigwig_tree(path, "chroms"), r"reached twice"),
+        (lambda path: builders.loop_bigwig_tree(path, "index"), r"reached twice"),
+        (builders.span_bigwig_leaf, r"a data block spans two contigs"),
+        (builders.swap_bigwig_leaves, r"its data blocks are unsorted"),
+        (builders.move_bigwig_block_past_end, r"lies past the end of the file"),
+        (
+            lambda path: builders.corrupt_bigwig_chrom_tree(path, value_size=4),
+            r"value size is 4",
+        ),
+        (
+            lambda path: builders.corrupt_bigwig_chrom_tree(path, key_size=2**31),
+            r"key size 2147483648 is larger than the file",
+        ),
+        (
+            lambda path: builders.corrupt_bigwig_chrom_tree(path, count=65535),
+            r"cut short or not where its header says",
+        ),
+        (builders.overlap_bigwig_index, r"nodes overlap"),
+        (
+            lambda path: set_second_leaf_item(path, 0, 4, 0, 7),
+            r"its data blocks are unsorted",
+        ),
+        (
+            lambda path: set_second_leaf_item(path, 0, 5, 0, 5),
+            r"its data blocks are unsorted",
+        ),
+        (
+            lambda path: builders.set_bigwig_leaf_field(path, 12, 4, 1),
+            r"its data blocks are unsorted",
+        ),
+        (
+            lambda path: builders.set_bigwig_leaf_field(
+                builders.set_bigwig_leaf_field(path, 16, 8, 0), 24, 8, 2**40
+            ),
+            r"lies past the end of the file",
+        ),
+        (
+            lambda path: builders.clear_bigwig_magic(path, "chroms"),
+            r"there is no chromosome tree",
+        ),
+        (
+            lambda path: builders.clear_bigwig_magic(path, "index"),
+            r"there is no data index",
+        ),
+    ],
+    ids=[
+        "chrom-tree-loops",
+        "index-loops",
+        "block-spans-contigs",
+        "blocks-unsorted",
+        "block-past-end",
+        "value-size",
+        "key-size",
+        "item-count",
+        "nodes-overlap",
+        "starts-go-backwards",
+        "ends-go-backwards",
+        "block-ends-before-start",
+        "block-larger-than-file",
+        "chrom-tree-magic",
+        "index-magic",
+    ],
+)
+def test_require_complete_should_raise_value_error_for_a_bigwig_figwig_refuses(
+    tmp_path, rewrite, match
+):
+    """Test a bigWig whose trees figwig would refuse, or which no real file holds.
+
+    Given:
+        A bigWig of two contigs holding data, rewritten so a tree
+        reaches a node twice, a block spans two contigs, the blocks are
+        out of order, a block lies past the end of the file, the
+        chromosome tree's value or key size is not one figwig reads,
+        its root claims more items than the file holds, the index's
+        nodes overlap, the blocks' starts or ends go backwards, a
+        block ends before it starts or is larger than the file, or a
+        tree's magic number is missing.
+    When:
+        Completeness is required.
+    Then:
+        It should raise `ValueError` naming the file and saying which,
+        rather than pass a file figwig refuses in the middle of a
+        build, walk forever, or allocate what the file claims.
+    """
+
+    # Arrange
+    path = rewrite(
+        builders.write_bigwig(
+            tmp_path / "s.bw",
+            {"chr1": 100, "chr2": 50},
+            [("chr1", 5, 1.0), ("chr2", 3, 2.0)],
+        )
+    )
+
+    # Act & assert
+    with pytest.raises(
+        ValueError, match=r"s\.bw is not a bigWig that can be read: .*" + match
+    ):
+        tables.require_complete(path)
+
+
+@pytest.mark.parametrize(
+    ("rewrite", "match"),
+    [
+        (
+            lambda path: set_second_leaf_item(path, 7, 3, 7, 4),
+            r"names contig ids its chromosome tree does not, e\.g\., \[7\]",
+        ),
+        (
+            lambda path: builders.corrupt_bigwig_chrom_tree(path, key_size=0),
+            r"key size is 0, which names no contig",
+        ),
+    ],
+    ids=["contig-id-unnamed", "key-size-zero"],
+)
+def test_require_complete_should_raise_value_error_for_a_bigwig_whose_contigs_have_no_name(
+    tmp_path, rewrite, match
+):
+    """Test the refusals this package makes that figwig, reading the same file, does not.
+
+    Given:
+        A bigWig of two contigs holding data, rewritten so a data block
+        names a contig id the chromosome tree does not, or so the
+        tree's keys are of no bytes, either of which figwig reads,
+        answering zeros or a contig named nothing.
+    When:
+        Completeness is required.
+    Then:
+        It should raise `ValueError` naming the file and saying which,
+        a block whose contig has no name being one no window can ask
+        for.
+    """
+
+    # Arrange
+    path = rewrite(
+        builders.write_bigwig(
+            tmp_path / "s.bw",
+            {"chr1": 100, "chr2": 50},
+            [("chr1", 5, 1.0), ("chr2", 3, 2.0)],
+        )
+    )
+
+    # Act & assert
+    with pytest.raises(
+        ValueError, match=r"s\.bw is not a bigWig that can be read: .*" + match
+    ):
+        tables.require_complete(path)
+
+
+def test_require_complete_should_raise_value_error_for_a_bigwig_cut_short_while_read(
+    tmp_path, mocker
+):
+    """Test a bigWig that answers fewer bytes than its size promised.
+
+    Given:
+        A bigWig whose reads past its first four bytes answer one byte
+        short, as a file shrinking while it is read would.
+    When:
+        Completeness is required.
+    Then:
+        It should raise `ValueError` naming the file and saying it was
+        cut short while being read.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", {"chr1": 100}, [("chr1", 5, 1.0)])
+    real_open = open
+
+    class Short:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.handle.close()
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+        def read(self, size=-1):
+            # The first four bytes, which tell a bigWig, read whole.
+            data = self.handle.read(size)
+            return data if 0 <= size <= 4 else data[:-1]
+
+    mocker.patch.object(
+        tables, "open", lambda *a, **k: Short(real_open(*a, **k)), create=True
+    )
+
+    # Act & assert
+    with pytest.raises(ValueError, match=r"s\.bw .*cut short while being read"):
+        tables.require_complete(path)
+
+
+@settings(FILE_BACKED, max_examples=25)
+@given(
+    names=st.lists(
+        st.text(
+            alphabet="abcdefghijklmnopqrstuvwxyz0123456789_", min_size=1, max_size=24
+        ),
+        min_size=1,
+        max_size=400,
+        unique=True,
+    ),
+    data=st.data(),
+)
+def test_track_contigs_should_name_the_contigs_any_bigwig_holds_data_on(
+    tmp_path_factory, names, data
+):
+    """Test the contig answer of a bigWig over any contig set and any subset holding data.
+
+    Given:
+        Any set of contig names of 1 to 24 characters, up to 400 of
+        them, so the chromosome tree's key size varies and its nodes
+        nest, and any subset of them holding one interval each.
+    When:
+        The bigWig of them is written and its contigs listed.
+    Then:
+        It should name exactly the subset.
+    """
+
+    # Arrange
+    held = data.draw(st.sets(st.sampled_from(names)))
+    sizes = {name: 100 for name in names}
+    path = builders.write_bigwig(
+        tmp_path_factory.mktemp("contigs-any") / "s.bw",
+        sizes,
+        [(name, 10, 20, 1.0) for name in held],
+    )
+
+    # Act
+    contigs = tables.track_contigs(path)
+
+    # Assert
+    assert contigs == held
+
+
+@settings(FILE_BACKED, max_examples=50)
+@given(at=st.integers(min_value=0), junk=st.binary(min_size=1, max_size=8))
+def test_require_complete_should_pass_or_refuse_any_corrupt_bigwig_with_value_error(
+    tmp_path_factory, at, junk
+):
+    """Test that a bigWig corrupted anywhere before its data is refused in this package's words.
+
+    Given:
+        A bigWig of three contigs, with any bytes written over any
+        offset of its header, chromosome tree or data index past the
+        four bytes that tell it is a bigWig.
+    When:
+        Completeness is required.
+    Then:
+        It should either pass or raise `ValueError` naming the file,
+        never another error and never a large allocation.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(
+        tmp_path_factory.mktemp("corrupt-any") / "s.bw",
+        {"chr1": 100, "chr2": 50, "chr3": 40},
+        [("chr1", 5, 1.0), ("chr2", 3, 2.0), ("chr3", 7, 3.0)],
+    )
+    layout = builders.bigwig_layout(path)
+    end = layout["index"] + 4 + 3 * 32
+    with open(path, "r+b") as handle:
+        handle.seek(4 + at % (end - 4))
+        handle.write(junk)
+
+    # Act
+    try:
+        tables.require_complete(path)
+        refused = None
+    except ValueError as error:
+        refused = str(error)
+
+    # Assert
+    assert refused is None or "s.bw is not a bigWig that can be read" in refused
+
+
+def test_track_contigs_should_raise_when_a_single_file_is_no_track(tmp_path):
     """Test the contig listing of a file that is no track.
 
     Given:
-        A file beginning as a bigWig does.
+        A file beginning as a big-endian bigWig does.
     When:
         Its contigs are listed.
     Then:
@@ -639,7 +973,7 @@ def test_track_contigs_should_raise_when_a_single_file_is_not_parquet(tmp_path):
 
     # Arrange
     path = tmp_path / "signal.bw"
-    path.write_bytes(NOT_PARQUET["bigwig"])
+    path.write_bytes(NOT_A_TRACK["big_endian_bigwig"])
 
     # Act & assert
     with pytest.raises(ValueError, match=r"signal\.bw is not a track"):
@@ -1196,6 +1530,60 @@ def test_track_signal_should_answer_counts_for_a_track_with_no_record(tmp_path):
     assert answers == [("counts", None)] * 2
 
 
+def test_track_signal_should_answer_bigwig_for_a_bigwig(tmp_path):
+    """Test what a reader is told a bigWig holds.
+
+    Given:
+        A bigWig written by figwig.
+    When:
+        Its signal is asked for.
+    Then:
+        It should answer `tables.BIGWIG` with no scale, a bigWig's
+        values being per-base values already scaled.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", {"chr1": 100}, [("chr1", 5, 2.0)])
+
+    # Act & assert
+    assert tables.track_signal(path) == (tables.BIGWIG, None)
+
+
+@pytest.mark.parametrize(
+    ("kind", "names_remedy"),
+    [("big_endian_bigwig", True), ("empty", False)],
+    ids=["big-endian-bigwig", "empty"],
+)
+def test_track_signal_should_name_the_remedy_only_for_a_big_endian_bigwig(
+    tmp_path, kind, names_remedy
+):
+    """Test the sentence a refusal adds for a bigWig of the other byte order.
+
+    Given:
+        A file beginning as a big-endian bigWig does, or an empty file.
+    When:
+        Its signal is asked for.
+    Then:
+        It should raise `ValueError`, naming the big-endian bigWig and
+        the UCSC tools that convert one for the first and neither for
+        the second, so the remedy is offered only where it applies.
+    """
+
+    # Arrange
+    path = tmp_path / "signal.bw"
+    path.write_bytes(NOT_A_TRACK[kind])
+
+    # Act
+    with pytest.raises(ValueError) as raised:
+        tables.track_signal(str(path))
+
+    # Assert
+    message = str(raised.value)
+    assert message.startswith(str(path) + " is not a track")
+    assert ("big-endian bigWig" in message) is names_remedy
+    assert ("bigWigToBedGraph" in message) is names_remedy
+
+
 @pytest.mark.parametrize("trailing", ["", os.sep], ids=["bare", "trailing-separator"])
 def test_track_signal_should_raise_when_the_track_does_not_verify(tmp_path, trailing):
     """Test that the signal is not answered for an unverifiable track.
@@ -1648,6 +2036,132 @@ def test_track_contigs_should_read_a_single_file_table(tmp_path):
 
     # Assert
     assert contigs == {"chr1", "chr2"}
+
+
+def test_track_contigs_should_name_only_the_contigs_a_bigwig_holds_data_on(tmp_path):
+    """Test the contigs a bigWig holds, as its data index records them.
+
+    Given:
+        A bigWig whose chromosome tree names three contigs, of which
+        the first and the third hold an interval.
+    When:
+        Its contigs are listed.
+    Then:
+        It should name those two and not the one the tree names with
+        nothing on it, as a track names only the contigs it holds a
+        row on.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(
+        tmp_path / "s.bw",
+        {"chr1": 100, "chr2": 50, "chr3": 40},
+        [("chr1", 5, 2.0), ("chr3", 1, 4, 1.0)],
+    )
+
+    # Act & assert
+    assert tables.track_contigs(path) == {"chr1", "chr3"}
+
+
+def test_track_contigs_should_name_no_contig_for_a_bigwig_holding_no_data(tmp_path):
+    """Test a bigWig that names contigs and holds no interval.
+
+    Given:
+        A bigWig naming two contigs and holding no interval, which
+        figwig writes with no data index.
+    When:
+        Its contigs are listed.
+    Then:
+        It should name none, as a track of no row does.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", {"chr1": 100, "chr2": 50}, [])
+
+    # Act & assert
+    assert tables.track_contigs(path) == set()
+
+
+def test_track_contigs_should_name_the_contigs_of_a_bigwig_of_many_index_levels(
+    tmp_path,
+):
+    """Test a bigWig whose data index is deeper than one node.
+
+    Given:
+        A bigWig of 300 contigs holding one interval on every other
+        one, enough that its data index's root is an inner node above
+        its leaves.
+    When:
+        Its contigs are listed.
+    Then:
+        It should name exactly the 150 contigs holding data, read
+        through the inner node.
+    """
+
+    # Arrange
+    sizes = {"c{}".format(i): 1000 for i in range(300)}
+    rows = [("c{}".format(i), 10, 20, 1.0) for i in range(0, 300, 2)]
+    path = builders.write_bigwig(tmp_path / "s.bw", sizes, rows)
+    assert not builders.bigwig_root_is_leaf(path, "index")
+
+    # Act
+    contigs = tables.track_contigs(path)
+
+    # Assert
+    assert contigs == {"c{}".format(i) for i in range(0, 300, 2)}
+
+
+def test_track_contigs_should_name_the_contigs_of_a_bigwig_of_a_two_level_chrom_tree(
+    tmp_path,
+):
+    """Test a bigWig whose chromosome tree is deeper than one node.
+
+    Given:
+        A bigWig of two contigs holding data, its chromosome tree's
+        leaf moved below a new inner root, as a file naming more
+        contigs than one node holds is laid out.
+    When:
+        Its contigs are listed.
+    Then:
+        It should name both, read through the inner node.
+    """
+
+    # Arrange
+    path = builders.nest_bigwig_chrom_tree(
+        builders.write_bigwig(
+            tmp_path / "s.bw",
+            {"chr1": 100, "chr2": 50},
+            [("chr1", 5, 1.0), ("chr2", 3, 2.0)],
+        )
+    )
+    assert not builders.bigwig_root_is_leaf(path, "chroms")
+
+    # Act
+    contigs = tables.track_contigs(path)
+
+    # Assert
+    assert contigs == {"chr1", "chr2"}
+
+
+def test_track_contigs_should_raise_value_error_for_a_truncated_bigwig(tmp_path):
+    """Test a bigWig cut short, which its content names but cannot be read.
+
+    Given:
+        A file holding only the four bytes a bigWig begins with.
+    When:
+        Its contigs are listed.
+    Then:
+        It should raise `ValueError`, from the reader that cannot read
+        its header, rather than answer no contigs.
+    """
+
+    # Arrange
+    path = tmp_path / "cut.bw"
+    path.write_bytes(b"\x26\xfc\x8f\x88")
+
+    # Act & assert
+    with pytest.raises(ValueError, match=r"cut\.bw is not a bigWig that can be read"):
+        tables.track_contigs(str(path))
 
 
 def test_track_contigs_should_read_both_frame_shapes():

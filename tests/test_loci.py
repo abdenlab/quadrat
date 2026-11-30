@@ -33,7 +33,7 @@ from tangermeme.io import extract_loci as tangermeme_extract_loci
 from quadrat import loci
 from quadrat.rules import Exclusion, Jitter
 from tests import (
-    NOT_PARQUET,
+    NOT_A_TRACK,
     TWO_CONTIGS,
     UNREADABLE_IDS,
     UNREADABLE_RECORDS,
@@ -226,6 +226,15 @@ def corpus(corpus_factory):
         in_window=IN_WINDOW,
         out_window=OUT_WINDOW,
         max_jitter=5,
+    )
+
+
+@pytest.fixture(scope="module")
+def bigwigs(tmp_path_factory):
+    """Write `TRACK_ROWS` and `CONTROL_ROWS` as two bigWigs, the module's tracks' values."""
+
+    return builders.write_bigwigs(
+        tmp_path_factory.mktemp("loci-bigwig"), TWO_CONTIGS, (TRACK_ROWS, CONTROL_ROWS)
     )
 
 
@@ -2098,6 +2107,80 @@ def test_require_track_contigs_should_accept_a_track_of_coverage_deltas(tmp_path
     assert loci.require_track_contigs(["chr1"], [root]) is None
 
 
+def test_require_track_contigs_should_raise_when_a_bigwig_names_no_contig_of_the_windows(
+    tmp_path,
+):
+    """Test the refusal for a bigWig and windows on different conventions.
+
+    Given:
+        A bigWig whose chromosome tree names ``1`` and ``2`` and which
+        holds data on ``1``, and windows on ``chr1``.
+    When:
+        The bigWig is required to share a contig with the windows.
+    Then:
+        It should raise `ValueError` naming the contig the bigWig holds
+        data on and the contigs the windows name, saying a track or a
+        bigWig must be named for the loci's reference, and naming the
+        bigWig.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(
+        tmp_path / "ensembl.bw", {"1": 100, "2": 50}, [("1", 5, 1.0)]
+    )
+
+    # Act & assert
+    with pytest.raises(
+        ValueError,
+        match=r"the tracks name `1` and the windows name `chr1`\..*Use "
+        r"tracks piled up, or bigWigs written, against the reference the loci "
+        r"are named for\. The tracks are `\S*ensembl\.bw`\.",
+    ):
+        loci.require_track_contigs(["chr1"], [path])
+
+
+@pytest.mark.parametrize(
+    "rows", [[], [("chr2", 5, 1.0)]], ids=["no-data", "data-on-another-contig"]
+)
+def test_require_track_contigs_should_raise_when_a_bigwig_holds_nothing_on_the_windows(
+    tmp_path, rows
+):
+    """Test a bigWig whose tree names the windows' contig and which holds nothing there.
+
+    Given:
+        A bigWig whose chromosome tree names ``chr1`` and ``chr2``,
+        holding no interval at all, or one on ``chr2`` alone, and
+        windows on ``chr1``.
+    When:
+        The bigWig is required to share a contig with the windows.
+    Then:
+        It should raise `ValueError`, since every window would read as
+        zeros, as it raises for a track of the same rows.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", {"chr1": 100, "chr2": 50}, rows)
+
+    # Act & assert
+    with pytest.raises(ValueError, match=r"no `signals` track holds a position"):
+        loci.require_track_contigs(["chr1"], [path])
+
+
+def test_require_track_contigs_should_accept_a_bigwig_on_the_windows_contig(bigwigs):
+    """Test that a bigWig holding data on the windows' contig passes the check.
+
+    Given:
+        A bigWig holding data on ``chr1`` and ``chr2``.
+    When:
+        It is required to share a contig with windows on ``chr2``.
+    Then:
+        It should return without raising.
+    """
+
+    # Act & assert
+    assert loci.require_track_contigs(["chr2"], bigwigs[:1]) is None
+
+
 def test_require_track_contigs_should_name_the_label_and_in_memory_tracks():
     """Test how the refusal names tracks that have no path.
 
@@ -2483,6 +2566,89 @@ def test_extract_signal_should_total_a_position_recorded_twice(engine):
 
     # Assert
     assert signal[0, 0].tolist() == [0.0, 0.0, 5.0, 0.0, 3.0, 0.0]
+
+
+def test_extract_signal_should_read_a_bigwig_as_the_track_of_its_values(
+    corpus, engine, bigwigs
+):
+    """Test the dense signal of a bigWig against the track of its values.
+
+    Given:
+        The module's first track, the bigWig holding its values, and
+        windows over both contigs, one starting before chr1's first base.
+    When:
+        Each one's signal is extracted.
+    Then:
+        The two should be identical.
+    """
+
+    # Arrange
+    windows = window_frame([("chr1", -5, 25), ("chr1", 200, 230), ("chr2", 40, 70)])
+
+    # Act
+    from_bigwig = loci.extract_signal(windows, bigwigs[:1])
+    from_track = loci.extract_signal(windows, corpus.tracks[:1])
+
+    # Assert
+    assert torch.equal(from_bigwig, from_track) and float(from_bigwig.sum()) > 0
+
+
+def test_extract_signal_should_read_bigwigs_without_the_pileup_extra(bigwigs):
+    """Test that a bigWig alone needs nothing the ``pileup`` extra installs.
+
+    Given:
+        The module's first bigWig, in a fresh interpreter in which
+        neither module of the ``pileup`` extra will import.
+    When:
+        Its signal is extracted over a window.
+    Then:
+        Nothing should be raised, no channel of counts being joined.
+    """
+
+    # Act
+    name, message = raised_without_engine(
+        "loci.extract_signal(polars.DataFrame({'chrom': ['chr1'], "
+        "'sig_start': [0], 'sig_end': [30]}), [sys.argv[1]])",
+        bigwigs[0],
+    )
+
+    # Assert
+    assert (name, message) == ("", "")
+
+
+def test_extract_signal_should_read_a_bigwig_beside_coverage_without_the_pileup_extra(
+    bigwigs, tmp_path
+):
+    """Test that a bigWig grouped with a coverage track needs nothing the ``pileup`` extra installs.
+
+    Given:
+        The module's first bigWig and a track of coverage deltas, in a
+        fresh interpreter in which neither module of the ``pileup``
+        extra will import.
+    When:
+        Their signal is extracted over a window.
+    Then:
+        Nothing should be raised, neither kind being joined.
+    """
+
+    # Arrange
+    deltas = builders.write_track(
+        str(tmp_path / "d.track.parquet"),
+        [("chr1", 9, 1.0), ("chr1", 20, -1.0)],
+        signal="coverage_deltas",
+        scale=0.5,
+    )
+
+    # Act
+    name, message = raised_without_engine(
+        "loci.extract_signal(polars.DataFrame({'chrom': ['chr1'], "
+        "'sig_start': [0], 'sig_end': [30]}), sys.argv[1:])",
+        bigwigs[0],
+        deltas,
+    )
+
+    # Assert
+    assert (name, message) == ("", "")
 
 
 def test_extract_signal_should_read_a_coverage_track_as_its_scaled_coverage(
@@ -3439,6 +3605,156 @@ def test_extract_loci_should_match_tangermeme_over_the_same_inputs(
     assert extracted.signals.sum() > 0
 
 
+@pytest.mark.parametrize("max_jitter", [0, 5])
+@pytest.mark.parametrize(
+    "channels",
+    ["one-signal", "two-signals", "signal-and-control"],
+)
+def test_extract_loci_should_match_tangermeme_over_the_same_bigwig(
+    corpus, engine, bigwigs, max_jitter, channels
+):
+    """Test the whole extraction from bigWigs against tangermeme's.
+
+    Given:
+        The module's peaks and exclusion list, and one bigWig, two
+        bigWigs, or a bigWig and a control bigWig, given to both
+        packages as the same files, which tangermeme reads through
+        figwig.
+    When:
+        The loci are extracted by this package and by tangermeme, with
+        and without jitter.
+    Then:
+        The sequences, the signals, the controls where there are any,
+        and the kept mask should be identical in value, dtype and
+        shape.
+    """
+
+    # Arrange
+    peaks = pandas.DataFrame(PEAKS)
+    signals, controls = {
+        "one-signal": (bigwigs[:1], None),
+        "two-signals": (bigwigs, None),
+        "signal-and-control": (bigwigs[:1], bigwigs[1:]),
+    }[channels]
+    shared = dict(max_jitter=max_jitter, exclusion_lists=[corpus.exclusion])
+    expected = tangermeme_extract_loci(
+        peaks,
+        corpus.fasta,
+        signals=signals,
+        in_signals=controls,
+        in_window=IN_WINDOW,
+        out_window=OUT_WINDOW,
+        return_mask=True,
+        **shared,
+    )
+    expected_sequences, expected_signal = expected[0], expected[1]
+    expected_kept = expected[-1]
+
+    # Act
+    extracted = loci.extract_loci(
+        peaks,
+        corpus.fasta,
+        IN_WINDOW,
+        OUT_WINDOW,
+        signals=signals,
+        controls=controls,
+        **shared,
+    )
+
+    # Assert
+    assert extracted.signals.dtype == expected_signal.dtype == torch.float32
+    assert torch.equal(extracted.kept, expected_kept)
+    assert torch.equal(extracted.sequences, expected_sequences)
+    assert torch.equal(extracted.signals, expected_signal)
+    assert extracted.signals.sum() > 0
+    if controls is not None:
+        assert torch.equal(extracted.controls, expected[2])
+        assert extracted.controls.sum() > 0
+
+
+def test_extract_loci_should_read_a_bigwig_as_the_track_of_its_values(
+    corpus, engine, bigwigs
+):
+    """Test an extraction from bigWigs against one from tracks of the same values.
+
+    Given:
+        The module's peaks, its two tracks as signal and control, and
+        two bigWigs holding the same values.
+    When:
+        The loci are extracted from each pair with a count floor.
+    Then:
+        Everything extracted should be identical, so a bigWig counts,
+        reads and controls as the track of its values does.
+    """
+
+    # Arrange
+    shared = dict(min_counts=19, exclusion_lists=[corpus.exclusion])
+
+    # Act
+    from_bigwigs = loci.extract_loci(
+        corpus.peaks,
+        corpus.fasta,
+        IN_WINDOW,
+        OUT_WINDOW,
+        signals=bigwigs[:1],
+        controls=bigwigs[1:],
+        **shared,
+    )
+    from_tracks = loci.extract_loci(
+        corpus.peaks,
+        corpus.fasta,
+        IN_WINDOW,
+        OUT_WINDOW,
+        signals=corpus.tracks[:1],
+        controls=corpus.tracks[1:],
+        **shared,
+    )
+
+    # Assert
+    for got, expected in zip(from_bigwigs, from_tracks):
+        assert torch.equal(got, expected)
+    assert 0 < int(from_bigwigs.kept.sum()) < len(from_bigwigs.kept)
+
+
+@pytest.mark.parametrize("target_idx", [1, -1])
+def test_extract_loci_should_count_on_a_bigwig_target_idx_names(
+    corpus, engine, bigwigs, target_idx
+):
+    """Test that the count is taken on a bigWig when ``target_idx`` names one.
+
+    Given:
+        The module's peaks, a track as the first signal channel and a
+        bigWig as the second, and a count floor.
+    When:
+        The loci are extracted counting on the second channel, named
+        from either end.
+    Then:
+        The kept mask should be the one an extraction from the bigWig
+        alone keeps, so the count is the bigWig's.
+    """
+
+    # Arrange
+    shared = dict(min_counts=19)
+    alone = loci.extract_loci(
+        corpus.peaks, corpus.fasta, IN_WINDOW, OUT_WINDOW, signals=bigwigs[1:], **shared
+    )
+
+    # Act
+    extracted = loci.extract_loci(
+        corpus.peaks,
+        corpus.fasta,
+        IN_WINDOW,
+        OUT_WINDOW,
+        signals=[corpus.tracks[0], bigwigs[1]],
+        target_idx=target_idx,
+        **shared,
+    )
+
+    # Assert
+    assert torch.equal(extracted.kept, alone.kept)
+    assert 0 < int(alone.kept.sum()) < len(alone.kept)
+
+
 def test_extract_loci_should_keep_the_loci_its_three_tests_admit(corpus, engine):
     """Test the kept mask against a hand-derived expectation.
 
@@ -3945,14 +4261,14 @@ def test_extract_loci_should_raise_when_target_idx_names_no_signal_track(
         )
 
 
-def test_extract_loci_should_raise_before_reading_when_a_track_is_not_parquet(
+def test_extract_loci_should_raise_before_reading_when_a_track_file_is_no_track(
     corpus, tmp_path
 ):
     """Test that a file that is no track is refused before the reference is opened.
 
     Given:
         The module's peaks, a reference written without an index, and
-        a signal track that begins as a bigWig does.
+        a signal track that begins as a big-endian bigWig does.
     When:
         The loci are extracted.
     Then:
@@ -3963,7 +4279,7 @@ def test_extract_loci_should_raise_before_reading_when_a_track_is_not_parquet(
     # Arrange
     fasta = builders.write_fasta(str(tmp_path / "genome.fa"), TWO_CONTIGS, index=False)
     track = tmp_path / "signal.bw"
-    track.write_bytes(NOT_PARQUET["bigwig"])
+    track.write_bytes(NOT_A_TRACK["big_endian_bigwig"])
 
     # Act & assert
     with pytest.raises(ValueError, match=r"signal\.bw is not a track"):

@@ -30,7 +30,7 @@ from quadrat._engine import (
 from quadrat.cache import group_track, require_windows, track_list, window_columns
 from quadrat.reference import chrom_lengths
 from quadrat.rules import as_exclusions, as_jitter
-from quadrat.stores import SequenceStore, track_frame
+from quadrat.stores import SequenceStore, open_track
 from quadrat.tables import track_contigs
 
 #: The start of a BED line that holds no interval: a comment, or a
@@ -405,21 +405,24 @@ def require_track_contigs(chroms, tracks, label="signals"):
     Nothing is checked when ``chroms`` or ``tracks`` is empty, there
     being nothing left to disagree, and no track is then resolved.
 
+    A bigWig holds the contigs `quadrat.track_contigs` answers for it,
+    and is refused as a track is.
+
     :param chroms: The contigs the windows to be read are on, as an
         iterable of names.
     :param tracks: The tracks to be read, as
         `quadrat.cache.track_list` takes them, each of any shape
-        `quadrat.stores.track_frame` accepts.
+        `quadrat.stores.open_track` accepts.
     :param label: The name the caller knows ``tracks`` by, for the
         message.
     :raises ValueError: if no track holds a position on any contig in
-        ``chroms``, or for a track `quadrat.stores.track_frame` refuses.
+        ``chroms``, or for a track `quadrat.stores.open_track` refuses.
     :raises TypeError: if ``chroms`` is a single name rather than a
         collection of them, if ``tracks`` is a single track or an
         unordered collection of them, or if a track is of no shape a
         track can take.
     :raises FileNotFoundError: if a track path does not exist.
-    :raises OSError: for a track `quadrat.stores.track_frame` cannot read.
+    :raises OSError: for a track `quadrat.stores.open_track` cannot read.
 
     .. rubric:: Implementation notes
 
@@ -443,7 +446,7 @@ def require_track_contigs(chroms, tracks, label="signals"):
     # A loop of its own: resolved before any is compared, as the
     # docstring promises.
     for track in tracks:
-        track_frame(track)
+        open_track(track)
 
     held = set()
     for track in tracks:
@@ -457,8 +460,9 @@ def require_track_contigs(chroms, tracks, label="signals"):
         "no `{}` track holds a position on any contig the windows are on: "
         "the tracks name {} and the windows name {}. Every window would "
         "read as zeros. Contig names must match exactly, so `1` and `chr1` "
-        "are different contigs. Use tracks piled up against the reference "
-        "the loci are named for. The tracks are {}.".format(
+        "are different contigs. Use tracks piled up, or bigWigs written, "
+        "against the reference the loci are named for. The tracks are "
+        "{}.".format(
             label,
             name_list(sorted(held), "no contigs"),
             name_list(sorted(chroms), "no contigs"),
@@ -477,14 +481,15 @@ def extract_signal(windows, tracks, bound_columns=("sig_start", "sig_end")):
     nothing here tells that mismatch from an absence of signal. A
     caller who needs it refused applies `require_track_contigs` first.
 
-    Needs the ``pileup`` extra. Concurrent calls in one process are
-    unsupported, as they are for `quadrat.cache.group_track`.
+    Needs the ``pileup`` extra where `quadrat.cache.group_track`
+    states it does. Concurrent calls in one process are unsupported,
+    as they are for `quadrat.cache.group_track`.
 
     :param windows: A `polars.DataFrame` carrying ``chrom`` and the two
         columns ``bound_columns`` names, one row per window, every
         window the same width.
     :param tracks: One track per channel, in channel order, as
-        `quadrat.cache.group_track` takes them.
+        `quadrat.cache.group_track` takes them, a bigWig among them.
     :param bound_columns: The window's start and end column names. The
         signal is read over the output window and a control over the
         input window.
@@ -496,10 +501,11 @@ def extract_signal(windows, tracks, bound_columns=("sig_start", "sig_end")):
         ``tracks`` is a single track or an unordered collection of
         them, or if a track is of no shape a track can take.
     :raises ValueError: if the windows are not all one non-negative
-        width, or for a track `quadrat.stores.track_frame` refuses.
+        width, or for a track `quadrat.stores.open_track` refuses.
     :raises FileNotFoundError: if a track path does not exist.
-    :raises OSError: for a track `quadrat.stores.track_frame` cannot read.
-    :raises ImportError: if the ``pileup`` extra is not installed.
+    :raises OSError: for a track `quadrat.stores.open_track` cannot read.
+    :raises ImportError: if the ``pileup`` extra is needed, as
+        `quadrat.cache.group_track` states, and not installed.
 
     .. rubric:: Implementation notes
 
@@ -664,14 +670,15 @@ def extract_loci(
     no locus is read as well, so an empty result differs from a full
     one in its first axis alone.
 
-    Needs the ``pileup`` extra to read ``signals`` and ``controls``
-    and to apply ``exclusion_lists``, and for nothing else. The
-    reference is opened as `quadrat.stores.SequenceStore` opens it
-    before any locus is loaded, whether or not one is then read. One
-    with no index and nowhere to write one is therefore refused,
-    whatever else was asked for, where `load_windows` alone would scan
-    it. Concurrent calls in one process are unsupported, as they are
-    for `exclusion_mask` and `extract_signal`.
+    Needs the ``pileup`` extra to apply ``exclusion_lists``, and to read
+    ``signals`` and ``controls`` where `quadrat.cache.group_track`
+    states it does, and for nothing else. The reference is opened as
+    `quadrat.stores.SequenceStore` opens it before any locus is loaded,
+    whether or not one is then read. One with no index and nowhere to
+    write one is therefore refused, whatever else was asked for, where
+    `load_windows` alone would scan it. Concurrent calls in one process
+    are unsupported, as they are for `exclusion_mask` and
+    `extract_signal`.
 
     :param loci: The loci, as `load_windows` takes them.
     :param sequences: The reference, as a `str`, `bytes` or
@@ -681,7 +688,8 @@ def extract_loci(
         with ``signals`` and without effect otherwise, including on
         which loci are in bounds.
     :param signals: One track per signal channel, in channel order, as
-        `extract_signal` takes them, or ``None`` to read no signal.
+        `extract_signal` takes them, a bigWig among them, or ``None`` to
+        read no signal.
         Every track is opened before any locus is read, so one that is
         no track is refused whether or not a locus reaches it. An empty
         sequence is refused rather than read as no channel, since it
@@ -708,13 +716,13 @@ def extract_loci(
     :returns: An `ExtractedLoci`.
     :raises TypeError: if ``signals`` or ``controls`` is a single
         track, an unordered collection of them, or holds a track of no
-        shape `quadrat.stores.track_frame` accepts, or for anything
+        shape `quadrat.stores.open_track` accepts, or for anything
         `readable_windows` refuses by type.
     :raises ValueError: if ``signals`` or ``controls`` is an empty
         sequence; if ``signals`` is given without ``out_window``;
         if a count threshold is given without ``signals``; if
         ``signals`` is given and ``target_idx`` names none of its
-        tracks; for a track `quadrat.stores.track_frame` refuses; for
+        tracks; for a track `quadrat.stores.open_track` refuses; for
         anything `load_windows` refuses by
         value; for the one `require_track_contigs` refuses; or for a
         residue `extract_sequences` refuses.
@@ -723,7 +731,7 @@ def extract_loci(
         `readable_windows` finds nothing at.
     :raises OSError: if the reference cannot otherwise be read, or has
         no index and none can be written beside it, or for a track
-        `quadrat.stores.track_frame` cannot read.
+        `quadrat.stores.open_track` cannot read.
     :raises ImportError: if the ``pileup`` extra is needed and not
         installed.
 
@@ -749,7 +757,7 @@ def extract_loci(
             )
         # Opened here for the reason the ``signals`` parameter gives.
         for track in track_sets[label]:
-            track_frame(track)
+            open_track(track)
     signals, controls = track_sets.get("signals"), track_sets.get("controls")
 
     counting = min_counts is not None or max_counts is not None

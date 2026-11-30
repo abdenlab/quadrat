@@ -16,11 +16,12 @@ Verified over 25 configurations -- 4 to 60 workers, 32 to 256 cores,
 1.5 to 22.3 GB per job, 1 to 4 contig batches -- covering every one at
 worst 1.06x and mean 1.29x. Outside that region this is extrapolation.
 
-This module is a leaf. Nothing here imports the engine, the SQL or the
-runner, which is what lets its three dependents -- the runner, the
-single-channel pileup and the subpackage's own re-export surface --
-depend on it without a cycle. The alignment reader is not among them
-and never was: it imports only `quadrat._engine`.
+This module is a leaf of the subpackage. Nothing here imports the
+engine, the SQL or the runner, which is what lets its three dependents
+-- the runner, the single-channel pileup and the subpackage's own
+re-export surface -- depend on it without a cycle; its one import from
+the package is `quadrat._engine.n_cpus`. The alignment reader is not
+among its dependents and never was: it imports only `quadrat._engine`.
 
 PROVENANCE. Every fitted constant below cites a measurement, and the
 measurements were taken in cherimoya -- https://github.com/conradbzura/cherimoya
@@ -62,7 +63,6 @@ __all__ = [
     "group_floor",
     "memory_budget",
     "memory_floor",
-    "n_cpus",
     "plan_pileup",
     "projected_peak",
 ]
@@ -71,6 +71,8 @@ import math
 import os
 import types
 import typing
+
+from quadrat._engine import n_cpus
 
 #: Contigs are grouped so one pileup holds only part of the genome at a
 #: time. Past about eight groups the peak stops falling -- the engine's
@@ -248,7 +250,7 @@ _CGROUP_V1_LIMIT = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
 #: SLURM's two ways of stating a job's memory, in MB unless a unit
 #: suffix says otherwise. Per-node is the allocation outright; per-CPU
 #: has to be multiplied by the cores this process may run on, which is
-#: what `n_cpus` answers.
+#: what `quadrat._engine.n_cpus` answers.
 _SLURM_MEM_VARS = ("SLURM_MEM_PER_NODE", "SLURM_MEM_PER_CPU")
 
 
@@ -465,27 +467,6 @@ def default_partitions(workers):
     return max(1, n_cpus() // max(1, workers))
 
 
-def n_cpus():
-    """Cores this process may actually run on.
-
-    ``sched_getaffinity`` rather than ``cpu_count`` because a pileup
-    is usually launched under something that restricts it -- SLURM,
-    a cgroup, a container quota, ``taskset`` -- and ``cpu_count``
-    reports the whole machine regardless. Reading the machine instead
-    of the allocation sets ``target_partitions`` to a parallelism the
-    job cannot have and lets the worker cap oversubscribe by whatever
-    factor the restriction was.
-
-    Not available off Linux, where ``cpu_count`` is the only answer
-    there is.
-    """
-
-    try:
-        return len(os.sched_getaffinity(0)) or 1
-    except AttributeError:
-        return os.cpu_count() or 1
-
-
 def memory_budget():
     """Bytes the workers may share, or None if unknowable.
 
@@ -511,17 +492,16 @@ def memory_budget():
     relationship saturates and `PEAK_BYTES_PER_CORE` is fitted linear
     anyway, which over-reserves on a large machine -- its own
     documentation says so -- and the two axes are read from different
-    sources: `n_cpus` sees a cpuset but not a cgroup CPU quota, while
-    `_allocation_bytes` does see a memory cap. A container run as
-    ``--memory=8g`` with no cpuset on a 64-core host therefore charges
-    itself 12 GB of per-core cost against 6.4 GB of headroom, and
-    without the clamp the subtraction went negative and the `max`
+    sources: `quadrat._engine.n_cpus` sees a cpuset but not a cgroup CPU
+    quota, while `_allocation_bytes` does see a memory cap. A container
+    run as ``--memory=8g`` with no cpuset on a 64-core host therefore
+    charges itself 12 GB of per-core cost against 6.4 GB of headroom,
+    and without the clamp the subtraction went negative and the `max`
     turned it into a one-byte budget -- which every consumer reads as a
     real bound rather than as "unknowable", so no batch count fits and
-    the planner answers the arrangement with the highest peak at
-    exactly the allocations where memory is scarcest.
-    Clamping keeps the one thing the planner does know, which is how
-    large the allocation is.
+    the planner answers the arrangement with the highest peak at exactly
+    the allocations where memory is scarcest. Clamping keeps the one
+    thing the planner does know, which is how large the allocation is.
 
     The better fix is to derive this term's core count from the cores
     the *allocation* implies rather than from raw affinity, so a
@@ -680,8 +660,8 @@ def _admissible_counts(input_bytes, record_weight):
 def _allocation_bytes():
     """Memory this process is allowed, or None if nothing states one.
 
-    The counterpart of `sched_getaffinity` in `n_cpus`, for the
-    other axis. A pileup is usually launched under something that
+    The counterpart of `sched_getaffinity` in `quadrat._engine.n_cpus`,
+    for the other axis. A pileup is usually launched under something that
     restricts it, and a restriction on memory is not visible in
     `SC_PHYS_PAGES` any more than a restriction on cores is visible in
     `cpu_count`: a cgroup limit, a container `--memory` flag and a

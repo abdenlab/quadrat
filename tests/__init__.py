@@ -80,6 +80,52 @@ CONFIG_IDS = tuple(sorted(GOLDEN_CONFIGS))
 
 
 @st.composite
+def bigwig_bases(draw, max_pos, max_size):
+    """Return a strategy of ``{base: value}`` a bigWig of runs holds.
+
+    Up to ``max_size`` runs of ``[0, max_pos]``, each of one or more
+    bases holding one non-zero ``float32``, with gaps between them, and
+    at least one, since figwig writes a bigWig of none with no data
+    index. A run of one base is a single base; a long one is what a
+    coverage bigWig holds. `bigwig_rows` writes them back as runs.
+    """
+
+    edges = sorted(
+        draw(
+            st.lists(
+                st.integers(0, max_pos + 1),
+                min_size=2,
+                max_size=2 * max_size,
+                unique=True,
+            )
+        )
+    )
+    spans = list(zip(edges[::2], edges[1::2]))
+    values = draw(
+        st.lists(
+            st.floats(-1e6, 1e6, allow_nan=False, width=32).filter(bool),
+            min_size=len(spans),
+            max_size=len(spans),
+        )
+    )
+    return {
+        pos: value for (lo, hi), value in zip(spans, values) for pos in range(lo, hi)
+    }
+
+
+def bigwig_rows(bases, chrom="chr1"):
+    """Return ``{base: value}`` as ``(chrom, start, end, value)`` rows, one a run of equal values."""
+
+    rows = []
+    for pos, value in sorted(bases.items()):
+        if rows and rows[-1][2] == pos and rows[-1][3] == value:
+            rows[-1] = (chrom, rows[-1][1], pos + 1, value)
+        else:
+            rows.append((chrom, pos, pos + 1, value))
+    return rows
+
+
+@st.composite
 def aggregates(draw):
     """Any record `Aggregate` accepts."""
 
@@ -164,10 +210,13 @@ UNREADABLE_RECORDS = (
 )
 UNREADABLE_IDS = ("unknown-signal", "counts-at-2", "coverage-deltas-at-1")
 
-# The two kinds of file a track reader refuses by content, as
-# `quadrat.tables.track_signal` refuses them: one beginning as a bigWig
-# does, and an empty one.
-NOT_PARQUET = MappingProxyType({"bigwig": b"\x26\xfc\x8f\x88" + bytes(60), "empty": b""})
+# Two files a track reader refuses by content, as
+# `quadrat.tables.track_signal` refuses a single file that is neither
+# Parquet nor a little-endian bigWig: one beginning as a big-endian
+# bigWig does, which figwig does not read, and an empty one.
+NOT_A_TRACK = MappingProxyType(
+    {"big_endian_bigwig": b"\x88\x8f\xfc\x26" + bytes(60), "empty": b""}
+)
 
 # Records placed so a span ends on each contig's last base of
 # `TWO_CONTIGS`, one forward and one reverse, beside one that ends

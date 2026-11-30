@@ -30,6 +30,7 @@ import copy
 import hashlib
 import math
 import os
+import shutil
 import sys
 import tempfile
 import types
@@ -60,7 +61,7 @@ from quadrat.rules import Exclusion, Jitter
 from tests import (
     CONFIG_IDS,
     GOLDEN_CONFIGS,
-    NOT_PARQUET,
+    NOT_A_TRACK,
     SPLICED_READS,
     WORKER_TIMEOUT,
     before_92,
@@ -256,6 +257,15 @@ def alignment_corpus(corpus_factory):
 
 
 @pytest.fixture(scope="module")
+def bigwigs(tmp_path_factory):
+    """Write the corpus's five tracks' values as five bigWigs, in the same order."""
+
+    return builders.write_bigwigs(
+        tmp_path_factory.mktemp("loader-bigwig"), CHROM_SIZES, SIGNAL_ROWS + CONTROL_ROWS
+    )
+
+
+@pytest.fixture(scope="module")
 def golden(tmp_path_factory):
     """Build the corpus the golden batch digests were recorded over.
 
@@ -278,12 +288,7 @@ def golden(tmp_path_factory):
 
     tracks = [
         builders.write_track(
-            str(root / "ch{}.track.parquet".format(channel)),
-            [
-                (chrom, pos, float(pos % 7 + 1))
-                for chrom, size in GOLDEN_SIZES.items()
-                for pos in range(channel + 1, size, 3 + channel)
-            ],
+            str(root / "ch{}.track.parquet".format(channel)), golden_rows(channel)
         )
         for channel in range(2)
     ]
@@ -308,6 +313,29 @@ def golden(tmp_path_factory):
         "num_workers": 0,
         "pin_memory": False,
     }
+
+
+@pytest.fixture(scope="module")
+def golden_bigwigs(golden, tmp_path_factory):
+    """The golden corpus's arguments with its two channels given as bigWigs of the same rows."""
+
+    root = tmp_path_factory.mktemp("loader-golden-bigwig")
+    return dict(
+        golden,
+        signals=builders.write_bigwigs(
+            root, dict(GOLDEN_SIZES), [golden_rows(channel) for channel in range(2)]
+        ),
+    )
+
+
+def golden_rows(channel):
+    """Return one golden channel's rows, ``(chrom, pos, value)``, from index arithmetic alone."""
+
+    return [
+        (chrom, pos, float(pos % 7 + 1))
+        for chrom, size in GOLDEN_SIZES.items()
+        for pos in range(channel + 1, size, 3 + channel)
+    ]
 
 
 def arguments(corpus, **overrides):
@@ -1856,14 +1884,14 @@ def test_build_training_loader_should_raise_file_not_found_error_when_the_refere
 
 
 @pytest.mark.parametrize("keyed", [False, True], ids=["unkeyed", "keyed"])
-def test_build_training_loader_should_raise_when_a_signal_track_is_not_parquet(
+def test_build_training_loader_should_raise_when_a_signal_file_is_no_track(
     corpus, tmp_path, keyed
 ):
     """Test that a file that is no track is refused by name.
 
     Given:
-        The corpus's loci, a signal track that begins as a bigWig does,
-        and either no cache or an empty cache directory.
+        The corpus's loci, a signal track that begins as a big-endian
+        bigWig does, and either no cache or an empty cache directory.
     When:
         The loader is built.
     Then:
@@ -1874,7 +1902,7 @@ def test_build_training_loader_should_raise_when_a_signal_track_is_not_parquet(
 
     # Arrange
     track = tmp_path / "signal.bw"
-    track.write_bytes(NOT_PARQUET["bigwig"])
+    track.write_bytes(NOT_A_TRACK["big_endian_bigwig"])
     entries = tmp_path / "entries"
     entries.mkdir()
     cache_dir = str(entries) if keyed else False
@@ -2459,6 +2487,34 @@ def test_build_training_loader_should_match_the_golden_digest(golden, config_id)
 
 
 @pytest.mark.parametrize("config_id", CONFIG_IDS)
+def test_build_training_loader_should_match_the_golden_digest_when_read_from_bigwigs(
+    golden_bigwigs, config_id
+):
+    """Test that bigWigs of the golden rows emit the batches recorded from upstream.
+
+    Given:
+        The arithmetic corpus with its two channels written as bigWigs
+        of the same rows, and one golden sampler configuration.
+    When:
+        The loader is built and two epochs are hashed.
+    Then:
+        The digest should equal the one recorded for that
+        configuration, which upstream cherimoya's `PeakGenerator`
+        produced, so a bigWig reaches a batch byte for byte as
+        upstream reads it.
+    """
+
+    # Arrange
+    built = loader.build_training_loader(**golden_arguments(golden_bigwigs, config_id))
+
+    # Act
+    digest = batch_digest(drain(built))
+
+    # Assert
+    assert digest == GOLDEN_BATCHES[config_id]
+
+
+@pytest.mark.parametrize("config_id", CONFIG_IDS)
 def test_build_training_loader_should_match_the_golden_digest_before_92_when_its_jitter_is_given(
     golden, config_id
 ):
@@ -2888,6 +2944,237 @@ def test_build_training_loader_should_draw_from_alignments_what_it_draws_from_th
     # Assert
     assert piled.dataset.signal_groups == direct.dataset.signal_groups == (2,)
     assert same_batches(drain(piled, n_epochs=1), drain(direct, n_epochs=1))
+
+
+@pytest.mark.parametrize("cached", [True, False], ids=["cache", "no-cache"])
+def test_build_training_loader_should_draw_from_bigwigs_what_it_draws_from_tracks(
+    corpus, bigwigs, cached, tmp_path
+):
+    """Test that a channel given as a bigWig reads as the track of its values.
+
+    Given:
+        The corpus's five tracks, as signals grouped one and two and a
+        control pair, and five bigWigs holding the same values in the
+        same grouping, with the window cache in a directory of its own
+        or with no cache.
+    When:
+        A loader is built from each, with one seed, and two epochs are
+        drawn from both.
+    Then:
+        The two streams should be equal batch for batch, so the count
+        filters, the outlier mask, the grouping and the mirroring of a
+        pair all read a bigWig as the track of its values.
+    """
+
+    # Arrange
+    # A directory of its own for each build, so neither can be served
+    # the other's entry.
+    cache_dirs = [str(tmp_path / name) if cached else False for name in "ab"]
+    signals, controls = bigwigs[:3], bigwigs[3:]
+    direct = loader.build_training_loader(
+        **arguments(
+            corpus,
+            controls=[[corpus.tracks[3], corpus.tracks[4]]],
+            min_counts=1,
+            cache_dir=cache_dirs[0],
+        )
+    )
+
+    # Act
+    read = loader.build_training_loader(
+        **arguments(
+            corpus,
+            signals=[signals[0], [signals[1], signals[2]]],
+            controls=[[controls[0], controls[1]]],
+            min_counts=1,
+            cache_dir=cache_dirs[1],
+        )
+    )
+
+    # Assert
+    assert read.dataset.signal_groups == direct.dataset.signal_groups == (1, 2)
+    assert same_batches(drain(read, n_epochs=2), drain(direct, n_epochs=2))
+
+
+def test_build_training_loader_should_read_a_bigwig_beside_tracks_in_one_group(
+    corpus, bigwigs, tmp_path
+):
+    """Test a group mixing a bigWig and a track.
+
+    Given:
+        The corpus's signals grouped one and two, and the same grouping
+        with the pair's first channel given as the bigWig of its values.
+    When:
+        A loader is built from each, with one seed, and one epoch is
+        drawn from both.
+    Then:
+        The two streams should be equal batch for batch.
+    """
+
+    # Arrange
+    direct = loader.build_training_loader(
+        **arguments(corpus, cache_dir=str(tmp_path / "a"))
+    )
+
+    # Act
+    mixed = loader.build_training_loader(
+        **arguments(
+            corpus,
+            signals=[corpus.tracks[0], [bigwigs[1], corpus.tracks[2]]],
+            cache_dir=str(tmp_path / "b"),
+        )
+    )
+
+    # Assert
+    assert same_batches(drain(mixed, n_epochs=1), drain(direct, n_epochs=1))
+
+
+def bigwig_signals(bigwigs, root):
+    """Copy the first three bigWigs under ``root``, so a test may touch them, and return them grouped."""
+
+    copies = [shutil.copy(path, root) for path in bigwigs[:3]]
+    return [copies[0], [copies[1], copies[2]]]
+
+
+def test_build_training_loader_should_reuse_an_entry_grouped_from_bigwigs(
+    corpus, bigwigs, tmp_path, capsys
+):
+    """Test the window cache over bigWig signals, hit on a second build.
+
+    Given:
+        A loader built from bigWig signals into a cache directory of
+        its own.
+    When:
+        It is built again from the same files.
+    Then:
+        The second build should report reusing the entry and draw the
+        first's batches.
+    """
+
+    # Arrange
+    given = arguments(
+        corpus,
+        signals=bigwig_signals(bigwigs, tmp_path),
+        cache_dir=str(tmp_path / "windows"),
+        verbose=True,
+    )
+    first = drain(loader.build_training_loader(**given), n_epochs=1)
+    capsys.readouterr()
+
+    # Act
+    second = drain(loader.build_training_loader(**given), n_epochs=1)
+
+    # Assert
+    assert "Reusing the window cache" in capsys.readouterr().out
+    assert same_batches(second, first)
+
+
+def test_build_training_loader_should_miss_its_entry_when_a_bigwig_is_touched(
+    corpus, bigwigs, tmp_path, capsys
+):
+    """Test that a bigWig given a later modification time misses the window cache.
+
+    Given:
+        A loader built from bigWig signals into a cache directory of
+        its own, and one of the bigWigs then given a later modification
+        time and nothing else.
+    When:
+        It is built again.
+    Then:
+        It should report no reuse, and leave a second entry beside the
+        first, a bigWig being keyed by its stat.
+    """
+
+    # Arrange
+    signals = bigwig_signals(bigwigs, tmp_path)
+    given = arguments(
+        corpus, signals=signals, cache_dir=str(tmp_path / "windows"), verbose=True
+    )
+    loader.build_training_loader(**given)
+    stat = os.stat(signals[0])
+    os.utime(signals[0], ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    capsys.readouterr()
+
+    # Act
+    loader.build_training_loader(**given)
+
+    # Assert
+    assert "Reusing the window cache" not in capsys.readouterr().out
+    windows = given["cache_dir"]
+    assert len([name for name in os.listdir(windows) if "." not in name]) == 2
+
+
+def test_build_training_loader_should_group_alignments_beside_a_bigwig(
+    alignment_corpus, tmp_path
+):
+    """Test a signal group holding piled-up alignments and a bigWig.
+
+    Given:
+        Two alignments as an unstranded `quadrat.managed.Alignments`
+        and a bigWig, in one signal group; and the same pair with the
+        alignments piled up directly.
+    When:
+        A loader is built from each, with one seed, and one epoch is
+        drawn from both.
+    Then:
+        Both should group the signal as one pair, and the streams
+        should be equal batch for batch.
+    """
+
+    # Arrange
+    corpus = alignment_corpus
+    aggregate = Aggregate(unstranded=True)
+    (pooled,) = pileup_alignments(
+        corpus.bams, corpus.fasta, str(tmp_path / "p"), aggregate=aggregate
+    )
+    bigwig = builders.write_bigwig(tmp_path / "s.bw", CHROM_SIZES, SIGNAL_ROWS[0])
+    shared = arguments(corpus, cache_dir=False)
+    direct = loader.build_training_loader(**dict(shared, signals=[[pooled, bigwig]]))
+
+    # Act
+    mixed = loader.build_training_loader(
+        **dict(shared, signals=[[managed.Alignments(corpus.bams, aggregate), bigwig]])
+    )
+
+    # Assert
+    assert mixed.dataset.signal_groups == direct.dataset.signal_groups == (2,)
+    assert same_batches(drain(mixed, n_epochs=1), drain(direct, n_epochs=1))
+
+
+def test_build_training_loader_should_refuse_a_bigwig_control_on_other_contig_names(
+    corpus, tmp_path
+):
+    """Test the contig check of a control given as a bigWig.
+
+    Given:
+        The corpus's loci on ``chr`` names, and a control bigWig
+        naming its contigs without the prefix.
+    When:
+        A loader is built.
+    Then:
+        It should raise `ValueError` naming the ``controls`` and the
+        bigWig, before anything is grouped.
+    """
+
+    # Arrange
+    sizes = {name[3:]: size for name, size in CHROM_SIZES.items()}
+    control = builders.write_bigwig(
+        tmp_path / "ensembl.bw", sizes, [(next(iter(sizes)), 5, 1.0)]
+    )
+    windows = tmp_path / "windows"
+
+    # Act
+    with pytest.raises(
+        ValueError, match=r"no `controls` track holds .*`\S*ensembl\.bw`\."
+    ):
+        loader.build_training_loader(
+            **arguments(corpus, controls=[control], cache_dir=str(windows))
+        )
+
+    # Assert
+    assert not windows.exists() or not [
+        name for name in os.listdir(windows) if "." not in name
+    ]
 
 
 def test_build_training_loader_should_reuse_piled_up_tracks_across_window_sets(
