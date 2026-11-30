@@ -4659,10 +4659,12 @@ def test_window_cache_key_should_notice_a_rewritten_track(tmp_path):
         They should differ, so a re-piled corpus is not read through an
         entry grouped from the previous one.
 
-    A track is hashed by its record and a stat of every file rather
-    than by its bytes, which is why this is worth pinning: the record
-    carries the row counts and the pileup arguments, so a regenerated
-    track almost always moves it.
+    A track directory is hashed by its record and a stat of every file
+    rather than by its bytes, which is why this is worth pinning: the
+    record carries the row counts and the pileup arguments, so a
+    regenerated track almost always moves it. A single file has no
+    record and is hashed by its stat alone; see the tests that touch
+    one in place.
     """
 
     # Arrange
@@ -4671,6 +4673,39 @@ def test_window_cache_key_should_notice_a_rewritten_track(tmp_path):
 
     # Act
     builders.write_track(given["signals"][0], [("chr1", 99, 1.0)])
+
+    # Assert
+    assert cache.window_cache_key(**given) != before
+
+
+def test_window_cache_key_should_notice_a_single_file_track_touched_in_place(
+    tmp_path,
+):
+    """Test the key's sensitivity to a single-file track's modification time.
+
+    Given:
+        An input set whose signal is one Parquet file rather than a
+        track directory, which is then given a later modification time
+        and nothing else.
+    When:
+        Keys are taken before and after.
+    Then:
+        They should differ, a single file having no record whose
+        contents could move the key, so its stat has to.
+    """
+
+    # Arrange
+    given = inputs(tmp_path)
+    given["signals"] = [
+        builders.write_flat_track(tmp_path / "s.parquet", [("chr1", 10, 1.0)])
+    ]
+    before = cache.window_cache_key(**given)
+    stat = os.stat(given["signals"][0])
+
+    # Act
+    os.utime(
+        given["signals"][0], ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000)
+    )
 
     # Assert
     assert cache.window_cache_key(**given) != before

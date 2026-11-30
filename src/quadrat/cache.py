@@ -722,6 +722,9 @@ def window_cache_key(
     the row count of every file and the pileup arguments that produced
     them, so a regenerated track almost always changes it, and the
     sizes and modification times catch one rewritten to the same shape.
+    A single file has no record, so it is hashed by its path and its
+    stat alone: a rewrite that keeps both its size and its modification
+    time is not noticed.
 
     The domain tag `_KEY_DOMAIN` names this package, so two packages
     that group the same tracks the same way never read each other's
@@ -2169,6 +2172,11 @@ def _hash_track(digest, path):
     """
 
     digest.update(os.path.abspath(path).encode())
+    if os.path.isfile(path):
+        # A single file has no record to carry its identity, so its
+        # stat is what moves the key.
+        digest.update("<file>:{}".format(file_stamp(path)).encode())
+        return
     manifest = read_manifest(path)
     digest.update(
         json.dumps(manifest, sort_keys=True).encode()
