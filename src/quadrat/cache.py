@@ -5,10 +5,13 @@ cache holds, `window_group_sums` for per-window totals over the same
 rows, the functions that key, write and read a persisted entry,
 `window_cache` that reads an entry or builds it, `joint_windows` that
 lays peaks and negatives out as one window set,
-`resolve_residency` that decides where a cache keeps its arrays, and
-`require_windows`, `require_index`, `track_list` and `window_columns`,
-the argument checks and the window decomposition this package's readers
-of window sets share.
+`resolve_residency` that decides where a cache keeps its arrays,
+`default_cache_dir` and `make_scratch_dir` that decide where entries
+and scratch directories go, `hash_reference` and `file_stamp` that a
+key folds a reference and a file in with, and `require_windows`,
+`require_index`, `track_list` and `window_columns`, the argument
+checks and the window decomposition this package's readers of window
+sets share.
 
 Everything here is package-internal: no name carries a ``# public``
 marker and none is re-exported from `quadrat`.
@@ -16,14 +19,17 @@ marker and none is re-exported from `quadrat`.
 
 import atexit
 import collections.abc
+import contextlib
 import functools
 import hashlib
+import itertools
 import json
 import multiprocessing
 import os
 import shutil
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy
 
@@ -33,6 +39,7 @@ from quadrat._engine import (
     fspath_or_none,
     import_on_first_use,
     item_list,
+    n_cpus,
     registered_frames,
     require_integer,
     transpile_intervals,
@@ -41,12 +48,15 @@ from quadrat.rules import as_exclusions, as_jitter
 from quadrat.stores import (
     ProcessLocalHandles,
     SequenceStore,
+    bigwig_windows,
     chrom_track,
     coverage_levels,
     coverage_runs,
-    track_frame,
+    open_track,
 )
 from quadrat.tables import (
+    BIGWIG,
+    COUNTS,
     COVERAGE_DELTAS,
     MANIFEST_VERSION,
     commit_directory,
@@ -82,6 +92,11 @@ RESIDENCIES = ("memory", "mapped")
 #: rather than once, so a process that sets it after importing this
 #: package is not left pointed at the real user cache.
 _CACHE_DIR_ENV = "QUADRAT_CACHE_DIR"
+
+
+#: The kinds of persisted entry `default_cache_dir` resolves a
+#: directory for, each a directory of its own under one root.
+_CACHE_KINDS = ("windows", "tracks")
 
 
 #: Where a scratch directory is made when none is named. Read on every
@@ -127,6 +142,18 @@ _NPY_HEADER_BYTES = 128
 #: last three being the widths ``pos``, ``val`` and ``chan`` are
 #: written at.
 _SITE_DTYPES = (numpy.int64, numpy.int32, numpy.float32, numpy.int16)
+
+#: The most bigWig channels a grouping or a total reads at once. What
+#: each holds while it reads, and so what this many hold together, is
+#: in `group_track`'s docstring. Nothing sets the budget but these two
+#: constants and the CPUs `quadrat._engine.n_cpus` finds, as it states.
+_BIGWIG_CHANNELS_AT_ONCE = 8
+
+#: The most threads figwig decodes one channel's reads on. figwig holds
+#: up to 256 decompressed data blocks per thread, so sizing this to the
+#: cores left over would let its buffers grow with the machine; capped,
+#: they are bounded by these two constants rather than by the core count.
+_FIGWIG_THREADS_PER_CHANNEL = 8
 
 #: The bounds a control is grouped over, i.e., the input window, where
 #: `group_track` defaults to the output window a signal is grouped
@@ -239,7 +266,7 @@ class WindowSignalCache(ProcessLocalHandles):
     ):
         """Group ``tracks`` over ``windows`` and hold the result.
 
-        The grouping is `group_track`'s, and as it states needs the
+        The grouping is `group_track`'s, and as it states may need the
         ``pileup`` extra and is unsupported concurrently in one process.
 
         :param windows: As `group_track` takes it.
@@ -344,9 +371,7 @@ class WindowSignalCache(ProcessLocalHandles):
                 meta=array_meta(arrays),
             )
 
-        if scratch_dir is None:
-            scratch_dir = os.environ.get(_SCRATCH_DIR_ENV) or None
-        root = tempfile.mkdtemp(prefix="quadrat-cache-", dir=scratch_dir)
+        root = make_scratch_dir("quadrat-cache-", scratch_dir)
         # Registered before the arrays are written, not after the cache
         # exists, so that every exit path from here on is covered: the
         # write failing, `array_meta` failing, or the process ending
@@ -545,38 +570,79 @@ class WindowSignalCache(ProcessLocalHandles):
         return arrays
 
 
-def default_cache_dir():
-    """Return where persisted entries go when the caller names no directory.
+def default_cache_dir(kind="windows"):
+    """Return where persisted entries of one kind go when the caller names no directory.
 
     Resolved from the environment on every call. ``QUADRAT_CACHE_DIR``
     wins, then the XDG convention, then a home-relative default -- so
     caching needs no configuration and relocating it needs one
-    variable.
+    variable. Each kind is a directory of its own under that root.
 
-    **Nothing in this package reclaims what accumulates here.** An
-    entry is keyed by the whole of what decides its contents, window
-    geometry included, so a sweep over geometries mints a fresh entry
-    per configuration and keeps every one of them; each is the size of
-    the grouped arrays, which is gigabytes at a realistic locus set.
+    **Nothing in this package reclaims what accumulates here.** A
+    window entry is keyed by the whole of what decides its contents,
+    window geometry included, so a sweep over geometries mints a fresh
+    entry per configuration and keeps every one of them; each is the
+    size of the grouped arrays, which is gigabytes at a realistic locus
+    set. A managed track entry, as `quadrat.managed.managed_tracks`
+    writes one, is keyed as `quadrat.managed.alignments_key` states,
+    so one is kept per alignment specification whatever the window
+    sets, and each is the Parquet tracks of one pileup over the whole
+    reference, which grow with the positions its alignments cover. The
+    key holds the package's version, so each release piles every
+    specification up again and leaves the earlier entries in place.
     There is no eviction, no age limit and no size cap, deliberately:
     a retention policy for someone else's disk is the caller's to set,
     and a sweep that deletes gigabytes should not be something a
     library does on its own initiative. A caller who needs the space
     bounded should point ``QUADRAT_CACHE_DIR`` somewhere they manage
     and delete entry directories outright -- each is self-contained,
-    and a missing one is a miss rather than an error.
+    and a missing one is a miss rather than an error. A window entry
+    built from managed tracks is keyed on their files, though, so
+    deleting a track entry also strands every window entry built from
+    it: the entry piled up in its place holds the same rows in new
+    files, which no such window entry's key names. Delete those window
+    entries with it.
+
+    :param kind: ``"windows"`` for window cache entries or
+        ``"tracks"`` for managed track entries.
+    :returns: The directory, as a `str`. It is not created.
+    :raises ValueError: if ``kind`` is neither.
     """
 
+    if kind not in _CACHE_KINDS:
+        raise ValueError(
+            "default_cache_dir resolves one of {}, got {!r}.".format(
+                ", ".join(repr(name) for name in _CACHE_KINDS), kind
+            )
+        )
     named = os.environ.get(_CACHE_DIR_ENV)
     if named:
-        return os.path.join(os.path.expanduser(named), "windows")
+        return os.path.join(os.path.expanduser(named), kind)
     xdg = os.environ.get("XDG_CACHE_HOME")
     root = (
         os.path.expanduser(xdg)
         if xdg
         else os.path.join(os.path.expanduser("~"), ".cache")
     )
-    return os.path.join(root, "quadrat", "windows")
+    return os.path.join(root, "quadrat", kind)
+
+
+def make_scratch_dir(prefix, scratch_dir=None):
+    """Create an empty scratch directory and return its path.
+
+    :param prefix: The directory name's prefix.
+    :param scratch_dir: Where to make it, or ``None`` for
+        ``QUADRAT_SCRATCH_DIR`` where that is set and the platform
+        temporary directory where not.
+    :returns: The directory, as a `str`. Removing it is the caller's.
+    :raises FileNotFoundError: if the directory to make it in does not
+        exist.
+    :raises OSError: if it cannot be made there.
+    """
+
+    if scratch_dir is None:
+        scratch_dir = os.environ.get(_SCRATCH_DIR_ENV) or None
+    return tempfile.mkdtemp(prefix=prefix, dir=scratch_dir)
 
 
 def window_cache_key(
@@ -616,16 +682,14 @@ def window_cache_key(
 
     Every input is a file, and one held in memory, whether a locus
     set, an exclusion list or a track, is refused rather than keyed.
+    A single file, a Parquet table or a bigWig, is keyed by its path
+    and its size and modification time, not its bytes, so one rewritten
+    in place to the same size within the same modification time is not
+    noticed; give a rewritten file a new name or a new modification
+    time.
 
-    **The reference is indexed before it is hashed.** A reference with
-    no FASTA index has one written beside it, as
-    `quadrat.stores.SequenceStore.contig_lengths` writes it, so the key
-    is the one a build over the reference, which indexes it, leaves
-    behind. A reference that exists and cannot be indexed, nothing
-    being writable beside it, is refused, since a training read takes
-    its sequence through the index. A reference that does not exist is
-    keyed by its path and an absent index, and left for whatever reads
-    it to refuse.
+    The reference is folded in as `hash_reference` states, indexed
+    first.
 
     :param signals: The signal tracks, in channel order, as
         `track_list` takes them, each a path. A single path is refused
@@ -672,8 +736,7 @@ def window_cache_key(
         for a ``max_jitter`` `quadrat.rules.as_jitter` refuses by type.
     :raises ValueError: for a ``max_jitter`` `quadrat.rules.as_jitter`
         refuses by value.
-    :raises OSError: if the reference exists and has no usable index,
-        and none can be written beside it, or cannot be read.
+    :raises OSError: for a reference `hash_reference` refuses.
 
     .. rubric:: Implementation notes
 
@@ -683,15 +746,8 @@ def window_cache_key(
     the row count of every file and the pileup arguments that produced
     them, so a regenerated track almost always changes it, and the
     sizes and modification times catch one rewritten to the same shape.
-
-    The reference is hashed through its index, not its sequence --
-    tens of kilobytes against gigabytes -- and `chrom_lengths` reads
-    the index too, so it is the part that decides anything here.
-
-    It is indexed first because the build writes an index where there
-    is none, after the key is taken: a key over the absent index would
-    file the first build's entry under a key no later run, which finds
-    the index, ever takes again.
+    A single file has no record; the contract above says how it is
+    keyed.
 
     The domain tag `_KEY_DOMAIN` names this package, so two packages
     that group the same tracks the same way never read each other's
@@ -720,16 +776,7 @@ def window_cache_key(
             digest.update(os.path.abspath(path).encode())
             _hash_file(digest, path)
 
-    digest.update(b"sequences")
-    digest.update(os.path.abspath(reference).encode())
-    # Indexed first, as the docstring states.
-    if os.path.exists(reference):
-        SequenceStore(reference).contig_lengths()
-    # The index rather than `reference` itself, for the reason in the
-    # notes, and through the normalized path: a name spelled with `str`
-    # from a `bytes` reference is a repr naming no file, and every
-    # absent index hashes alike, so two genomes would collide.
-    _hash_file(digest, reference + ".fai")
+    hash_reference(digest, reference)
 
     digest.update(
         json.dumps(
@@ -764,6 +811,64 @@ def window_cache_key(
             _hash_track(digest, path)
 
     return digest.hexdigest()
+
+
+def hash_reference(digest, reference):
+    """Fold a reference's identity into ``digest``: its path and its index.
+
+    A reference with no FASTA index has one written beside it first,
+    as `quadrat.stores.SequenceStore.contig_lengths` writes it, and its
+    ``.fai`` is hashed rather than its sequence. A reference that exists
+    and cannot be indexed, nothing being writable beside it, is
+    refused, since a training read takes its sequence through the
+    index. A reference that does not exist is folded in by its path and
+    an absent index, and left for whatever reads it to refuse. The
+    refusal of a reference that is not a path stays with each caller,
+    as `quadrat._engine.fspath_or_none` says a refusal does.
+
+    :param digest: A `hashlib` hash object, updated in place.
+    :param reference: The reference, as a `str`.
+    :raises OSError: if the reference exists and has no usable index,
+        and none can be written beside it, or cannot be read.
+
+    .. rubric:: Implementation notes
+
+    Through the index rather than the sequence -- tens of kilobytes
+    against gigabytes -- and `quadrat.reference.chrom_lengths` reads
+    the index too, so it is the part that decides anything a key
+    covers.
+
+    Indexed first because a build writes an index where there is none,
+    after the key is taken: a key over the absent index would file the
+    first build's entry under a key no later run, which finds the
+    index, ever takes again.
+    """
+
+    digest.update(b"sequences")
+    digest.update(os.path.abspath(reference).encode())
+    if os.path.exists(reference):
+        SequenceStore(reference).contig_lengths()
+    # The index rather than `reference` itself, and through the
+    # normalized path: a name spelled with `str` from a `bytes`
+    # reference is a repr naming no file, and every absent index
+    # hashes alike, so two genomes would collide.
+    _hash_file(digest, reference + ".fai")
+
+
+def file_stamp(path):
+    """Return a file's size and modification time, as the text a key folds in.
+
+    What a key holds for a file it does not hash by content, as
+    `window_cache_key` holds a track's Parquet files.
+
+    :param path: The file, as a `str`.
+    :returns: ``"<size>:<mtime_ns>"``.
+    :raises OSError: if the file cannot be stat'd, `FileNotFoundError`
+        included.
+    """
+
+    info = os.stat(path)
+    return "{}:{}".format(info.st_size, info.st_mtime_ns)
 
 
 def read_window_cache(cache_dir, key, residency=None):
@@ -975,8 +1080,9 @@ def window_cache(
     The signals are grouped over each window's ``bound_columns`` and
     the controls over its ``in_start`` and ``in_end``.
 
-    A hit needs nothing of the ``pileup`` extra. A build needs it, and
-    is unsupported concurrently in one process, as `group_track` states.
+    A hit needs nothing of the ``pileup`` extra. A build needs it where
+    `group_track` states it does, and is unsupported concurrently in
+    one process, as `group_track` states.
 
     Whatever ``windows_factory`` or `group_track` raises on a build
     propagates.
@@ -1168,7 +1274,7 @@ def track_list(caller, label, tracks):
     """Return a one-track-per-channel argument as a list, refusing a single track.
 
     The elements are not looked at: each is refused or read by
-    `quadrat.stores.track_frame` when it is opened.
+    `quadrat.stores.open_track` when it is opened.
 
     :param caller: The name of the function the tracks were given to,
         for the message.
@@ -1293,25 +1399,48 @@ def group_track(windows, tracks, bound_columns=("sig_start", "sig_end")):
     covered by two overlapping windows is stored once per window, and
     that duplication is the price of a read that needs no search.
 
-    Each channel is grouped as its track's ``signal`` says; see
-    `quadrat.read_manifest`. A channel of counts holds a row per
-    recorded position inside a window. A channel of coverage deltas
-    holds a row per base inside a window where the coverage is not
-    zero, the row's value being that coverage as
-    `quadrat.stores.coverage_levels` sums it, so it reads back as
+    Each channel is grouped as its track's kind says: a table as its
+    ``signal`` says, as `quadrat.read_manifest` states, or a bigWig. A
+    channel of counts holds a row per recorded position inside a window.
+    A channel of coverage deltas holds a row per base inside a window
+    where the coverage is not zero, the row's value being that coverage
+    as `quadrat.stores.coverage_levels` sums it, so it reads back as
     per-base coverage like any other row. Coverage is therefore dense
     inside a covered window: a channel of it costs up to one row per
-    base of every window, at the 10 bytes a row the result holds, so
-    the result is bounded by the windows times their width times the
+    base of every window, at the 10 bytes a row the result holds, so the
+    result is bounded by the windows times their width times the
     channels of coverage, where counts are bounded by the positions
     recorded. That is more than a dense ``float32`` array of the same
     coverage would hold. Size a window set with coverage channels by
     that bound rather than by the rows its tracks hold; a
-    `WindowSignalCache.window` draw scatters every row of its window,
-    so it slows in the same proportion.
+    `WindowSignalCache.window` draw scatters every row of its window, so
+    it slows in the same proportion.
 
-    Needs the ``pileup`` extra, which installs the engine the grouping
-    runs on. Concurrent calls in one process are unsupported;
+    A bigWig channel holds a row per base inside a window whose
+    ``float32`` value is not all zero bits -- so a ``-0.0`` is a row,
+    and scatters back to the bytes a dense read holds -- and what that
+    costs is the bigWig's. One of 5' counts, as ``figwig bam2bw`` writes
+    for an ATAC experiment, is as sparse as the counts track of the same
+    reads. One of coverage or fold-change is dense inside its windows
+    and is bounded as a channel of coverage deltas is. Reading bigWigs
+    also holds a transient beside the result. Up to eight channels are
+    read at once, and each holds a chunk of dense ``float32`` as
+    `quadrat.stores.bigwig_windows` bounds it, typically 64 MiB, and a
+    mask of a quarter of it; figwig's buffers for its reads, about 64
+    MiB at the 32 KiB blocks ENCODE's bigWigs are written in, more where
+    a read spans more blocks; and 26 bytes a site while it finds them.
+    That is typically about 1.1 GiB across eight channels plus the
+    sites, which for a dense bigWig, every base a site, come to about
+    420 MiB a channel, 3.3 GiB across eight. Each read also scans the
+    bigWig's whole index, so windows of many widths, or on many contigs,
+    cost many reads; `quadrat.stores.bigwig_windows` states how many and
+    what each costs.
+
+    Needs the ``pileup`` extra, which installs the engine a channel of
+    counts is joined on, wherever a channel is of counts; channels of
+    coverage deltas and bigWigs are grouped without it. This is the one
+    statement of when a read of tracks needs the extra, which the
+    callers point to. Concurrent calls in one process are unsupported;
     `quadrat._engine` says why.
 
     :param windows: A `polars.DataFrame` carrying ``chrom`` and the
@@ -1322,7 +1451,7 @@ def group_track(windows, tracks, bound_columns=("sig_start", "sig_end")):
         its entry would be a miss.
     :param tracks: One track per channel, in channel order, as
         `track_list` takes them, each of any shape
-        `quadrat.stores.track_frame` accepts.
+        `quadrat.stores.open_track` accepts.
     :param bound_columns: The window's start and end column names.
         The signal is grouped over the output window and a control over
         the wider input window, which is the whole of why this is a
@@ -1352,10 +1481,12 @@ def group_track(windows, tracks, bound_columns=("sig_start", "sig_end")):
         ``tracks`` is a single track or an unordered collection of
         them, or if a track is of no shape a track can take.
     :raises ValueError: if there are more channels than ``int16`` can
-        index, or for a track `quadrat.stores.track_frame` refuses.
+        index, or for a track `quadrat.stores.open_track` refuses or a
+        bigWig figwig cannot read.
     :raises FileNotFoundError: if a track path does not exist.
-    :raises OSError: for a track `quadrat.stores.track_frame` cannot read.
-    :raises ImportError: if the ``pileup`` extra is not installed.
+    :raises OSError: for a track `quadrat.stores.open_track` cannot read.
+    :raises ImportError: if a channel is of counts and the ``pileup``
+        extra is not installed.
 
     .. rubric:: Implementation notes
 
@@ -1391,6 +1522,15 @@ def group_track(windows, tracks, bound_columns=("sig_start", "sig_end")):
     not zero are expanded to bases, straight into the narrow site
     columns, so the transient is the result's own sites rather than
     every base of every window.
+
+    A bigWig channel goes through neither, because its values sit
+    behind an index that answers windows rather than rows. figwig reads
+    each window's per-base values, in dense ``float32`` chunks of a
+    bounded size (`quadrat.stores.bigwig_windows`), and every base that
+    is a row, as stated above, becomes a site (`_bigwig_sites`). A
+    contig's bigWig channels are read several at a time
+    (`_bigwig_channel_reads`), so a dense build peaks higher than the
+    figures below by the transient stated above.
 
     A contig's sites are put in order by one stable sort over a single
     integer key, the window index, the offset and the channel packed
@@ -1446,112 +1586,132 @@ def group_track(windows, tracks, bound_columns=("sig_start", "sig_end")):
 
     starts, ends, groups = window_columns(windows, bound_columns)
 
-    sql = _signal_sql()
-    frames = [track_frame(track) for track in tracks]
+    frames = [open_track(track) for track in tracks]
+    # Transpiled only for a channel of counts; see the docstring.
+    sql = _signal_sql() if any(signal == COUNTS for _, signal, _ in frames) else None
     counts = numpy.zeros(n_windows, dtype=numpy.int64)
     gathered = []
     # The widest window bounds every offset, which is what lets one
     # integer key order a contig's sites; see `_site_order`.
     width = max(1, int((ends - starts).max())) if n_windows else 1
 
-    for chrom, rows in groups:
-        placed = polars.DataFrame(
-            {
-                "idx": rows.astype(numpy.int64),
-                "chrom": numpy.repeat(str(chrom), len(rows)),
-                "wstart": starts[rows],
-                "wend": ends[rows],
-            },
-            schema={
-                "idx": polars.Int64,
-                "chrom": polars.Utf8,
-                "wstart": polars.Int64,
-                "wend": polars.Int64,
-            },
-        )
+    # One pool for every contig; see `_bigwig_channel_reads`.
+    with _bigwig_channel_reads(frames) as read_bigwigs:
+        for chrom, rows in groups:
+            placed = polars.DataFrame(
+                {
+                    "idx": rows.astype(numpy.int64),
+                    "chrom": numpy.repeat(str(chrom), len(rows)),
+                    "wstart": starts[rows],
+                    "wend": ends[rows],
+                },
+                schema={
+                    "idx": polars.Int64,
+                    "chrom": polars.Utf8,
+                    "wstart": polars.Int64,
+                    "wend": polars.Int64,
+                },
+            )
 
-        # Every channel of counts in one join per contig; see the
-        # notes. A channel of coverage deltas is grouped beside it.
-        rowsets = []
-        parts = []
-        # Whether a channel of counts records a position twice on this
-        # contig, the one way two sites can share a window, an offset
-        # and a channel; see `_site_order`.
-        repeated = False
-        for channel, (frame, signal, scale) in enumerate(frames):
-            on_contig = frame.filter(polars.col("chrom") == str(chrom))
-            if signal == COVERAGE_DELTAS:
-                read = chrom_track(on_contig)
-                if read is not None:
-                    parts.append(
-                        _coverage_sites(read, scale, rows, starts, ends, channel)
-                    )
-                continue
-            rowset = on_contig.select(
-                polars.col("chrom").cast(polars.Utf8),
-                polars.col("pos").cast(polars.Int64).alias("cstart"),
-                (polars.col("pos").cast(polars.Int64) + 1).alias("cend"),
-                polars.col("value").cast(polars.Float64),
-                polars.lit(channel, dtype=polars.Int16).alias("chan"),
-            ).collect()
-            # Skipped rather than concatenated. Every part is built by
-            # the select above and so carries the same schema, empty or
-            # not, which `concat` would accept -- this drops the copy
-            # and the pass over it, not a failure.
-            if rowset.height:
-                rowsets.append(rowset)
-                repeated = repeated or bool(rowset["cstart"].is_duplicated().any())
-        if rowsets:
-            rowset = rowsets[0] if len(rowsets) == 1 else polars.concat(rowsets)
-            with registered_frames({WINDOWS_TABLE: placed, TRACK_TABLE: rowset}) as pb:
-                hits = pb.sql(sql).collect()
-            if hits.height:
-                # Narrowed as they leave the join, before anything is
-                # concatenated or ordered, so every copy below is made
-                # at the widths the result keeps; see the notes.
-                parts.append(
-                    tuple(
-                        hits[column].to_numpy().astype(dtype, copy=False)
-                        for column, dtype in zip(
-                            ("idx", "offset", "value", "chan"), _SITE_DTYPES
+            # Every channel of counts in one join per contig; see the
+            # notes. A channel of coverage deltas is grouped beside it.
+            rowsets = []
+            parts = []
+            # Whether a channel of counts records a position twice on this
+            # contig, the one way two sites can share a window, an offset
+            # and a channel; see `_site_order`.
+            repeated = False
+            for channel, (frame, signal, scale) in enumerate(frames):
+                if signal == BIGWIG:
+                    continue
+                on_contig = frame.filter(polars.col("chrom") == str(chrom))
+                if signal == COVERAGE_DELTAS:
+                    read = chrom_track(on_contig)
+                    if read is not None:
+                        parts.append(
+                            _coverage_sites(read, scale, rows, starts, ends, channel)
+                        )
+                    continue
+                rowset = on_contig.select(
+                    polars.col("chrom").cast(polars.Utf8),
+                    polars.col("pos").cast(polars.Int64).alias("cstart"),
+                    (polars.col("pos").cast(polars.Int64) + 1).alias("cend"),
+                    polars.col("value").cast(polars.Float64),
+                    polars.lit(channel, dtype=polars.Int16).alias("chan"),
+                ).collect()
+                # Skipped rather than concatenated. Every part is built by
+                # the select above and so carries the same schema, empty or
+                # not, which `concat` would accept -- this drops the copy
+                # and the pass over it, not a failure.
+                if rowset.height:
+                    rowsets.append(rowset)
+                    repeated = repeated or bool(rowset["cstart"].is_duplicated().any())
+            # Every bigWig channel at once. Chained rather than looped,
+            # so no loop name keeps the last channel's sites alive once
+            # ``parts`` is released.
+            parts.extend(
+                itertools.chain.from_iterable(
+                    sites
+                    for _, sites in read_bigwigs(
+                        lambda channel, reader, threads: _bigwig_sites(
+                            reader, chrom, rows, starts, ends, channel, threads
                         )
                     )
                 )
-        # A contig no channel records leaves nothing to order.
-        if not parts:
-            continue
-        if len(parts) == 1:
-            index, offset, value, channel_of = parts[0]
-        else:
-            index, offset, value, channel_of = (
-                numpy.concatenate([part[column] for part in parts])
-                for column in range(4)
             )
-        del parts
-        if not len(index):
-            continue
+            if rowsets:
+                rowset = rowsets[0] if len(rowsets) == 1 else polars.concat(rowsets)
+                with registered_frames(
+                    {WINDOWS_TABLE: placed, TRACK_TABLE: rowset}
+                ) as pb:
+                    hits = pb.sql(sql).collect()
+                if hits.height:
+                    # Narrowed as they leave the join, before anything is
+                    # concatenated or ordered, so every copy below is made
+                    # at the widths the result keeps; see the notes.
+                    parts.append(
+                        tuple(
+                            hits[column].to_numpy().astype(dtype, copy=False)
+                            for column, dtype in zip(
+                                ("idx", "offset", "value", "chan"), _SITE_DTYPES
+                            )
+                        )
+                    )
+            # A contig no channel records leaves nothing to order.
+            if not parts:
+                continue
+            if len(parts) == 1:
+                index, offset, value, channel_of = parts[0]
+            else:
+                index, offset, value, channel_of = (
+                    numpy.concatenate([part[column] for part in parts])
+                    for column in range(4)
+                )
+            del parts
+            if not len(index):
+                continue
 
-        # Sorted per contig rather than once over every contig's hits
-        # together. A window belongs to one contig, so these index
-        # ranges are disjoint between iterations and each can be
-        # ordered and ranked on its own -- which matters because a
-        # sort is super-linear: one pass over everything measured
-        # nearly three times the cost of the same rows sorted in
-        # tenths.
-        order = _site_order(
-            index, offset, value, channel_of, width, n_channels, repeated
-        )
-        # One column at a time, so only one unordered copy is ever
-        # alive beside the ordered ones.
-        index = index[order]
-        offset = offset[order]
-        value = value[order]
-        channel_of = channel_of[order]
-        del order
-        gathered.append((index, offset, value, channel_of))
-        # Per window over every channel at once, which is the only
-        # breakdown anything reads: the result has no channel axis.
-        counts += numpy.bincount(index, minlength=n_windows)
+            # Sorted per contig rather than once over every contig's hits
+            # together. A window belongs to one contig, so these index
+            # ranges are disjoint between iterations and each can be
+            # ordered and ranked on its own -- which matters because a
+            # sort is super-linear: one pass over everything measured
+            # nearly three times the cost of the same rows sorted in
+            # tenths.
+            order = _site_order(
+                index, offset, value, channel_of, width, n_channels, repeated
+            )
+            # One column at a time, so only one unordered copy is ever
+            # alive beside the ordered ones.
+            index = index[order]
+            offset = offset[order]
+            value = value[order]
+            channel_of = channel_of[order]
+            del order
+            gathered.append((index, offset, value, channel_of))
+            # Per window over every channel at once, which is the only
+            # breakdown anything reads: the result has no channel axis.
+            counts += numpy.bincount(index, minlength=n_windows)
 
     offsets = numpy.zeros(n_windows + 1, dtype=numpy.int64)
     numpy.cumsum(counts, out=offsets[1:])
@@ -1588,9 +1748,9 @@ def window_group_sums(
 ):
     """Return the total signal per window per channel group, without densifying.
 
-    The arithmetic is exact rather than approximate, in ``float64``,
-    and per window rather than per batch, so a locus's total does not
-    depend on how the windows were batched.
+    The totals are summed in ``float64``, per window rather than per
+    batch, so a locus's total does not depend on how the windows were
+    batched.
 
     A channel's total over a window is what its rows in that window's
     run of a `group_track` read add up to, whichever its track's
@@ -1609,6 +1769,14 @@ def window_group_sums(
     too. Nothing refuses a band for the kind of channel it is applied
     to.
 
+    On a bigWig channel the total is its per-base values summed over the
+    window, read as `quadrat.stores.bigwig_windows` reads them, so a NaN
+    counts as zero. Whether that is a count, an area or something else
+    is the bigWig's to say: a bigWig of 5' counts totals as the counts
+    track of the same reads does, and one of coverage as a channel of
+    coverage deltas does. Reading bigWigs holds the transient
+    `group_track` states, less the sites.
+
     :param windows: A `polars.DataFrame` carrying ``chrom`` and the
         two columns ``bound_columns`` names, one row per window.
     :param tracks: One track per channel, in channel order, as
@@ -1620,13 +1788,13 @@ def window_group_sums(
     :returns: A `torch.Tensor` of shape ``(len(windows),
         len(channel_group_sizes))`` and dtype ``float32``.
     :raises ValueError: if ``channel_group_sizes`` does not sum to
-        the channel count, or for a track `quadrat.stores.track_frame`
-        refuses.
+        the channel count, or for a track `quadrat.stores.open_track`
+        refuses or a bigWig figwig cannot read.
     :raises TypeError: if ``tracks`` is a single track or an unordered
         collection of them, or if a track is of no shape a track can
         take.
     :raises FileNotFoundError: if a track path does not exist.
-    :raises OSError: for a track `quadrat.stores.track_frame` cannot read.
+    :raises OSError: for a track `quadrat.stores.open_track` cannot read.
 
     .. rubric:: Implementation notes
 
@@ -1645,11 +1813,11 @@ def window_group_sums(
     A second reader of the same rows as `group_track`, kept because
     the two are reachable from different installs rather than because
     the arithmetic differs. This one touches ``polars`` and ``torch``,
-    both base dependencies; `group_track` reaches ``giql`` through
-    `_signal_sql` and ``polars_bio`` through `registered_frames`, and
-    those two are exactly what the ``pileup`` extra installs. So a
-    caller who only has the base install can total a window set and
-    cannot group one, which is the distinct reason this exists and
+    both base dependencies; `group_track` joins a channel of counts
+    through ``giql`` and ``polars_bio``, which are exactly what the
+    ``pileup`` extra installs. So a caller who only has the base
+    install can total any window set, and can group one only where no
+    channel is of counts, which is the distinct reason this exists and
     the exemption from the rule its sibling's notes state.
 
     The per-contig sort is not incidental. The prefix sums below need
@@ -1665,6 +1833,20 @@ def window_group_sums(
     each run's level times its width. Nothing per base is built, so a
     coverage channel costs about what a channel of counts with the same
     rows does.
+
+    A bigWig channel is the exception: it has no rows to sum, so it is
+    totalled by reading every base of every window through
+    `quadrat.stores.bigwig_windows` and summing each window's row. That
+    costs a read of the windows, as grouping them does, rather than the
+    prefix sums a track takes, and it is a sum per window rather than a
+    difference of sums, so a value outside the window cannot cancel one
+    inside it, though values inside one window still cancel as
+    ``float64`` sums do. The windows are decoded again for each total asked
+    of them and to group them, where a track's totals are prefix sums;
+    measured, a total is a small part of a grouping -- 0.07 s against
+    3.86 s for 8 channels over 8,000 windows -- so the reads are not
+    shared. What each read costs is as `quadrat.stores.bigwig_windows`
+    states.
     """
 
     polars = import_on_first_use("polars")
@@ -1694,17 +1876,30 @@ def window_group_sums(
 
     # Resolved once per track, before any contig, so a directory is
     # verified complete, and verified once rather than once per contig.
-    frames = [track_frame(track) for track in tracks]
+    frames = [open_track(track) for track in tracks]
 
-    for chrom, rows in groups:
-        lo, hi = starts[rows], ends[rows]
-        for channel, (frame, signal, scale) in enumerate(frames):
-            read = chrom_track(frame.filter(polars.col("chrom") == str(chrom)))
-            if read is None:
-                continue
-            totals[rows, group_of[channel]] += _window_totals(
-                read, signal, scale, lo, hi
-            )
+    # One pool for every contig; see `_bigwig_channel_reads`.
+    with _bigwig_channel_reads(frames) as read_bigwigs:
+        for chrom, rows in groups:
+            lo, hi = starts[rows], ends[rows]
+            # Every bigWig channel at once, in the order
+            # `_bigwig_channel_reads` answers.
+            for channel, chunks in read_bigwigs(
+                lambda channel, reader, threads: _bigwig_totals(
+                    reader, chrom, rows, starts, ends, threads
+                )
+            ):
+                for chunk, total in chunks:
+                    totals[chunk, group_of[channel]] += total
+            for channel, (frame, signal, scale) in enumerate(frames):
+                if signal == BIGWIG:
+                    continue
+                read = chrom_track(frame.filter(polars.col("chrom") == str(chrom)))
+                if read is None:
+                    continue
+                totals[rows, group_of[channel]] += _window_totals(
+                    read, signal, scale, lo, hi
+                )
 
     return torch.from_numpy(totals.astype(numpy.float32))
 
@@ -1824,6 +2019,114 @@ def _coverage_sites(read, scale, rows, starts, ends, channel):
     )
 
 
+@contextlib.contextmanager
+def _bigwig_channel_reads(frames):
+    """Yield a function mapping a read over the bigWig channels of ``frames``.
+
+    ``frames`` are the ``(reader, signal, scale)`` of every channel, as
+    `quadrat.stores.open_track` answers them. The function takes
+    ``read(channel, reader, threads)`` and answers ``(channel, result)``
+    for the bigWig channels alone, in channel order, so a caller folds
+    them in an order that does not depend on which thread finished
+    first. The channels are read up to `_BIGWIG_CHANNELS_AT_ONCE` at a
+    time on one pool that lives as long as the context, each decoding on
+    its share of the cores this process may use, up to
+    `_FIGWIG_THREADS_PER_CHANNEL`. With one bigWig channel, or none, no
+    channel pool is started, and a channel's reads still decode on up
+    to `_FIGWIG_THREADS_PER_CHANNEL` threads.
+
+    .. rubric:: Implementation notes
+
+    Threads, not processes, because what a channel's read spends its
+    time on, i.e., figwig's decoding and `numpy`'s scans and copies, runs
+    without the GIL, and a thread shares the windows and the readers a
+    process would have to be sent. Reading channels one after another
+    held a 36-channel build to about 1.5 cores of a 256-core machine:
+    one channel of one contig is too few of figwig's batches to spread.
+
+    Not `figwig.read_bigwig`, which reads several files on one pool
+    already, because it reads them into one array: a chunk would grow
+    with the channel count, a contig one file lacks would warn per
+    file, a bigWig holding no data has no reader to give it, and every
+    channel would need the shift of a window before base 0 that
+    `quadrat.stores.bigwig_windows` makes. Each channel read on its own
+    keeps one rule for all of that.
+    """
+
+    channels = [
+        (channel, reader)
+        for channel, (reader, signal, _) in enumerate(frames)
+        if signal == BIGWIG
+    ]
+    cores = n_cpus()
+    workers = max(1, min(len(channels), _BIGWIG_CHANNELS_AT_ONCE, cores))
+    threads = max(1, min(_FIGWIG_THREADS_PER_CHANNEL, cores // workers))
+
+    if workers == 1:
+        yield lambda read: [(c, read(c, r, threads)) for c, r in channels]
+        return
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        yield lambda read: list(
+            pool.map(lambda item: (item[0], read(item[0], item[1], threads)), channels)
+        )
+
+
+def _bigwig_sites(reader, chrom, rows, starts, ends, channel, threads):
+    """Return a contig's bigWig values at every base of its windows that is a site.
+
+    The bigWig counterpart of `_coverage_sites`: a list of ``(index,
+    offset, value, chan)`` at `_SITE_DTYPES`, one tuple per chunk
+    `quadrat.stores.bigwig_windows` reads, each holding one entry per
+    site, and empty where no window on the contig holds one. A site is
+    a base `group_track` states is a row. Needs nothing the ``pileup``
+    extra installs.
+
+    .. rubric:: Implementation notes
+
+    A chunk's sites are found as flat positions, one ``int64`` a site,
+    and turned into the window in place -- ``mode="clip"`` lets
+    `numpy.ndarray.take` write into the array it reads, which the
+    default mode buffers, and every position is in range by
+    construction -- so beside the chunk
+    the transient is that array, the offset taken from it, and the
+    narrowed columns, about 26 bytes a site. The chunk is released as
+    soon as its sites are taken, so the next is not read beside it.
+    """
+
+    index_dtype, offset_dtype, value_dtype, chan_dtype = _SITE_DTYPES
+    parts = []
+    for chunk, values in bigwig_windows(reader, chrom, rows, starts, ends, threads):
+        width = values.shape[1]
+        flat = numpy.flatnonzero(values.view(numpy.uint32))
+        value = values.reshape(-1)[flat].astype(value_dtype, copy=False)
+        del values
+        if not len(flat):
+            continue
+        offset = (flat % width).astype(offset_dtype)
+        flat //= width
+        index = chunk.astype(index_dtype, copy=False).take(flat, out=flat, mode="clip")
+        parts.append(
+            (index, offset, value, numpy.full(len(flat), channel, dtype=chan_dtype))
+        )
+    return parts
+
+
+def _bigwig_totals(reader, chrom, rows, starts, ends, threads):
+    """Return a contig's bigWig totals over its windows, as ``(rows, totals)`` a chunk.
+
+    Each window's per-base values summed in ``float64``, one entry per
+    chunk `quadrat.stores.bigwig_windows` reads. The chunk is released
+    as soon as it is summed, so the next is not read beside it. Needs
+    nothing the ``pileup`` extra installs.
+    """
+
+    totals = []
+    for chunk, values in bigwig_windows(reader, chrom, rows, starts, ends, threads):
+        totals.append((chunk, values.sum(axis=1, dtype=numpy.float64)))
+        del values
+    return totals
+
+
 def _site_order(index, offset, value, channel_of, width, n_channels, repeated):
     """Return the permutation that puts a contig's sites in the order `group_track` keeps.
 
@@ -1861,6 +2164,8 @@ def _window_totals(read, signal, scale, starts, ends):
         return numpy.bincount(
             window, weights=level * (right - left), minlength=len(starts)
         )
+    if signal != COUNTS:
+        raise ValueError("A channel read as {!r} has no rows to total.".format(signal))
     cumulative = numpy.concatenate(([0.0], numpy.cumsum(values, dtype=numpy.float64)))
     return (
         cumulative[numpy.searchsorted(positions, ends, side="left")]
@@ -2090,6 +2395,10 @@ def _hash_track(digest, path):
     """
 
     digest.update(os.path.abspath(path).encode())
+    if os.path.isfile(path):
+        # A single file has no record; see `window_cache_key`.
+        digest.update("<file>:{}".format(file_stamp(path)).encode())
+        return
     manifest = read_manifest(path)
     digest.update(
         json.dumps(manifest, sort_keys=True).encode()
@@ -2104,8 +2413,9 @@ def _hash_track(digest, path):
     for name in entries:
         if not name.endswith(".parquet"):
             continue
-        info = os.stat(os.path.join(path, name))
-        digest.update("{}:{}:{}".format(name, info.st_size, info.st_mtime_ns).encode())
+        digest.update(
+            "{}:{}".format(name, file_stamp(os.path.join(path, name))).encode()
+        )
 
 
 def _reap_scratch(root, owner_pid):

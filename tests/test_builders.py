@@ -16,6 +16,8 @@ import gzip
 import os
 from collections import Counter
 
+import figwig
+import numpy
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -1910,7 +1912,563 @@ def test_write_flat_track_should_write_a_track_the_package_reads(tmp_path):
     written = builders.write_flat_track(str(tmp_path / "read.parquet"), rows)
 
     # Act
-    table = stores.track_frame(written)[0].collect()
+    table = stores.open_track(written)[0].collect()
 
     # Assert
     assert sorted(table.select("chrom", "pos", "value").rows()) == sorted(rows)
+
+
+def first_leaf_item(path):
+    """Return the 32 bytes of the first leaf item of a bigWig's data index."""
+
+    with open(path, "rb") as handle:
+        handle.seek(builders.bigwig_layout(path)["index"] + 4)
+        return handle.read(32)
+
+
+def test_write_bigwig_should_write_unsorted_rows_a_reader_reads_back(tmp_path):
+    """Test the bigWig builder over rows in no order, of one base and of several.
+
+    Given:
+        Rows out of contig and position order, some ``(chrom, pos,
+        value)`` and some ``(chrom, start, end, value)``.
+    When:
+        They are written as a bigWig and read back through figwig.
+    Then:
+        Every base should hold its row's value and every other base
+        zero, so the order the rows came in is the writer's problem.
+    """
+
+    # Arrange
+    rows = [("chr2", 3, 2.0), ("chr1", 6, 9, 1.5), ("chr1", 2, 4.0)]
+
+    # Act
+    path = builders.write_bigwig(tmp_path / "s.bw", {"chr1": 20, "chr2": 10}, rows)
+
+    # Assert
+    reader = figwig.BigWigReader(path)
+    assert reader.read(["chr1"], [0], 10)[0].tolist() == [
+        0,
+        0,
+        4.0,
+        0,
+        0,
+        0,
+        1.5,
+        1.5,
+        1.5,
+        0,
+    ]
+    assert reader.read(["chr2"], [0], 5)[0].tolist() == [0, 0, 0, 2.0, 0]
+
+
+def test_write_bigwig_should_keep_a_zero_interval_only_when_missing_is_nan(tmp_path):
+    """Test what the bigWig builder's ``missing`` decides about zero values.
+
+    Given:
+        A ``-0.0`` interval beside a ``1.0`` one, written once at the
+        default ``missing`` and once at NaN.
+    When:
+        They are written.
+    Then:
+        Read back as raw ``float32`` bits, only the NaN-written file
+        should hold the sign bit of ``-0.0``.
+    """
+
+    # Arrange
+    rows = [("chr1", 3, -0.0), ("chr1", 4, 1.0)]
+
+    # Act
+    default = builders.write_bigwig(tmp_path / "a.bw", {"chr1": 10}, rows)
+    kept = builders.write_bigwig(
+        tmp_path / "b.bw", {"chr1": 10}, rows, missing=float("nan")
+    )
+
+    # Assert
+    bits = [
+        figwig.BigWigReader(path).read(["chr1"], [3], 1)[0].view("uint32").tolist()
+        for path in (default, kept)
+    ]
+    assert bits == [[0], [0x80000000]]
+
+
+def test_interval_bases_should_expand_each_interval_to_float32_bases():
+    """Test the oracle every bigWig-against-track comparison is made over.
+
+    Given:
+        A one-base row and a three-base interval of a value ``float32``
+        cannot hold exactly.
+    When:
+        They are expanded to bases.
+    Then:
+        The one-base row should pass through and the interval become
+        three rows, every value rounded to ``float32``.
+    """
+
+    # Act
+    bases = builders.interval_bases([("chr1", 2, 0.1), ("chr2", 5, 8, 0.1)])
+
+    # Assert
+    rounded = float(numpy.float32(0.1))
+    assert bases == [
+        ("chr1", 2, rounded),
+        ("chr2", 5, rounded),
+        ("chr2", 6, rounded),
+        ("chr2", 7, rounded),
+    ]
+
+
+def test_write_bigwig_and_track_should_write_the_same_values_twice(tmp_path):
+    """Test the pair of files every bigWig comparison is made between.
+
+    Given:
+        Rows holding a one-base value and an interval.
+    When:
+        They are written as a bigWig and a track.
+    Then:
+        The bigWig, read through figwig, should hold at each base what
+        the track's rows hold there.
+    """
+
+    # Arrange
+    rows = [("chr1", 2, 4.0), ("chr1", 6, 9, 1.5)]
+
+    # Act
+    bigwig, track = builders.write_bigwig_and_track(tmp_path, {"chr1": 20}, rows)
+
+    # Assert
+    dense = [0.0] * 12
+    for _, pos, value in stores.open_track(track)[0].collect().rows():
+        dense[pos] += value
+    assert figwig.BigWigReader(bigwig).read(["chr1"], [0], 12)[0].tolist() == dense
+    assert sum(dense) > 0
+
+
+def test_write_bigwigs_should_write_one_bigwig_per_row_set_in_order(tmp_path):
+    """Test the builder of a set of bigWig channels.
+
+    Given:
+        Two row sets.
+    When:
+        They are written as bigWigs.
+    Then:
+        It should answer two paths, ``t0.bw`` and ``t1.bw``, each
+        holding its own rows.
+    """
+
+    # Act
+    paths = builders.write_bigwigs(
+        tmp_path, {"chr1": 20}, [[("chr1", 2, 4.0)], [("chr1", 7, 3.0)]]
+    )
+
+    # Assert
+    assert [os.path.basename(path) for path in paths] == ["t0.bw", "t1.bw"]
+    first, second = (
+        figwig.BigWigReader(path).read(["chr1"], [0], 10)[0] for path in paths
+    )
+    assert (first[2], first[7], second[2], second[7]) == (4.0, 0.0, 0.0, 3.0)
+
+
+def test_bigwig_layout_should_find_each_trees_header_root_and_key_size(tmp_path):
+    """Test the offsets every bigWig-rewriting builder works from.
+
+    Given:
+        A bigWig of contigs named in five characters.
+    When:
+        Its layout is read.
+    Then:
+        Each tree's header should hold its magic number, each root
+        should sit just past its header, 32 and 48 bytes long, and the
+        chromosome tree's key size should be five.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", {"chr10": 20}, [("chr10", 2, 4.0)])
+
+    # Act
+    layout = builders.bigwig_layout(path)
+
+    # Assert
+    with open(path, "rb") as handle:
+        whole = handle.read()
+    chrom_tree, index_tree = layout["chrom_tree"], layout["index_tree"]
+    assert whole[chrom_tree : chrom_tree + 4] == (0x78CA8C91).to_bytes(4, "little")
+    assert whole[index_tree : index_tree + 4] == (0x2468ACE0).to_bytes(4, "little")
+    assert (layout["chroms"], layout["index"]) == (chrom_tree + 32, index_tree + 48)
+    assert layout["key_size"] == 5
+
+
+@pytest.mark.parametrize("tree", ["chroms", "index"])
+def test_bigwig_root_is_leaf_should_tell_a_leaf_root_from_an_inner_one(tmp_path, tree):
+    """Test the check every deeper-tree test's precondition rests on.
+
+    Given:
+        A small bigWig, whose roots are leaves, and a copy with the
+        first byte of one tree's root, its leaf flag, cleared.
+    When:
+        That tree's root is checked in each.
+    Then:
+        It should answer true for the small file and false for the
+        copy.
+    """
+
+    # Arrange
+    small = builders.write_bigwig(tmp_path / "a.bw", {"chr1": 20}, [("chr1", 2, 4.0)])
+    inner = str(tmp_path / "b.bw")
+    with open(small, "rb") as handle:
+        data = bytearray(handle.read())
+    data[builders.bigwig_layout(small)[tree]] = 0
+    with open(inner, "wb") as handle:
+        handle.write(data)
+
+    # Act
+    answers = [builders.bigwig_root_is_leaf(path, tree) for path in (small, inner)]
+
+    # Assert
+    assert answers == [True, False]
+
+
+def test_cut_bigwig_before_index_should_keep_the_bytes_before_the_index(tmp_path):
+    """Test the builder of a bigWig cut short where its data index begins.
+
+    Given:
+        A bigWig, and the index offset its header records.
+    When:
+        It is cut before its index.
+    Then:
+        Exactly that many bytes should remain, and they should be the
+        file's first bytes.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", {"chr1": 20}, [("chr1", 2, 4.0)])
+    with open(path, "rb") as handle:
+        whole = handle.read()
+    index = int.from_bytes(whole[24:32], "little")
+
+    # Act
+    builders.cut_bigwig_before_index(path)
+
+    # Assert
+    with open(path, "rb") as handle:
+        assert handle.read() == whole[:index]
+
+
+@pytest.mark.parametrize("tree", ["chroms", "index"])
+def test_loop_bigwig_tree_should_make_the_root_its_own_one_child(tmp_path, tree):
+    """Test the builder of a bigWig tree that reaches a node twice.
+
+    Given:
+        A bigWig.
+    When:
+        One of its trees is looped.
+    Then:
+        That tree's root should be an inner node of one item whose
+        child offset, its item's last eight bytes, is the root's own.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", {"chr1": 20}, [("chr1", 2, 4.0)])
+    root = builders.bigwig_layout(path)[tree]
+
+    # Act
+    builders.loop_bigwig_tree(path, tree)
+
+    # Assert
+    with open(path, "rb") as handle:
+        handle.seek(root)
+        node = handle.read(4)
+        size = 24 if tree == "index" else builders.bigwig_layout(path)["key_size"] + 8
+        item = handle.read(size)
+    assert node == b"\x00\x00\x01\x00"
+    assert int.from_bytes(item[-8:], "little") == root
+
+
+def test_nest_bigwig_chrom_tree_should_put_an_inner_node_above_the_leaf(tmp_path):
+    """Test the builder of a two-level chromosome tree.
+
+    Given:
+        A bigWig, whose chromosome tree's root is a leaf.
+    When:
+        Its tree is nested.
+    Then:
+        The root should be an inner node of one item whose child is a
+        leaf holding the old root's items.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(
+        tmp_path / "s.bw", {"chr1": 20, "chr2": 10}, [("chr1", 2, 4.0)]
+    )
+    layout = builders.bigwig_layout(path)
+    with open(path, "rb") as handle:
+        handle.seek(layout["chroms"])
+        leaf = handle.read(4 + 2 * (layout["key_size"] + 8))
+
+    # Act
+    builders.nest_bigwig_chrom_tree(path)
+
+    # Assert
+    with open(path, "rb") as handle:
+        handle.seek(layout["chroms"])
+        root = handle.read(4 + layout["key_size"] + 8)
+        handle.seek(int.from_bytes(root[-8:], "little"))
+        child = handle.read(len(leaf))
+    assert root[:4] == b"\x00\x00\x01\x00" and child == leaf
+
+
+def test_span_bigwig_leaf_should_point_the_first_items_last_contig_at_the_next(
+    tmp_path,
+):
+    """Test the builder of a data-index block spanning two contigs.
+
+    Given:
+        A bigWig of one contig, whose index root is a leaf.
+    When:
+        Its first leaf item is made to span two contigs.
+    Then:
+        The item's last contig id should be one past its first, and the
+        rest of the item unchanged.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", {"chr1": 20}, [("chr1", 2, 4.0)])
+    before = first_leaf_item(path)
+
+    # Act
+    builders.span_bigwig_leaf(path)
+
+    # Assert
+    after = first_leaf_item(path)
+    assert int.from_bytes(after[8:12], "little") == 1
+    assert after[:8] + after[12:] == before[:8] + before[12:]
+
+
+def test_move_bigwig_block_past_end_should_point_the_first_item_at_the_files_end(
+    tmp_path,
+):
+    """Test the builder of a data-index block lying past the end of the file.
+
+    Given:
+        A bigWig of one contig, whose index root is a leaf.
+    When:
+        Its first block is moved past the end.
+    Then:
+        The item's block offset should be the file's size, and the rest
+        of the item unchanged.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", {"chr1": 20}, [("chr1", 2, 4.0)])
+    before = first_leaf_item(path)
+
+    # Act
+    builders.move_bigwig_block_past_end(path)
+
+    # Assert
+    after = first_leaf_item(path)
+    assert int.from_bytes(after[16:24], "little") == os.path.getsize(path)
+    assert after[:16] + after[24:] == before[:16] + before[24:]
+
+
+@pytest.mark.parametrize(
+    ("offset", "size", "value"),
+    [(12, 4, 1), (24, 8, 2**40), (40, 4, 7)],
+    ids=["first-item-end", "first-item-size", "second-item-last-contig"],
+)
+def test_set_bigwig_leaf_field_should_overwrite_that_field_alone(
+    tmp_path, offset, size, value
+):
+    """Test the builder that overwrites one field of a data-index leaf item.
+
+    Given:
+        A bigWig holding data on two contigs, whose index root is a
+        leaf of two items.
+    When:
+        One field of one item is set.
+    Then:
+        That field should hold the value, and every other byte of the
+        two items be unchanged.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(
+        tmp_path / "s.bw", {"chr1": 20, "chr2": 10}, [("chr1", 2, 4.0), ("chr2", 3, 1.0)]
+    )
+    index = builders.bigwig_layout(path)["index"]
+    with open(path, "rb") as handle:
+        handle.seek(index + 4)
+        before = handle.read(64)
+
+    # Act
+    builders.set_bigwig_leaf_field(path, offset, size, value)
+
+    # Assert
+    with open(path, "rb") as handle:
+        handle.seek(index + 4)
+        after = handle.read(64)
+    assert int.from_bytes(after[offset : offset + size], "little") == value
+    assert after[:offset] + after[offset + size :] == (
+        before[:offset] + before[offset + size :]
+    )
+
+
+@pytest.mark.parametrize(
+    ("tree", "header"), [("chroms", "chrom_tree"), ("index", "index_tree")]
+)
+def test_clear_bigwig_magic_should_zero_the_trees_magic_alone(tmp_path, tree, header):
+    """Test the builder of a bigWig whose tree is not where its header says.
+
+    Given:
+        A bigWig.
+    When:
+        One tree's magic number is cleared.
+    Then:
+        That tree header's first four bytes should be zero and the rest
+        of the file unchanged.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", {"chr1": 20}, [("chr1", 2, 4.0)])
+    at = builders.bigwig_layout(path)[header]
+    with open(path, "rb") as handle:
+        before = handle.read()
+
+    # Act
+    builders.clear_bigwig_magic(path, tree)
+
+    # Assert
+    with open(path, "rb") as handle:
+        after = handle.read()
+    assert after[at : at + 4] == bytes(4)
+    assert after[:at] + after[at + 4 :] == before[:at] + before[at + 4 :]
+
+
+def test_zero_bigwig_block_should_zero_the_first_block_and_leave_the_index(tmp_path):
+    """Test the builder of a bigWig whose data block cannot be decompressed.
+
+    Given:
+        A bigWig of one contig.
+    When:
+        Its first block is zeroed.
+    Then:
+        The block's bytes, where its index item points, should all be
+        zero, and every byte outside them unchanged.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", {"chr1": 20}, [("chr1", 2, 4.0)])
+    item = first_leaf_item(path)
+    offset = int.from_bytes(item[16:24], "little")
+    size = int.from_bytes(item[24:32], "little")
+    with open(path, "rb") as handle:
+        before = handle.read()
+
+    # Act
+    builders.zero_bigwig_block(path)
+
+    # Assert
+    with open(path, "rb") as handle:
+        after = handle.read()
+    assert after[offset : offset + size] == bytes(size) != before[offset : offset + size]
+    assert after[:offset] + after[offset + size :] == (
+        before[:offset] + before[offset + size :]
+    )
+
+
+def test_swap_bigwig_leaves_should_swap_the_first_two_leaf_items(tmp_path):
+    """Test the builder of a bigWig whose index blocks are out of order.
+
+    Given:
+        A bigWig holding data on two contigs, whose index root is a
+        leaf of two items.
+    When:
+        Its leaves are swapped.
+    Then:
+        The two items should trade places.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(
+        tmp_path / "s.bw", {"chr1": 20, "chr2": 10}, [("chr1", 2, 4.0), ("chr2", 3, 1.0)]
+    )
+    index = builders.bigwig_layout(path)["index"]
+    with open(path, "rb") as handle:
+        handle.seek(index + 4)
+        before = handle.read(64)
+
+    # Act
+    builders.swap_bigwig_leaves(path)
+
+    # Assert
+    with open(path, "rb") as handle:
+        handle.seek(index + 4)
+        assert handle.read(64) == before[32:] + before[:32]
+
+
+def test_corrupt_bigwig_chrom_tree_should_rewrite_only_the_fields_given(tmp_path):
+    """Test the builder of a corrupt chromosome tree.
+
+    Given:
+        A bigWig.
+    When:
+        Its chromosome tree's value size and root count are rewritten,
+        and its key size is not.
+    Then:
+        Those two fields should hold the values given and the key size
+        its own.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", {"chr1": 20}, [("chr1", 2, 4.0)])
+    layout = builders.bigwig_layout(path)
+
+    # Act
+    builders.corrupt_bigwig_chrom_tree(path, value_size=4, count=65535)
+
+    # Assert
+    with open(path, "rb") as handle:
+        handle.seek(layout["chrom_tree"] + 8)
+        sizes = handle.read(8)
+        handle.seek(layout["chroms"] + 2)
+        count = handle.read(2)
+    assert sizes == layout["key_size"].to_bytes(4, "little") + (4).to_bytes(4, "little")
+    assert count == (65535).to_bytes(2, "little")
+
+
+def test_overlap_bigwig_index_should_point_the_header_at_two_overlapping_leaves(
+    tmp_path,
+):
+    """Test the builder of a data index whose nodes overlap.
+
+    Given:
+        A bigWig.
+    When:
+        Its index is replaced by one of overlapping leaves.
+    Then:
+        The header should point at a new index past the old file's end,
+        whose root is an inner node of two children 4 bytes apart, each
+        a leaf claiming 65,535 items, and the two together claiming
+        more bytes than the file holds.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", {"chr1": 20}, [("chr1", 2, 4.0)])
+    old_size = os.path.getsize(path)
+
+    # Act
+    builders.overlap_bigwig_index(path)
+
+    # Assert
+    layout = builders.bigwig_layout(path)
+    with open(path, "rb") as handle:
+        handle.seek(layout["index"])
+        root = handle.read(4 + 48)
+        first = int.from_bytes(root[4 + 16 : 4 + 24], "little")
+        second = int.from_bytes(root[4 + 40 : 4 + 48], "little")
+        handle.seek(first)
+        leaf = handle.read(4)
+    assert layout["index_tree"] == old_size
+    assert root[:4] == b"\x00\x00\x02\x00" and second == first + 4
+    assert leaf == b"\x01\x00\xff\xff"
+    assert 2 * 65535 * 32 > os.path.getsize(path)

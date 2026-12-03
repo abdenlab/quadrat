@@ -18,8 +18,10 @@ fundamental failure.
 import os
 import pathlib
 import pickle
+import warnings
 from collections import Counter
 
+import figwig
 import numpy
 import polars
 import pyfaidx
@@ -32,11 +34,13 @@ from quadrat import stores, tables
 from tests import (
     DELTA_ROWS,
     FILE_BACKED,
-    NOT_PARQUET,
+    NOT_A_TRACK,
     SPANS,
     TWO_CONTIGS,
     UNREADABLE_IDS,
     UNREADABLE_RECORDS,
+    bigwig_bases,
+    bigwig_rows,
     builders,
     coverage,
     one_hot,
@@ -73,6 +77,11 @@ SOFT_MASK = (("chr1", 200, 240),)
 N_RUNS = (("chr1", 300, 320),)
 
 
+# Intervals a bigWig holds: a run of several bases, a single base, and
+# one base on the second contig. Values are exact in ``float32``.
+BIGWIG_ROWS = [("chr1", 5, 9, 2.5), ("chr1", 12, 13, 0.75), ("chr2", 3, 4, 1.0)]
+
+
 @pytest.fixture(scope="module")
 def corpus(corpus_factory):
     root = corpus_factory(
@@ -92,6 +101,13 @@ def corpus(corpus_factory):
 @pytest.fixture
 def store(corpus):
     return stores.TrackStore(corpus.tracks)
+
+
+@pytest.fixture(scope="module")
+def bigwig(tmp_path_factory):
+    return builders.write_bigwig(
+        tmp_path_factory.mktemp("stores-bigwig") / "signal.bw", TWO_CONTIGS, BIGWIG_ROWS
+    )
 
 
 @pytest.fixture(scope="module")
@@ -1023,7 +1039,7 @@ def test_coverage_runs_should_tile_each_window_at_the_coverage_in_force(data):
 
 
 @pytest.mark.parametrize("shape", ["directory", "single_file", "eager", "lazy"])
-def test_track_frame_should_read_every_shape_a_track_takes(tmp_path, shape):
+def test_open_track_should_read_every_shape_a_track_takes(tmp_path, shape):
     """Test the four shapes a whole-table read accepts.
 
     Given:
@@ -1052,7 +1068,7 @@ def test_track_frame_should_read_every_shape_a_track_takes(tmp_path, shape):
         source = frame if shape == "eager" else frame.lazy()
 
     # Act
-    frame, signal, scale = stores.track_frame(source)
+    frame, signal, scale = stores.open_track(source)
     table = frame.collect().sort("chrom")
 
     # Assert
@@ -1062,15 +1078,16 @@ def test_track_frame_should_read_every_shape_a_track_takes(tmp_path, shape):
     assert table["value"].to_list() == [2.0, 3.0]
 
 
-def test_track_frame_should_refuse_a_shape_that_is_no_track():
+def test_open_track_should_refuse_a_shape_that_is_no_track():
     """Test a value that is none of the shapes a track takes.
 
     Given:
         An integer.
     When:
-        It is read as a whole track.
+        It is opened as a track.
     Then:
         It should refuse, naming the suffix and the shapes it accepts,
+        a bigWig among them,
         so a caller is told what to pass rather than what went wrong
         inside.
     """
@@ -1079,15 +1096,15 @@ def test_track_frame_should_refuse_a_shape_that_is_no_track():
     with pytest.raises(
         TypeError,
         match=(
-            r"track_frame reads a track: a \.track\.parquet directory, a "
-            r"single Parquet file, or an in-memory polars frame"
+            r"open_track reads a track: a \.track\.parquet directory, a "
+            r"single Parquet file, a bigWig, or an in-memory polars frame"
         ),
     ):
-        stores.track_frame(7)
+        stores.open_track(7)
 
 
 @pytest.mark.parametrize("name", ["mistyped.parquet", "mistyped.track.parquet"])
-def test_track_frame_should_raise_when_nothing_is_at_the_path(tmp_path, name):
+def test_open_track_should_raise_when_nothing_is_at_the_path(tmp_path, name):
     """Test a whole-table read of a path at which nothing exists.
 
     Given:
@@ -1110,15 +1127,16 @@ def test_track_frame_should_raise_when_nothing_is_at_the_path(tmp_path, name):
             name.replace(".", r"\.")
         ),
     ):
-        stores.track_frame(path)
+        stores.open_track(path)
 
 
-@pytest.mark.parametrize("kind", sorted(NOT_PARQUET))
-def test_track_frame_should_raise_when_the_file_is_not_parquet(tmp_path, kind):
+@pytest.mark.parametrize("kind", sorted(NOT_A_TRACK))
+def test_open_track_should_raise_when_the_file_is_no_track(tmp_path, kind):
     """Test a whole-table read of a file that is no track.
 
     Given:
-        A file beginning as a bigWig does, or an empty file.
+        A file beginning as a big-endian bigWig does, or an empty
+        file.
     When:
         It is read as a whole frame, and the frame is not collected.
     Then:
@@ -1128,14 +1146,14 @@ def test_track_frame_should_raise_when_the_file_is_not_parquet(tmp_path, kind):
 
     # Arrange
     path = tmp_path / "signal.bw"
-    path.write_bytes(NOT_PARQUET[kind])
+    path.write_bytes(NOT_A_TRACK[kind])
 
     # Act & assert
     with pytest.raises(ValueError, match=r"signal\.bw is not a track"):
-        stores.track_frame(str(path))
+        stores.open_track(str(path))
 
 
-def test_track_frame_should_refuse_a_directory_that_does_not_verify(tmp_path):
+def test_open_track_should_refuse_a_directory_that_does_not_verify(tmp_path):
     """Test a whole-table read of a track whose write did not finish.
 
     Given:
@@ -1159,11 +1177,11 @@ def test_track_frame_should_refuse_a_directory_that_does_not_verify(tmp_path):
 
     # Act & assert
     with pytest.raises(ValueError):
-        stores.track_frame(path)
+        stores.open_track(path)
 
 
 @pytest.mark.parametrize("fields, message", UNREADABLE_RECORDS, ids=UNREADABLE_IDS)
-def test_track_frame_should_refuse_a_track_whose_signal_it_cannot_read(
+def test_open_track_should_refuse_a_track_whose_signal_it_cannot_read(
     tmp_path, fields, message
 ):
     """Test a whole-table read of a complete track no reader here can read.
@@ -1184,10 +1202,10 @@ def test_track_frame_should_refuse_a_track_whose_signal_it_cannot_read(
 
     # Act & assert
     with pytest.raises(ValueError, match=message):
-        stores.track_frame(path)
+        stores.open_track(path)
 
 
-def test_track_frame_should_answer_the_signal_and_scale_of_a_coverage_track(tmp_path):
+def test_open_track_should_answer_the_signal_and_scale_of_a_coverage_track(tmp_path):
     """Test that the whole-track reader opens coverage deltas and says so.
 
     Given:
@@ -1209,11 +1227,276 @@ def test_track_frame_should_answer_the_signal_and_scale_of_a_coverage_track(tmp_
     )
 
     # Act
-    frame, signal, scale = stores.track_frame(path)
+    frame, signal, scale = stores.open_track(path)
 
     # Assert
     assert (signal, scale) == ("coverage_deltas", 0.1)
     assert frame.collect().sort("pos")["value"].to_list() == [1.0, 1.0, -1.0, -1.0]
+
+
+def test_open_track_should_answer_a_reader_for_a_bigwig(bigwig):
+    """Test that the whole-track reader opens a bigWig and says so.
+
+    Given:
+        A bigWig.
+    When:
+        It is opened as one track.
+    Then:
+        It should answer a figwig reader in place of a frame, with
+        `tables.BIGWIG` and no scale beside it, so a caller reads it
+        by window rather than filtering rows.
+    """
+
+    # Act
+    reader, signal, scale = stores.open_track(bigwig)
+
+    # Assert
+    assert isinstance(reader, figwig.BigWigReader)
+    assert (signal, scale) == (tables.BIGWIG, None)
+
+
+def test_open_track_should_raise_value_error_for_a_bigwig_cut_short_before_its_index(
+    tmp_path,
+):
+    """Test a bigWig whose header reads and whose data index does not.
+
+    Given:
+        A bigWig cut short where its data index begins.
+    When:
+        It is opened as one track.
+    Then:
+        It should raise `ValueError` on opening, rather than open and
+        fail on the first window a build reads.
+    """
+
+    # Arrange
+    path = builders.cut_bigwig_before_index(
+        builders.write_bigwig(tmp_path / "s.bw", TWO_CONTIGS, BIGWIG_ROWS)
+    )
+
+    # Act & assert
+    with pytest.raises(ValueError, match=r"s\.bw is not a bigWig that can be read"):
+        stores.open_track(path)
+
+
+def test_open_track_should_answer_no_reader_for_a_bigwig_holding_no_data(tmp_path):
+    """Test a bigWig that names contigs and holds no interval.
+
+    Given:
+        A bigWig naming both contigs and holding no interval, which
+        figwig writes with no data index.
+    When:
+        It is opened as one track.
+    Then:
+        It should answer ``None`` in the reader's place with
+        `tables.BIGWIG` beside it, which every reader reads as zeros.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", TWO_CONTIGS, [])
+
+    # Act & assert
+    assert stores.open_track(path) == (None, tables.BIGWIG, None)
+
+
+def test_bigwig_windows_should_yield_each_width_in_chunks_of_its_own(bigwig):
+    """Test that the bigWig reader groups windows by width.
+
+    Given:
+        An open bigWig and windows on chr1 of two widths, interleaved.
+    When:
+        Its values are read over them.
+    Then:
+        Every chunk should hold windows of one width, every window
+        should be yielded once, and each row should hold its window's
+        values.
+    """
+
+    # Arrange
+    reader, _, _ = stores.open_track(bigwig)
+    starts = numpy.array([0, 4, 10, 12])
+    ends = numpy.array([8, 7, 18, 15])
+    rows = numpy.arange(4)
+    expected = builders.interval_bases(BIGWIG_ROWS)
+
+    # Act
+    chunks = list(stores.bigwig_windows(reader, "chr1", rows, starts, ends))
+
+    # Assert
+    assert sorted(int(row) for chunk, _ in chunks for row in chunk) == [0, 1, 2, 3]
+    for chunk, values in chunks:
+        assert len({int(ends[row] - starts[row]) for row in chunk}) == 1
+        for row, got in zip(chunk, values):
+            numpy.testing.assert_array_equal(
+                got, dense(expected, int(starts[row]), int(ends[row]))
+            )
+
+
+@pytest.mark.parametrize(
+    ("chrom", "start", "end"),
+    [("chr1", 5, 5), ("chr1", -9, 0), ("chr3", 0, 10)],
+    ids=["empty", "before-the-contig", "unnamed-contig"],
+)
+def test_bigwig_windows_should_yield_nothing_for_a_window_that_reads_nothing(
+    bigwig, chrom, start, end
+):
+    """Test the windows the bigWig reader skips.
+
+    Given:
+        An open bigWig, and a window that is empty, ends at chr1's
+        first base, or lies on a contig the file does not name.
+    When:
+        Its values are read over it.
+    Then:
+        Nothing should be yielded, every base it holds being zero.
+    """
+
+    # Arrange
+    reader, _, _ = stores.open_track(bigwig)
+
+    # Act
+    chunks = list(
+        stores.bigwig_windows(
+            reader, chrom, numpy.arange(1), numpy.array([start]), numpy.array([end])
+        )
+    )
+
+    # Assert
+    assert chunks == []
+
+
+def test_bigwig_windows_should_read_a_width_in_chunks_of_the_chunk_bound(tmp_path):
+    """Test that the reader splits one width's windows at the chunk bound.
+
+    Given:
+        A bigWig on a contig of 2**25 bases, and three windows of 2**23
+        bases, two of which fill the 64 MiB a chunk may hold, read
+        through a reader that records every read figwig is asked for.
+    When:
+        Its values are read over them.
+    Then:
+        It should ask for two windows and then one, and yield each
+        window's values.
+    """
+
+    # Arrange
+    width = 2**23
+    path = builders.write_bigwig(
+        tmp_path / "s.bw",
+        {"chr1": 2**25},
+        [("chr1", width * i + 5, 1.0) for i in range(3)],
+    )
+    reader, _, _ = stores.open_track(path)
+    asked = []
+
+    class Spy:
+        chrom_sizes = reader.chrom_sizes
+
+        def read(self, chrom, starts, *args, **kwargs):
+            asked.append(len(starts))
+            return reader.read(chrom, starts, *args, **kwargs)
+
+    starts = numpy.arange(3) * width
+
+    # Act
+    chunks = list(
+        stores.bigwig_windows(Spy(), "chr1", numpy.arange(3), starts, starts + width)
+    )
+
+    # Assert
+    assert asked == [2, 1]
+    assert [values[:, 5].tolist() for _, values in chunks] == [[1.0, 1.0], [1.0]]
+    assert sum(float(values.sum()) for _, values in chunks) == 3.0
+
+
+def test_bigwig_windows_should_clean_values_that_are_not_finite():
+    """Test how the reader cleans an infinity, which no bigWig writer here can write, and a NaN.
+
+    Given:
+        A reader answering a chunk holding ``inf``, ``-inf``, NaN and a
+        finite value, standing in for figwig, whose writer refuses
+        infinities.
+    When:
+        Its values are read over one window.
+    Then:
+        The infinities should read as the largest finite ``float32`` of
+        their sign and the NaN as zero, as tangermeme's cleaning of the
+        same read makes them.
+    """
+
+    # Arrange
+    class Reader:
+        chrom_sizes = {"chr1": 100}
+
+        def read(self, chrom, starts, width, n_jobs, missing):
+            return numpy.array(
+                [[numpy.inf, -numpy.inf, numpy.nan, 2.5]], dtype=numpy.float32
+            )
+
+    # Act
+    [(_, values)] = stores.bigwig_windows(
+        Reader(), "chr1", numpy.arange(1), numpy.array([0]), numpy.array([4])
+    )
+
+    # Assert
+    big = numpy.finfo(numpy.float32).max
+    assert values[0].tolist() == [big, -big, 0.0, 2.5]
+
+
+def test_bigwig_windows_should_copy_a_chunk_it_may_not_write_into():
+    """Test the reader given a chunk it cannot change in place.
+
+    Given:
+        A reader answering a read-only chunk that holds a NaN, standing
+        in for a figwig that answers one.
+    When:
+        Its values are read over one window.
+    Then:
+        The values yielded should be cleaned, and the chunk the reader
+        answered left as it was.
+    """
+
+    # Arrange
+    chunk = numpy.array([[1.0, numpy.nan, 2.0]], dtype=numpy.float32)
+    chunk.setflags(write=False)
+
+    class Reader:
+        chrom_sizes = {"chr1": 100}
+
+        def read(self, chrom, starts, width, n_jobs, missing):
+            return chunk
+
+    # Act
+    [(_, values)] = stores.bigwig_windows(
+        Reader(), "chr1", numpy.arange(1), numpy.array([0]), numpy.array([3])
+    )
+
+    # Assert
+    assert values[0].tolist() == [1.0, 0.0, 2.0]
+    assert numpy.isnan(chunk[0, 1])
+
+
+def test_bigwig_windows_should_yield_nothing_for_a_bigwig_holding_no_data():
+    """Test the reader of a bigWig holding no interval.
+
+    Given:
+        No reader, as `stores.open_track` answers for a bigWig holding
+        no interval.
+    When:
+        Its values are read over a window.
+    Then:
+        Nothing should be yielded.
+    """
+
+    # Act
+    chunks = list(
+        stores.bigwig_windows(
+            None, "chr1", numpy.arange(1), numpy.array([0]), numpy.array([10])
+        )
+    )
+
+    # Assert
+    assert chunks == []
 
 
 class TestTrackStore:
@@ -1278,12 +1561,14 @@ class TestTrackStore:
         with pytest.raises(ValueError, match="cannot be verified complete"):
             stores.TrackStore([corpus.tracks[0], root])
 
-    def test___init___should_raise_when_a_source_is_not_parquet(self, tmp_path, corpus):
+    def test___init___should_raise_when_a_source_file_is_no_track(
+        self, tmp_path, corpus
+    ):
         """Test that a channel that is no track is refused at construction.
 
         Given:
             A channel set holding one real track and a file beginning
-            as a bigWig does.
+            as a big-endian bigWig does.
         When:
             A store is built from it.
         Then:
@@ -1293,7 +1578,7 @@ class TestTrackStore:
 
         # Arrange
         path = tmp_path / "signal.bw"
-        path.write_bytes(NOT_PARQUET["bigwig"])
+        path.write_bytes(NOT_A_TRACK["big_endian_bigwig"])
 
         # Act & assert
         with pytest.raises(ValueError, match=r"signal\.bw is not a track"):
@@ -1363,6 +1648,41 @@ class TestTrackStore:
         # Act & assert
         with pytest.raises(ValueError, match=message):
             stores.TrackStore([corpus.tracks[0], root])
+
+    @pytest.mark.parametrize(
+        "rewrite",
+        [
+            builders.cut_bigwig_before_index,
+            builders.swap_bigwig_leaves,
+            builders.move_bigwig_block_past_end,
+        ],
+        ids=["cut-before-index", "blocks-unsorted", "block-past-end"],
+    )
+    def test___init___should_raise_value_error_for_a_bigwig_figwig_refuses(
+        self, tmp_path, rewrite
+    ):
+        """Test that a store verifies a bigWig's data index on construction.
+
+        Given:
+            A bigWig cut short where its data index begins, one whose
+            index blocks are out of order, or one whose block lies past
+            the end of the file, each of which figwig refuses on its
+            first read.
+        When:
+            A store is built from it.
+        Then:
+            It should raise `ValueError` there, with the rest of the
+            verification, rather than on some later window.
+        """
+
+        # Arrange
+        path = rewrite(
+            builders.write_bigwig(tmp_path / "s.bw", TWO_CONTIGS, BIGWIG_ROWS)
+        )
+
+        # Act & assert
+        with pytest.raises(ValueError, match=r"s\.bw is not a bigWig that can be read"):
+            stores.TrackStore([path])
 
     def test_n_channels_should_count_the_channels(self, store):
         """Test the channel count a store reports.
@@ -1592,6 +1912,327 @@ class TestTrackStore:
         numpy.testing.assert_array_equal(window[0], dense(CHANNEL_0, 8, 24))
         numpy.testing.assert_array_equal(
             window[1], coverage(SPANS, 8, 24, dtype=numpy.float32)
+        )
+
+    def test_window_should_answer_a_bigwigs_value_at_every_base(self, bigwig):
+        """Test that a bigWig channel reads its intervals base by base.
+
+        Given:
+            A store over a bigWig holding a run of four bases and a
+            single base on chr1.
+        When:
+            A window covering both and reaching past them is read.
+        Then:
+            It should answer each interval's value at every base it
+            covers and zero at every base none covers.
+        """
+
+        # Arrange
+        store = stores.TrackStore([bigwig])
+
+        # Act
+        window = store.window("chr1", 0, 20).numpy()
+
+        # Assert
+        numpy.testing.assert_array_equal(
+            window[0], dense(builders.interval_bases(BIGWIG_ROWS), 0, 20)
+        )
+
+    def test_window_should_answer_zeros_for_a_contig_a_bigwig_lacks(self, tmp_path):
+        """Test a window on a contig the bigWig does not name.
+
+        Given:
+            A bigWig naming chr1 only.
+        When:
+            A window on chr2 is read.
+        Then:
+            It should answer zeros, as a track answers for a contig it
+            holds no row on.
+        """
+
+        # Arrange
+        path = builders.write_bigwig(
+            tmp_path / "s.bw", {"chr1": 1000}, [("chr1", 5, 9, 2.5)]
+        )
+        store = stores.TrackStore([path])
+
+        # Act
+        window = store.window("chr2", 0, 10).numpy()
+
+        # Assert
+        assert window.tolist() == [[0.0] * 10]
+
+    def test_window_should_read_zero_where_a_bigwig_interval_is_nan(self, tmp_path):
+        """Test a bigWig interval whose value is NaN.
+
+        Given:
+            A bigWig holding a NaN interval beside a finite one.
+        When:
+            A window over both is read.
+        Then:
+            It should read zero across the NaN interval, as a dense
+            read through tangermeme does, and the finite value beside
+            it.
+        """
+
+        # Arrange
+        path = builders.write_bigwig(
+            tmp_path / "s.bw",
+            TWO_CONTIGS,
+            [("chr1", 2, 4, float("nan")), ("chr1", 4, 5, 3.0)],
+        )
+        store = stores.TrackStore([path])
+
+        # Act
+        window = store.window("chr1", 0, 6).numpy()
+
+        # Assert
+        assert window.tolist() == [[0.0, 0.0, 0.0, 0.0, 3.0, 0.0]]
+
+    def test_window_should_read_zero_past_the_end_of_a_bigwigs_contig(self, bigwig):
+        """Test a window reaching past the last base of its contig.
+
+        Given:
+            A bigWig and a window that starts inside chr2 and ends past
+            its last base.
+        When:
+            The window is read.
+        Then:
+            It should read zero past the end, where figwig answers NaN.
+        """
+
+        # Arrange
+        store = stores.TrackStore([bigwig])
+        end = TWO_CONTIGS["chr2"]
+
+        # Act
+        window = store.window("chr2", end - 2, end + 3).numpy()
+
+        # Assert
+        assert window.tolist() == [[0.0] * 5]
+
+    def test_window_should_read_a_bigwig_and_a_track_side_by_side(self, corpus, bigwig):
+        """Test that a bigWig and a track are each read as their own kind.
+
+        Given:
+            A store over a channel of counts and a bigWig.
+        When:
+            A window is read.
+        Then:
+            It should answer the counts as they are and the bigWig's
+            intervals base by base, each in its own channel.
+        """
+
+        # Arrange
+        store = stores.TrackStore([corpus.tracks[0], bigwig])
+
+        # Act
+        window = store.window("chr1", 4, 16).numpy()
+
+        # Assert
+        numpy.testing.assert_array_equal(window[0], dense(CHANNEL_0, 4, 16))
+        numpy.testing.assert_array_equal(
+            window[1], dense(builders.interval_bases(BIGWIG_ROWS), 4, 16)
+        )
+
+    def test_window_should_answer_zeros_for_a_bigwig_holding_no_data(self, tmp_path):
+        """Test a bigWig channel that holds no interval.
+
+        Given:
+            A bigWig naming both contigs and holding no interval.
+        When:
+            A window on chr1 is read.
+        Then:
+            It should answer zeros rather than raise for the data index
+            the file does not have.
+        """
+
+        # Arrange
+        path = builders.write_bigwig(tmp_path / "s.bw", TWO_CONTIGS, [])
+
+        # Act
+        window = stores.TrackStore([path]).window("chr1", 0, 6).numpy()
+
+        # Assert
+        assert window.tolist() == [[0.0] * 6]
+
+    def test_window_should_answer_no_column_for_an_empty_span_on_a_bigwig(self, bigwig):
+        """Test an empty window on a bigWig channel.
+
+        Given:
+            A store over a bigWig.
+        When:
+            A window that starts where it ends is read.
+        Then:
+            It should answer one channel of no column, as a track does,
+            rather than ask figwig for a read of no width.
+        """
+
+        # Act
+        window = stores.TrackStore([bigwig]).window("chr1", 5, 5)
+
+        # Assert
+        assert tuple(window.shape) == (1, 0)
+
+    def test_window_should_pad_a_bigwig_before_its_contigs_first_base(self, tmp_path):
+        """Test a window on a bigWig that starts before base 0.
+
+        Given:
+            A bigWig, and the counts track holding the same values.
+        When:
+            A window from three bases before chr1's first base is read
+            from each.
+        Then:
+            The two should be equal, zero before base 0 and the values
+            after it, rather than the bigWig raising for a start figwig
+            refuses.
+        """
+
+        # Arrange
+        bigwig, track = builders.write_bigwig_and_track(
+            tmp_path, TWO_CONTIGS, BIGWIG_ROWS
+        )
+
+        # Act
+        from_bigwig = stores.TrackStore([bigwig]).window("chr1", -3, 10).numpy()
+        from_track = stores.TrackStore([track]).window("chr1", -3, 10).numpy()
+
+        # Assert
+        numpy.testing.assert_array_equal(from_bigwig, from_track)
+        assert from_bigwig[0, :3].tolist() == [0.0] * 3 and from_bigwig.sum() > 0
+
+    def test_window_should_read_zero_from_a_bigwig_wholly_past_its_contigs_end(
+        self, bigwig
+    ):
+        """Test a window on a bigWig that starts after its contig has ended.
+
+        Given:
+            A store over a bigWig.
+        When:
+            A window starting ten bases past chr2's last base is read.
+        Then:
+            It should read zeros.
+        """
+
+        # Arrange
+        end = TWO_CONTIGS["chr2"]
+
+        # Act
+        window = stores.TrackStore([bigwig]).window("chr2", end + 10, end + 20)
+
+        # Assert
+        assert window.tolist() == [[0.0] * 10]
+
+    def test_window_should_warn_of_nothing_on_a_contig_a_bigwig_lacks(self, tmp_path):
+        """Test that a contig the bigWig does not name is read without a warning.
+
+        Given:
+            A bigWig naming chr1 alone, and every warning made an error.
+        When:
+            A window on chr2 is read.
+        Then:
+            It should answer zeros without warning, the contig check
+            being `quadrat.loci.require_track_contigs`'s and not a
+            warning per window.
+        """
+
+        # Arrange
+        path = builders.write_bigwig(
+            tmp_path / "s.bw", {"chr1": 1000}, [("chr1", 5, 9, 2.5)]
+        )
+        store = stores.TrackStore([path])
+
+        # Act
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            window = store.window("chr2", 0, 4)
+
+        # Assert
+        assert window.tolist() == [[0.0] * 4]
+
+    def test_window_should_open_its_own_bigwig_reader_after_a_pickle_round_trip(
+        self, mocker, bigwig
+    ):
+        """Test that a restored store carries no bigWig reader from the original.
+
+        Given:
+            A store whose bigWig reader has already read a window.
+        When:
+            It is pickled, restored, and asked for a window.
+        Then:
+            It should open the bigWig again, once, so a worker reads
+            the data index itself rather than receiving the parent's.
+        """
+
+        # Arrange
+        store = stores.TrackStore([bigwig])
+        store.window("chr1", 0, 20)
+        opened = mocker.spy(figwig, "BigWigReader")
+
+        # Act
+        restored = pickle.loads(pickle.dumps(store))
+        restored.window("chr1", 0, 20)
+        restored.window("chr2", 0, 5)
+
+        # Assert
+        assert opened.call_count == 1
+
+    def test_window_should_answer_a_bigwig_the_same_after_a_pickle_round_trip(
+        self, bigwig
+    ):
+        """Test that a bigWig channel survives the crossing into a worker.
+
+        Given:
+            A store over a bigWig that has already read a window.
+        When:
+            It is pickled, restored, and asked again.
+        Then:
+            It should answer the same values.
+        """
+
+        # Arrange
+        store = stores.TrackStore([bigwig])
+        expected = store.window("chr1", 0, 20).tolist()
+
+        # Act
+        restored = pickle.loads(pickle.dumps(store))
+
+        # Assert
+        assert restored.window("chr1", 0, 20).tolist() == expected
+
+    @settings(FILE_BACKED, max_examples=25)
+    @given(
+        bases=bigwig_bases(199, 30),
+        bounds=st.tuples(st.integers(0, 200), st.integers(0, 200)),
+    )
+    def test_window_should_equal_the_values_any_bigwig_holds(
+        self, tmp_path_factory, bases, bounds
+    ):
+        """Test a bigWig channel against the values it was written with.
+
+        Given:
+            A bigWig holding any non-zero ``float32`` values in runs of
+            one or more bases of chr1, and any window over them.
+        When:
+            The window is read.
+        Then:
+            It should equal the values written, base by base, and zero
+            where none was.
+        """
+
+        # Arrange
+        rows = bigwig_rows(bases)
+        path = builders.write_bigwig(
+            tmp_path_factory.mktemp("bw") / "s.bw", TWO_CONTIGS, rows
+        )
+        start, end = min(bounds), max(bounds)
+
+        # Act
+        window = stores.TrackStore([path]).window("chr1", start, end).numpy()
+
+        # Assert
+        numpy.testing.assert_array_equal(
+            window[0], dense(builders.interval_bases(rows), start, end)
         )
 
     def test_window_should_answer_the_same_coverage_after_a_pickle_round_trip(

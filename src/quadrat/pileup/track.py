@@ -33,6 +33,7 @@ from quadrat._engine import (
     exclusive_pileup,
     fspath_or_none,
     import_on_first_use,
+    n_cpus,
     registered_frames,
 )
 from quadrat.alignments import (
@@ -44,7 +45,7 @@ from quadrat.alignments import (
     warn_unindexed_split,
 )
 from quadrat.pileup.aggregate import Aggregate
-from quadrat.pileup.plan import n_cpus, plan_pileup
+from quadrat.pileup.plan import plan_pileup
 from quadrat.pileup.sql import SKIPPED_REFERENCE_POS, pileup_sql
 from quadrat.reference import chrom_lengths
 from quadrat.tables import TrackWriter, strand_slices, track_paths

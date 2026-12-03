@@ -36,6 +36,16 @@ dependencies = [
     "tqdm>=4.64.1",
     "joblib>=1.0.0",
     "tangermeme>=1.6.0",
+    # The reader of a bigWig given as a channel. tangermeme depends on
+    # it already; it is named here because quadrat imports it directly,
+    # and a dependency of a dependency can be dropped without notice.
+    # Chosen over pybigtools and pyBigWig, and not as an extra: it is
+    # the reader tangermeme and cherimoya read bigWigs through, which is
+    # what makes a batch from a bigWig byte-identical to theirs; it adds
+    # no Python version limit of its own, being pure Python on numba,
+    # whose wheels tangermeme already needs; and an extra would gate
+    # nothing, since tangermeme installs it anyway.
+    "figwig>=0.1",
     # Reading, not writing, which is why these two are here and the
     # engine below is not. A track is Parquet and a reference is a
     # faidx FASTA, so a caller who already has tracks needs both to

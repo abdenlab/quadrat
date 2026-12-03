@@ -15,6 +15,7 @@ import json
 import math
 import os
 import shutil
+import struct
 import types
 import urllib.parse
 import uuid
@@ -57,6 +58,11 @@ COUNTS = "counts"
 COVERAGE_DELTAS = "coverage_deltas"
 
 
+#: The format tag `track_signal` answers for a bigWig; see there. No
+#: record declares it, so it is not in `SIGNAL_VERSIONS`.
+BIGWIG = "bigwig"
+
+
 #: The schema version a manifest declaring each signal carries; see
 #: `read_manifest`'s ``version`` for which, and why.
 SIGNAL_VERSIONS = types.MappingProxyType({COUNTS: MANIFEST_VERSION, COVERAGE_DELTAS: 2})
@@ -87,6 +93,67 @@ _MARKER_TMP_SUFFIX = ".tmp"
 
 # The four bytes every Parquet file begins with.
 _PARQUET_MAGIC = b"PAR1"
+
+
+# The four bytes a bigWig begins with: its magic number, 0x888FFC26,
+# written little-endian. Every reader of a bigWig here is figwig's,
+# which reads that byte order and refuses the other.
+_BIGWIG_MAGIC = b"\x26\xfc\x8f\x88"
+
+
+# The same number written big-endian, which the bigWig format allows
+# and figwig does not read, so it is refused by name rather than as
+# a file of no known kind.
+_BIGWIG_MAGIC_SWAPPED = b"\x88\x8f\xfc\x26"
+
+
+# A bigWig's fixed 64-byte header, little-endian: magic, version, zoom
+# levels, then the offsets of the chromosome tree, the data and the data
+# index, and fields nothing here reads.
+_BIGWIG_HEADER = struct.Struct("<IHHQQQHHQQIQ")
+
+
+# The chromosome tree's header, after which its root node begins: magic,
+# block size, key size, value size, item count, reserved.
+_BIGWIG_CHROM_TREE = struct.Struct("<IIIIQQ")
+_BIGWIG_CHROM_TREE_MAGIC = 0x78CA8C91
+
+
+# The data index's header, an R-tree, after which its root node begins:
+# magic, block size, item count, the span it covers, the end of the
+# data, items per slot, reserved.
+_BIGWIG_INDEX = struct.Struct("<IIQIIIIQII")
+_BIGWIG_INDEX_MAGIC = 0x2468ACE0
+
+
+# A node of either tree: whether it is a leaf, a reserved byte, and how
+# many items follow.
+_BIGWIG_NODE = struct.Struct("<BBH")
+
+
+# A leaf item of the data index, as `numpy` dtype fields: the span of
+# one data block, first contig id and base to last contig id and base,
+# then the block's offset and size. Fields rather than a dtype, because
+# `numpy` is imported on first use and not with this module.
+_BIGWIG_INDEX_LEAF = (
+    ("first", "<u4"),
+    ("start", "<u4"),
+    ("last", "<u4"),
+    ("end", "<u4"),
+    ("offset", "<u8"),
+    ("size", "<u8"),
+)
+
+
+# An inner node's item of the data index, as dtype fields: the span
+# below it, and where its child node is.
+_BIGWIG_INDEX_BRANCH = (
+    ("first", "<u4"),
+    ("start", "<u4"),
+    ("last", "<u4"),
+    ("end", "<u4"),
+    ("child", "<u8"),
+)
 
 
 class TrackWriter(object):
@@ -439,7 +506,9 @@ def read_manifest(source):
             before this field existed holds. Every track this package
             writes records one. A table `require_complete` passes with
             no record at all, i.e., a single Parquet file or an
-            in-memory frame, holds counts too.
+            in-memory frame, holds counts too. This field is a table's: a
+            bigWig, which `require_complete` also passes with no
+            record, has none.
 
         ``scale``
             The multiplier applied to coverage after the deltas are
@@ -520,56 +589,65 @@ def require_complete(source):
 
     In-memory frames pass through untouched, having no partial state. A
     single-file table has none this can see either -- a truncated
-    Parquet file fails on its own footer -- so of a single file only
-    its first four bytes are read, to refuse one that is not Parquet at
-    all.
+    Parquet file fails on its own footer -- so of a Parquet file only
+    its first four bytes are read, which also refuse a file that is
+    neither Parquet nor a bigWig. A bigWig is complete by its own header,
+    chromosome tree and data index rather than by a record beside it,
+    and those three are read and checked as figwig checks them before
+    it reads a value, so one cut short before its index, or whose index
+    figwig would refuse, is refused here. No value is read: a file cut
+    short inside a data block it indexes fails when that block is
+    read.
 
     What this accepts it accepts whatever the ``signal``, since nothing
     here reads a value: a table of coverage deltas passes as a table of
     counts does. Passing says the table is complete and that its record
     is one this package can read, not that its values are counts. A
-    caller who reads the values without this package's readers learns
-    what they mean from the record, where a missing record or a missing
-    ``signal`` means counts; see `read_manifest`.
+    caller who reads a table's values without this package's readers
+    learns what they mean from the record, where a missing record or a
+    missing ``signal`` means counts; see `read_manifest`. A bigWig has
+    no record, and nothing here says what its values mean.
 
     Needs nothing the ``pileup`` extra installs.
 
-    :param source: The track: a directory or a single Parquet file, as
-        a `str`, `bytes` or `os.PathLike`, or an in-memory
+    :param source: The track: a directory, a single Parquet file or a
+        bigWig, as a `str`, `bytes` or `os.PathLike`, or an in-memory
         `polars.DataFrame` or `polars.LazyFrame`.
     :returns: ``source``, unchanged.
     :raises TypeError: if ``source`` is neither a path nor a polars
         frame.
     :raises ValueError: if nothing exists at ``source``; if a single
-        file does not begin as a Parquet file does; if a directory
-        is neither named as a track, nor holds a Parquet file, nor has
-        a record beside it, naming it as no track; if
-        a directory has no record beside it, or one that is not a readable JSON
-        object; if the record's ``signal`` is not one `read_manifest`
-        documents, its ``version`` is not the integer that ``signal``
-        implies, or its ``scale`` is absent or not one `read_manifest`
-        documents on a ``"coverage_deltas"`` record or present on a
-        ``"counts"`` one;
-        if its ``files`` is neither an object nor empty, or lists a
-        file the directory does not hold; or if it states ``rows`` and
-        a file declares no count or the counts do not add up to it.
+        file begins as neither a Parquet file nor a little-endian bigWig
+        does, or is a bigWig whose header, chromosome tree or data index
+        cannot be read; if a directory is neither named as a track, nor
+        holds a Parquet file, nor has a record beside it, naming it as
+        no track; if a directory has no record beside it, or one that is
+        not a readable JSON object; if the record's ``signal`` is not
+        one `read_manifest` documents, its ``version`` is not the
+        integer that ``signal`` implies, or its ``scale`` is absent or
+        not one `read_manifest` documents on a ``"coverage_deltas"``
+        record or present on a ``"counts"`` one; if its ``files`` is
+        neither an object nor empty, or lists a file the directory does
+        not hold; or if it states ``rows`` and a file declares no count
+        or the counts do not add up to it.
     :raises OSError: if a single file exists but cannot be read.
 
     .. rubric:: Implementation notes
 
     A single file is told by its content rather than its suffix,
-    because a single-file table need carry no suffix. Without the test
-    a bigWig passed as a track passes here, and fails later in polars'
-    words, naming no file.
+    because a single-file table need carry no suffix and a bigWig need
+    not end in ``.bw``. Without the test, a file of neither kind passes
+    here and fails later in polars' words, naming no file.
     """
 
-    track_signal(source)
+    if track_signal(source)[0] == BIGWIG:
+        _bigwig_contigs(fspath_or_none(source))
     return source
 
 
 # public
 def track_contigs(source):
-    """Return every contig a track holds at least one row for.
+    """Return every contig a track holds data on.
 
     The directory layout answers from its filenames: `TrackWriter`
     writes one file per contig run and none at all for a contig with no
@@ -585,16 +663,24 @@ def track_contigs(source):
     which verifies a table once and then addresses it many times; a
     caller who has not verified it should.
 
+    A bigWig answers the contigs its data index holds a block on, read
+    from the file's own index and checked as `require_complete` checks
+    it, so a contig its chromosome tree names and holds nothing on is
+    not answered, and a bigWig holding no interval answers no contig.
+    The index and the chromosome tree are read and no value is.
+
     The counterpart of `bam_contigs` on the other side of the pileup.
 
     :param source: A ``.track.parquet`` directory, a single Parquet
-        file, or an in-memory polars frame -- each as `require_complete`
-        accepts them, a path being a `str`, `bytes` or `os.PathLike`.
+        file, a bigWig, or an in-memory polars frame -- each as
+        `require_complete` accepts them, a path being a `str`, `bytes`
+        or `os.PathLike`.
     :returns: The contig names, as a `set`.
     :raises TypeError: if ``source`` is none of those.
     :raises ValueError: if ``source`` is a path at which nothing
-        exists, or a single file that does not begin as a Parquet file
-        does.
+        exists, a single file that begins as neither a Parquet file nor
+        a little-endian bigWig does, or a bigWig whose header,
+        chromosome tree or data index cannot be read.
     :raises OSError: if ``source`` is a single file that exists but
         cannot be read.
     """
@@ -612,7 +698,8 @@ def track_contigs(source):
         # A plain file is still read, so tables written before the
         # per-contig layout keep loading. Its first bytes are tested
         # first, for the reason in `require_complete`'s notes.
-        track_signal(path)
+        if track_signal(path)[0] == BIGWIG:
+            return _bigwig_contigs(path)
         frame = polars.scan_parquet(path)
     elif isinstance(source, polars.LazyFrame):
         frame = source
@@ -621,27 +708,38 @@ def track_contigs(source):
     else:
         raise TypeError(
             "track_contigs reads a track: a {} directory, a single "
-            "Parquet file, or an in-memory polars frame with chrom, pos "
-            "and value columns. Got {}.".format(TRACK_SUFFIX, type(source).__name__)
+            "Parquet file, a bigWig, or an in-memory polars frame with "
+            "chrom, pos and value columns. Got {}.".format(
+                TRACK_SUFFIX, type(source).__name__
+            )
         )
     return set(frame.select("chrom").unique().collect()["chrom"].to_list())
 
 
 def track_signal(source):
-    """Verify a track as `require_complete` does and return what its values mean.
+    """Return how a track's values are read, verifying a table as `require_complete` does.
 
     The one reader of a manifest's ``signal`` and ``scale``, so a
-    reader of values verifies a track and learns how to read it from a
-    single pass over its record. A track with no record, or a record
-    with no ``signal``, is answered as `read_manifest` states. Needs
-    nothing the ``pileup`` extra installs.
+    reader of values verifies a table and learns how to read it from a
+    single pass over its record. For a table the answer is what its
+    values mean, as its record says; a table with no record, or a
+    record with no ``signal``, is answered as `read_manifest` states.
+
+    A bigWig is told by its first bytes alone here, and answered with
+    `BIGWIG`, a format tag rather than a meaning: a bigWig carries no
+    record, its values mean what its writer made them, and every reader
+    of values dispatches on the tag before it reads one. Its index is
+    not walked here; `require_complete` and `quadrat.stores.open_track`
+    walk and check it. Needs nothing the ``pileup`` extra installs.
 
     :param source: The track, as any shape `require_complete` takes.
-    :returns: ``(signal, scale)``: the signal, one of `SIGNAL_VERSIONS`,
-        and the multiplier summed coverage takes, or ``None`` for
-        counts, whose values are already scaled.
+    :returns: ``(signal, scale)``: for a table its ``signal``, one of
+        `SIGNAL_VERSIONS`, or for a bigWig the format tag `BIGWIG`; and
+        the multiplier summed coverage takes, or ``None`` for counts
+        and for a bigWig, whose values are already scaled.
     :raises TypeError: as `require_complete` raises it.
-    :raises ValueError: as `require_complete` raises it.
+    :raises ValueError: as `require_complete` raises it for a table,
+        or for a file that is neither a table nor a little-endian bigWig.
     :raises OSError: as `require_complete` raises it.
     """
 
@@ -661,19 +759,32 @@ def track_signal(source):
         )
 
     if os.path.isfile(path):
-        # A single-file table has no partial state this can see: a
-        # truncated Parquet file fails on its own footer. Whether it is
-        # Parquet at all is told by its first bytes, for the reason in
+        # A single file is told by its first bytes alone here; a
+        # truncated Parquet file fails on its own footer, and a bigWig's
+        # index is walked as the docstring says. Which of the two a file
+        # is, if either,
+        # is told by its first bytes, for the reason in
         # `require_complete`'s notes.
         with open(path, "rb") as handle:
             head = handle.read(len(_PARQUET_MAGIC))
-        if head != _PARQUET_MAGIC:
-            raise ValueError(
-                "{} is not a track: a track is a {} directory or a single "
-                "Parquet file with chrom, pos and value columns, and this "
-                "file does not begin as a Parquet file does.".format(path, TRACK_SUFFIX)
+        if head == _PARQUET_MAGIC:
+            return COUNTS, None
+        if head == _BIGWIG_MAGIC:
+            return BIGWIG, None
+        raise ValueError(
+            "{} is not a track: a track is a {} directory, a single "
+            "Parquet file with chrom, pos and value columns, or a "
+            "little-endian bigWig, and this file begins as none of them "
+            "does.{}".format(
+                path,
+                TRACK_SUFFIX,
+                " It begins as a big-endian bigWig does, which figwig, the "
+                "reader of bigWigs here, does not read; convert it with "
+                "UCSC's bigWigToBedGraph and bedGraphToBigWig."
+                if head == _BIGWIG_MAGIC_SWAPPED
+                else "",
             )
-        return COUNTS, None
+        )
 
     if not os.path.isdir(path):
         raise ValueError(
@@ -1163,3 +1274,218 @@ def _runs(frame, column):
         runs.append((entry["value"], offset, length))
         offset += length
     return runs
+
+
+def _bigwig_contigs(path):
+    """Return the contigs a bigWig holds data on, read from its own index.
+
+    Every leaf of a bigWig's data index records the contig of the data
+    block it points to, so the contigs holding data are the ones some
+    leaf names, which the chromosome tree then names. A writer may name
+    a contig in the tree and hold nothing on it, which this does not
+    answer, and a bigWig holding no interval has no data index at all,
+    its header recording the index at offset zero, which answers no
+    contig. Reads the header, the chromosome tree and the index's
+    nodes, never a data block.
+
+    The file is checked as figwig checks it before it reads a value,
+    so a file this passes is one figwig reads: a node reached twice, a
+    chromosome tree whose values are not eight bytes, a data block
+    spanning two contigs or lying past the end of the file, and blocks
+    out of order are refused here. Every read is checked against the
+    file's size before it is made, and the nodes together may hold no
+    more than the file, so a corrupt size is refused rather than
+    allocated, and the walk's work is bounded by the file's size.
+
+    :param path: A bigWig, as a `str`, `bytes` or `os.PathLike`, that
+        begins with the little-endian bigWig magic.
+    :returns: The contig names, as a `set`.
+    :raises ValueError: if the header, the chromosome tree or the data
+        index cannot be read, because the file is cut short before them
+        or they are not where the header says, if either fails a check
+        above, or if the index names a contig id the tree does not.
+    :raises OSError: if the file cannot be read.
+
+    .. rubric:: Implementation notes
+
+    Written here rather than taken from figwig, which reads the same
+    structures but exposes neither the contigs a file holds data on nor
+    a check that does not also read values; a private figwig attribute
+    would be a contract nobody published.
+
+    Each node is read in one call and its items decoded together with
+    `numpy.frombuffer`, so the cost is one read a node and work in
+    `numpy` rather than in Python per block: about 15 ms for an index of
+    220,000 blocks, about what figwig's own walk of it takes.
+    """
+
+    path = fspath_or_none(path)
+    with open(path, "rb") as handle:
+        end = os.fstat(handle.fileno()).st_size
+        try:
+            header = _BIGWIG_HEADER.unpack(
+                _bigwig_read(handle, 0, _BIGWIG_HEADER.size, end)
+            )
+            names = _bigwig_chrom_names(handle, header[3], end)
+            held = _bigwig_index_contigs(handle, header[5], end) if header[5] else set()
+        except (struct.error, ValueError) as error:
+            raise ValueError(
+                "{} is not a bigWig that can be read: {}.".format(path, error)
+            ) from None
+    unknown = sorted(held - names.keys())
+    if unknown:
+        raise ValueError(
+            "{} is not a bigWig that can be read: its data index names "
+            "contig ids its chromosome tree does not, e.g., {}.".format(
+                path, unknown[:5]
+            )
+        )
+    return {names[ident] for ident in held}
+
+
+def _bigwig_read(handle, offset, size, end):
+    """Return ``size`` bytes of ``handle`` at ``offset``, refusing any past ``end``.
+
+    ``end`` is the file's size, checked before the read, so a size
+    taken from a corrupt file is refused rather than allocated.
+    """
+
+    if offset + size > end:
+        raise ValueError(
+            "its header, chromosome tree or data index is cut short or not "
+            "where its header says ({} bytes at offset {} of a file of {})".format(
+                size, offset, end
+            )
+        )
+    handle.seek(offset)
+    data = handle.read(size)
+    if len(data) != size:
+        raise ValueError(
+            "it was cut short while being read ({} bytes at offset {}, found {})".format(
+                size, offset, len(data)
+            )
+        )
+    return data
+
+
+def _bigwig_nodes(handle, root, leaf, branch, end):
+    """Yield the leaf items of a bigWig tree whose root node is at ``root``, as arrays.
+
+    ``leaf`` and ``branch`` are the dtype fields of the tree's leaf and
+    inner items, an inner item's child offset in its ``child`` field,
+    and ``end`` the file's size. Leaves come depth first, children left
+    to right, the order figwig reads them in. Each node is read in one
+    call. A node reached a second time is refused rather than walked
+    again, which keeps a cyclic file from walking forever, and the
+    nodes together may hold no more bytes than the file, which real
+    nodes, never overlapping, cannot: that bounds the walk's work by
+    the file's size.
+    """
+
+    numpy = import_on_first_use("numpy")
+    leaf, branch = numpy.dtype(list(leaf)), numpy.dtype(list(branch))
+    seen = set()
+    held = 0
+    todo = [root]
+    while todo:
+        at = todo.pop()
+        if at in seen:
+            raise ValueError("a tree node at offset {} is reached twice".format(at))
+        seen.add(at)
+        is_leaf, _, count = _BIGWIG_NODE.unpack(
+            _bigwig_read(handle, at, _BIGWIG_NODE.size, end)
+        )
+        kind = leaf if is_leaf else branch
+        size = count * kind.itemsize
+        items = numpy.frombuffer(
+            _bigwig_read(handle, at + _BIGWIG_NODE.size, size, end), dtype=kind
+        )
+        held += _BIGWIG_NODE.size + size
+        if held > end:
+            raise ValueError("its tree nodes overlap, holding more bytes than the file")
+        if is_leaf:
+            yield items
+        else:
+            todo.extend(reversed(items["child"].tolist()))
+
+
+def _bigwig_chrom_names(handle, offset, end):
+    """Return a bigWig's chromosome tree as ``{contig id: name}``."""
+
+    magic, _, key_size, value_size, _, _ = _BIGWIG_CHROM_TREE.unpack(
+        _bigwig_read(handle, offset, _BIGWIG_CHROM_TREE.size, end)
+    )
+    if magic != _BIGWIG_CHROM_TREE_MAGIC:
+        raise ValueError("there is no chromosome tree at offset {}".format(offset))
+    if value_size != 8:
+        raise ValueError(
+            "its chromosome tree's value size is {}, where figwig reads 8".format(
+                value_size
+            )
+        )
+    if key_size == 0:
+        raise ValueError("its chromosome tree's key size is 0, which names no contig")
+    if key_size > end:
+        raise ValueError(
+            "its chromosome tree's key size {} is larger than the file".format(key_size)
+        )
+    key = "S{}".format(key_size)
+    names = {}
+    for items in _bigwig_nodes(
+        handle,
+        offset + _BIGWIG_CHROM_TREE.size,
+        (("key", key), ("id", "<u4"), ("size", "<u4")),
+        (("key", key), ("child", "<u8")),
+        end,
+    ):
+        for name, ident in zip(items["key"].tolist(), items["id"].tolist()):
+            names[ident] = name.rstrip(b"\x00").decode()
+    return names
+
+
+def _bigwig_index_contigs(handle, offset, end):
+    """Return the contig ids the leaves of a bigWig's data index name.
+
+    Every leaf is checked as figwig checks it before it reads a value:
+    one contig a block, each block within the file, and the blocks'
+    starts and ends, as ``(contig, base)``, sorted.
+    """
+
+    numpy = import_on_first_use("numpy")
+    if (
+        _BIGWIG_INDEX.unpack(_bigwig_read(handle, offset, _BIGWIG_INDEX.size, end))[0]
+        != _BIGWIG_INDEX_MAGIC
+    ):
+        raise ValueError("there is no data index at offset {}".format(offset))
+    leaves = list(
+        _bigwig_nodes(
+            handle,
+            offset + _BIGWIG_INDEX.size,
+            _BIGWIG_INDEX_LEAF,
+            _BIGWIG_INDEX_BRANCH,
+            end,
+        )
+    )
+    if not leaves:
+        return set()
+    items = numpy.concatenate(leaves)
+    if (items["first"] != items["last"]).any():
+        raise ValueError("a data block spans two contigs, which figwig refuses")
+    # Compared unsigned, as the file stores them, so a size or offset of
+    # 2**63 or more is past the end rather than negative.
+    size = numpy.uint64(end)
+    if (
+        (items["size"] > size)
+        | (items["offset"] > size - numpy.minimum(items["size"], size))
+    ).any():
+        raise ValueError("a data block lies past the end of the file")
+    contig = items["first"].astype(numpy.int64) << 32
+    starts = contig | items["start"].astype(numpy.int64)
+    ends = contig | items["end"].astype(numpy.int64)
+    if (
+        (ends < starts).any()
+        or (numpy.diff(starts) < 0).any()
+        or (numpy.diff(ends) < 0).any()
+    ):
+        raise ValueError("its data blocks are unsorted, which figwig refuses")
+    return set(numpy.unique(items["first"]).tolist())

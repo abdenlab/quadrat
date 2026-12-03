@@ -2,10 +2,11 @@
 
 Provides `SequenceStore` and `TrackStore`, the readers addressed by
 coordinate; `ProcessLocalHandles`, the base that keeps their handles
-per process; the functions that read one track whole or one contig of
-it; `coverage_levels`, the one place coverage is summed from its
-deltas; and `coverage_runs`, the one place summed coverage is cut into
-the runs that tile a window.
+per process; the functions that open one track whole or read one contig
+of it; `coverage_levels`, the one place coverage is summed from its
+deltas; `coverage_runs`, the one place summed coverage is cut into the
+runs that tile a window; and `bigwig_windows`, the one place a bigWig's
+values are read over windows.
 
 Nothing here needs the ``pileup`` extra, and every third-party module
 is imported on first use rather than with this one;
@@ -23,13 +24,20 @@ import numpy
 from quadrat._engine import fspath_or_none, import_on_first_use
 from quadrat.reference import require_reference
 from quadrat.tables import (
+    BIGWIG,
     COUNTS,
     COVERAGE_DELTAS,
     ROW_GROUP_SIZE,
     TRACK_SUFFIX,
     track_chrom_path,
+    track_contigs,
     track_signal,
 )
+
+#: The most dense ``float32`` one bigWig read holds, in bytes, unless
+#: one window is wider; see `bigwig_windows`. 64 MiB is about 8,000
+#: windows of 2,114 bases.
+_BIGWIG_CHUNK_BYTES = 64 << 20
 
 
 # Defined ahead of the stores that use it, against the public-first
@@ -269,16 +277,25 @@ class TrackStore(ProcessLocalHandles):
     which is indistinguishable from one that is genuinely empty.
 
     Reads a track of either ``signal`` `quadrat.read_manifest` documents,
-    each channel as its own manifest declares, so every channel's window
-    holds per-base values whichever it is; `window` states what each
-    holds. On a channel of coverage deltas the first read of a contig in
-    a process briefly takes about the memory collecting that contig's
-    ``pos`` and ``value`` columns would, so once per contig in every
-    loader worker that reads it; the notes give the figures.
+    each channel as its own manifest declares, and a bigWig, so every
+    channel's window holds per-base values whichever it is; `window`
+    states what each holds. On a channel of coverage deltas the first
+    read of a contig in a process briefly takes about the memory
+    collecting that contig's ``pos`` and ``value`` columns would, so
+    once per contig in every loader worker that reads it; the notes
+    give the figures. On a bigWig channel each window is one figwig
+    read, at the cost `bigwig_windows` states, where reading many
+    windows at once, as the window cache is built, costs about a
+    microsecond a window. figwig keeps a bigWig's index once it has
+    read it, 56 bytes a block, so a store holds about 12 MB a bigWig
+    channel of 220,000 blocks in every process that has read a window
+    of it: about 440 MB a process for 36 such channels, 1.7 GB across
+    four loader workers.
 
     :param sources: One track per channel, each a `str`, `bytes` or
-        `os.PathLike`. A single path is refused rather than treated as
-        a one-channel set.
+        `os.PathLike` naming a track directory, a single Parquet file
+        or a bigWig. A single path is refused rather than treated as a
+        one-channel set.
     :raises TypeError: if ``sources`` is itself a path, or if any
         element is not one.
     :raises ValueError: if any source does not verify complete; see
@@ -334,6 +351,7 @@ class TrackStore(ProcessLocalHandles):
             )
         self.sources = []
         self._signals = []
+        self._local = None
         for index, source in enumerate(sources):
             converted = fspath_or_none(source)
             if converted is None:
@@ -343,9 +361,14 @@ class TrackStore(ProcessLocalHandles):
                         index, type(source).__name__
                     )
                 )
-            self._signals.append(track_signal(converted))
+            signal = track_signal(converted)
+            self._signals.append(signal)
             self.sources.append(converted)
-        self._local = None
+            if signal[0] == BIGWIG:
+                # Opened here, so a bigWig cut short is refused with the
+                # rest of the verification, and kept for this process's
+                # first window.
+                self._bigwig(index)
 
     @property
     def n_channels(self):
@@ -367,13 +390,14 @@ class TrackStore(ProcessLocalHandles):
             start)`` and dtype ``float32``. A channel of counts is zero
             at every position where it recorded nothing; a channel of
             coverage deltas holds the coverage at every position, as
-            `coverage_levels` sums it, which is zero before its
-            contig's first delta and wherever every span has ended. A
-            contig absent
-            from a channel reads as that channel's row of zeros rather
-            than as an error, which is routine for the small unplaced
-            contigs.
-        :raises ValueError: if ``end`` is before ``start``.
+            `coverage_levels` sums it, which is zero before its contig's
+            first delta and wherever every span has ended. A bigWig
+            channel holds its values as `bigwig_windows` reads them. A
+            contig absent from a channel reads as that channel's row of
+            zeros rather than as an error, which is routine for the
+            small unplaced contigs.
+        :raises ValueError: if ``end`` is before ``start``, or for a
+            bigWig `bigwig_windows` cannot read.
 
         .. rubric:: Implementation notes
 
@@ -394,10 +418,26 @@ class TrackStore(ProcessLocalHandles):
         out = numpy.zeros((self.n_channels, end - start), dtype=numpy.float32)
 
         for channel, (signal, scale) in enumerate(self._signals):
+            if signal == BIGWIG:
+                for _, values in bigwig_windows(
+                    self._bigwig(channel),
+                    chrom,
+                    numpy.zeros(1, dtype=numpy.int64),
+                    numpy.array([start]),
+                    numpy.array([end]),
+                ):
+                    out[channel] = values[0]
+                continue
             if signal == COVERAGE_DELTAS:
                 if end > start:
                     out[channel] = self._coverage(channel, chrom, start, end, scale)
                 continue
+            if signal != COUNTS:
+                raise ValueError(
+                    "TrackStore.window cannot read channel {}, read as {!r}.".format(
+                        channel, signal
+                    )
+                )
             plan = self._frame(channel, chrom)
             if plan is None:
                 continue
@@ -417,6 +457,24 @@ class TrackStore(ProcessLocalHandles):
                 )
 
         return torch.from_numpy(out)
+
+    def _bigwig(self, channel):
+        """Return this process's figwig reader for a bigWig channel, or ``None``.
+
+        ``None`` is what `open_track` answers for a bigWig holding no
+        data.
+
+        Held per process, as a scan plan is, although figwig's reader
+        holds no open file and would survive a pickle: what it keeps is
+        the file's data index, and a worker reads its own rather than
+        receiving the parent's.
+        """
+
+        local = self._handles()
+        readers = local.setdefault("bigwigs", {})
+        if channel not in readers:
+            readers[channel] = _open_bigwig(self.sources[channel])
+        return readers[channel]
 
     def _frame(self, channel, chrom):
         """This process's scan plan for one channel's view of one contig."""
@@ -653,33 +711,139 @@ def coverage_runs(positions, levels, starts, ends):
     return window[keep], left[keep], right[keep], level[keep]
 
 
-def track_frame(source):
-    """Return one track as a single frame covering every contig it holds, and its signal.
+def bigwig_windows(reader, chrom, rows, starts, ends, threads=1):
+    """Yield a bigWig's values over windows on one contig, in dense chunks.
 
-    The whole-table counterpart of `chrom_plan`, for the callers that
-    filter on ``chrom`` themselves and want every contig visible at
-    once. A directory is globbed back together and verified complete; a
-    single-file table is scanned as it is; an in-memory polars frame is
-    taken as given, which is what lets a caller go from alignments to
-    tensors without a track on disk.
+    The one reader of a bigWig's values: every reader of one reads
+    through it, so no two can disagree about a base.
 
-    What the rows hold is as `chrom_track` states, and a caller reads
-    them by the signal this answers beside them.
+    ``reader`` is a `figwig.BigWigReader`, or ``None`` for a bigWig
+    holding no data, as `open_track` answers them, and ``rows`` the
+    windows on ``chrom``, indexing ``starts`` and ``ends``. Yields
+    ``(rows, values)``: some of ``rows`` sharing one width, and
+    ``values``, their per-base values at ``float32`` of shape
+    ``(len(rows), width)``, column ``j`` being the base ``j`` past the
+    window's start. Values are read from the full-resolution data, never
+    a zoom level. A base no interval covers reads as zero, and so does
+    one whose interval's value is NaN, which figwig treats as covering
+    nothing. A NaN, which figwig answers past a contig's end, reads as
+    zero too, and an infinity as the largest finite ``float32`` of its
+    sign: `numpy.nan_to_num` is applied, as tangermeme applies it to the
+    same read. A base before the contig's first reads as zero. Nothing
+    is yielded for a ``None`` reader, for a contig the file does not
+    name, for an empty window, or for one that ends at or before the
+    contig's first base, and nothing it would have held is anything but
+    zero. ``threads`` is how many threads figwig reads a chunk on.
 
-    :param source: A track directory, a single Parquet file, or a
-        `polars.DataFrame` or `polars.LazyFrame` carrying ``chrom``,
-        ``pos`` and ``value``.
-    :returns: ``(frame, signal, scale)``: a `polars.LazyFrame`, and
-        the track's signal and scale as `quadrat.tables.track_signal`
-        answers them for ``source``.
+    Each figwig read scans the file's whole index before it decodes
+    anything: about 0.06 ms for an index of a few thousand blocks, as
+    figwig writes a sample's, and about 0.6 ms for one of 200,000, as
+    UCSC's tools write a genome's coverage. A read covers one width on
+    one contig, at most `_BIGWIG_CHUNK_BYTES` of it, so a set of
+    windows costs one read per contig, per distinct width and per
+    chunk: a few dozen for a training set's two widths on a genome's
+    main contigs, and thousands for windows of a thousand widths or on
+    a thousand contigs. A chunk holds at most `_BIGWIG_CHUNK_BYTES` of
+    dense ``float32``, or one window where a window is wider than that.
+
+    :raises ValueError: if figwig cannot read a data block a window
+        overlaps, naming the file.
+
+    .. rubric:: Implementation notes
+
+    figwig reads windows of one width per call, so the rows are
+    grouped by width -- a peak and a negative differ by twice the
+    jitter margin -- and each width is read in chunks of at most
+    `_BIGWIG_CHUNK_BYTES`. A chunk is released before the next is
+    read, so a reader that releases what it was given before asking
+    for more holds one chunk at a time, and the mask that tests it
+    for a value that is not finite, a quarter of its size. figwig reads
+    a chunk into a fresh, writable ``float32`` array, which is changed
+    in place below; one that is not ``float32`` or not writable is
+    copied first. Its ``missing`` is passed as zero rather than left to
+    figwig's default. A window starting before base 0, which figwig
+    refuses, is read from base 0 at the same width and its row shifted
+    right by its overhang in place. `numpy.nan_to_num` runs only on a
+    chunk holding a value that is not finite, since testing a chunk
+    costs a tenth of cleaning it and almost every chunk is finite
+    throughout.
+    """
+
+    if reader is None or str(chrom) not in reader.chrom_sizes or not len(rows):
+        return
+    lo, hi = starts[rows], ends[rows]
+    keep = (hi > lo) & (hi > 0)
+    rows, lo, widths = rows[keep], lo[keep], (hi - lo)[keep]
+    for width in numpy.unique(widths).tolist():
+        same = widths == width
+        group, group_lo = rows[same], lo[same]
+        step = max(1, _BIGWIG_CHUNK_BYTES // (4 * width))
+        for at in range(0, len(group), step):
+            chunk, chunk_lo = group[at : at + step], group_lo[at : at + step]
+            lead = numpy.maximum(-chunk_lo, 0)
+            values = numpy.asarray(
+                reader.read(
+                    str(chrom), chunk_lo + lead, width, n_jobs=threads, missing=0.0
+                ),
+                dtype=numpy.float32,
+            )
+            if not values.flags.writeable:
+                values = values.copy()
+            if not numpy.isfinite(values).all():
+                numpy.nan_to_num(values, copy=False)
+            # Row by row and in place, so a window over the contig's
+            # start costs a copy of its own row and not of the chunk.
+            for row in numpy.flatnonzero(lead).tolist():
+                shift = int(lead[row])
+                values[row, shift:] = values[row, : width - shift].copy()
+                values[row, :shift] = 0
+            yield chunk, values
+            del values
+
+
+def open_track(source):
+    """Open one track for reading, and return its reader beside its signal.
+
+    The reader is what a caller reads the track's values through, and
+    the signal beside it says how. For a table it is one frame covering
+    every contig, the whole-table counterpart of `chrom_plan` for the
+    callers that filter on ``chrom`` themselves: a directory is globbed
+    back together and verified complete, a single-file table is scanned
+    as it is, and an in-memory polars frame is taken as given, which is
+    what lets a caller go from alignments to tensors without a track on
+    disk. What its rows hold is as `chrom_track` states. For a bigWig
+    the reader is a `figwig.BigWigReader`, and `quadrat.tables.BIGWIG`
+    beside it tells the caller to read it by window, through
+    `bigwig_windows`. Opening a bigWig walks and checks its index as
+    `quadrat.require_complete` does, so a file figwig would refuse is
+    refused here, before any window is read. A bigWig holding no
+    interval answers ``None`` in the reader's place, which
+    `bigwig_windows` reads as zeros. Nothing opened here holds a file
+    open, so nothing needs closing.
+
+    :param source: A track directory, a single Parquet file, a bigWig,
+        or a `polars.DataFrame` or `polars.LazyFrame` carrying
+        ``chrom``, ``pos`` and ``value``.
+    :returns: ``(reader, signal, scale)``: a `polars.LazyFrame` for a
+        table or a frame, or for a bigWig a `figwig.BigWigReader`, or
+        ``None`` for one holding no data; and the track's signal and
+        scale as `quadrat.tables.track_signal` answers them for
+        ``source``.
     :raises TypeError: if ``source`` is none of those shapes.
     :raises FileNotFoundError: if ``source`` is a path at which nothing
         exists.
     :raises ValueError: if ``source`` is a path that does not verify
-        complete; see `quadrat.require_complete`.
+        complete, see `quadrat.require_complete`, which refuses a
+        bigWig whose header, chromosome tree or data index cannot be
+        read.
     :raises OSError: as `quadrat.require_complete` raises it.
+    :raises ImportError: for a bigWig, if figwig is not installed.
 
     .. rubric:: Implementation notes
+
+    A bigWig has no rows to scan: its values are runs of bases, held
+    behind an index that answers a window rather than a filter, which
+    is why its reader is figwig's and not a frame.
 
     A missing path is refused here because the scan would not refuse
     it: a scan is a plan, and a plan over a file that is not there
@@ -696,6 +860,8 @@ def track_frame(source):
                 "{} is not a track; there is no such file or directory.".format(path)
             )
         signal, scale = track_signal(path)
+        if signal == BIGWIG:
+            return _open_bigwig(path), signal, scale
         scanned = os.path.join(path, "*.parquet") if os.path.isdir(path) else path
         return polars.scan_parquet(scanned), signal, scale
     if isinstance(source, polars.LazyFrame):
@@ -703,7 +869,31 @@ def track_frame(source):
     if isinstance(source, polars.DataFrame):
         return source.lazy(), COUNTS, None
     raise TypeError(
-        "track_frame reads a track: a {} directory, a single Parquet "
-        "file, or an in-memory polars frame with chrom, pos and value "
-        "columns. Got {}.".format(TRACK_SUFFIX, type(source).__name__)
+        "open_track reads a track: a {} directory, a single Parquet "
+        "file, a bigWig, or an in-memory polars frame with chrom, pos and "
+        "value columns. Got {}.".format(TRACK_SUFFIX, type(source).__name__)
     )
+
+
+def _open_bigwig(path):
+    """Open a bigWig for reading, or answer ``None`` for one holding no data.
+
+    The data index is read and checked first, by
+    `quadrat.tables.track_contigs`, rather than left to figwig's first
+    read, so a file figwig would refuse is refused on opening instead of
+    in the middle of a build. A bigWig holding no interval has no data
+    index, which figwig refuses to read, and answers ``None``.
+
+    The walk costs what `quadrat.tables._bigwig_contigs` states, and
+    figwig walks the index again on its first read, at about the same
+    cost: tens of milliseconds an open for an index of 200,000 blocks,
+    paid one bigWig after another, as often as a build opens it.
+
+    :raises ValueError: as `quadrat.tables.track_contigs` raises it.
+    :raises OSError: if the file cannot be read.
+    """
+
+    if not track_contigs(path):
+        return None
+    figwig = import_on_first_use("figwig")
+    return figwig.BigWigReader(path)

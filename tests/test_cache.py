@@ -33,6 +33,7 @@ fundamental failure.
 """
 
 import gc
+import hashlib
 import inspect
 import json
 import multiprocessing
@@ -42,7 +43,10 @@ import pickle
 import shutil
 import sys
 import tempfile
+import threading
+import time
 
+import figwig
 import numpy
 import polars
 import pytest
@@ -59,6 +63,8 @@ from tests import (
     TWO_CONTIGS,
     UNREADABLE_IDS,
     UNREADABLE_RECORDS,
+    bigwig_bases,
+    bigwig_rows,
     builders,
     coverage,
     pile_up_spans,
@@ -88,6 +94,18 @@ EDGE_ROWS = [("chr1", 8, 11.0), ("chr1", 12, 3.0), ("chr1", 16, 13.0)]
 # nothing rejects. Every reader of a track has to answer one total for
 # it, so this is the corpus each reader is checked over.
 DUPLICATE_ROWS = [("chr1", 10, 1.0), ("chr1", 10, 4.0), ("chr1", 12, 3.0)]
+
+
+# Intervals a bigWig holds over both contigs: runs of several bases, a
+# single base, one run abutting another, and one ending on chr1's last
+# base. Values are exact in ``float32``.
+BIGWIG_ROWS = [
+    ("chr1", 6, 11, 1.5),
+    ("chr1", 11, 12, 4.0),
+    ("chr1", 300, 340, 0.25),
+    ("chr1", 990, 1000, 0.5),
+    ("chr2", 0, 3, 2.25),
+]
 
 
 @pytest.fixture(scope="module")
@@ -229,6 +247,14 @@ window_sets = st.lists(
     min_size=0,
     max_size=8,
 )
+
+
+# Windows over chr1 at two widths, starting anywhere from before its
+# first base to past its last, so a read is shifted, cut by the
+# contig's end, or wholly outside it.
+chr1_window_frames = st.lists(
+    st.tuples(st.integers(-50, 1100), st.sampled_from([7, 40])), max_size=12
+).map(lambda rows: window_frame([("chr1", lo, lo + width) for lo, width in rows]))
 
 
 # Windows over a few contigs in any interleaving, as rows a window
@@ -1129,7 +1155,7 @@ def test_group_track_should_read_a_track_it_is_handed_in_memory(tracks):
 
     # Arrange
     windows = window_frame([("chr1", 8, 16)])
-    held = stores.track_frame(tracks[0])[0].collect()
+    held = stores.open_track(tracks[0])[0].collect()
 
     # Act
     from_disk = cache.group_track(windows, [tracks[0]])
@@ -1967,6 +1993,624 @@ def test_window_group_sums_should_total_a_coverage_channel_as_its_per_base_depth
     assert (totals[expected == 0] == 0.0).all()
 
 
+@pytest.fixture(scope="module")
+def bigwig_pair(tmp_path_factory):
+    """A bigWig of `BIGWIG_ROWS`, and the counts track holding the same values."""
+
+    return builders.write_bigwig_and_track(
+        tmp_path_factory.mktemp("cache-bigwig"), TWO_CONTIGS, BIGWIG_ROWS
+    )
+
+
+def test_group_track_should_group_a_bigwig_as_the_track_of_its_values(bigwig_pair):
+    """Test the grouping of a bigWig against a track holding the same values.
+
+    Given:
+        A bigWig, the counts track holding its values base by base,
+        and windows of two widths tiling both contigs, overlapping and
+        reaching past either end.
+    When:
+        Each is grouped over the windows.
+    Then:
+        The two should answer identical arrays, so a bigWig reaches the
+        window cache as the rows its values make and nothing in the
+        layout says which it came from.
+    """
+
+    # Arrange
+    pytest.importorskip("polars_bio")
+    bigwig, track = bigwig_pair
+    windows = polars.concat(
+        [span_windows(TWO_CONTIGS, 150, 97), span_windows(TWO_CONTIGS, 40, 61)]
+    )
+
+    # Act
+    from_bigwig = cache.group_track(windows, [bigwig])
+    from_track = cache.group_track(windows, [track])
+
+    # Assert
+    for got, expected in zip(from_bigwig, from_track):
+        numpy.testing.assert_array_equal(got, expected)
+
+
+def test_group_track_should_group_a_bigwig_beside_a_track(bigwig_pair, tracks):
+    """Test a bigWig channel grouped in one call with a channel of counts.
+
+    Given:
+        A channel of counts and a bigWig, and windows over both
+        contigs.
+    When:
+        They are grouped together.
+    Then:
+        The arrays should equal those of the same channel of counts
+        beside the track holding the bigWig's values, so each channel
+        keeps its own index whichever kind it is.
+    """
+
+    # Arrange
+    bigwig, track = bigwig_pair
+    windows = span_windows(TWO_CONTIGS, 60, 37)
+
+    # Act
+    mixed = cache.group_track(windows, [tracks[0], bigwig])
+    expected = cache.group_track(windows, [tracks[0], track])
+
+    # Assert
+    for got, want in zip(mixed, expected):
+        numpy.testing.assert_array_equal(got, want)
+
+
+def test_group_track_should_answer_no_rows_on_a_contig_a_bigwig_lacks(tmp_path):
+    """Test windows on a contig the bigWig does not name.
+
+    Given:
+        A bigWig naming chr1 alone, and one window on each contig.
+    When:
+        They are grouped.
+    Then:
+        The chr2 window should hold no row and the chr1 window its
+        values, rather than the read raising for an unknown contig.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(
+        tmp_path / "s.bw", {"chr1": 1000}, [("chr1", 5, 7, 3.0)]
+    )
+    windows = window_frame([("chr1", 0, 10), ("chr2", 0, 10)])
+
+    # Act
+    offsets, pos, val, chan, n_channels = cache.group_track(windows, [path])
+
+    # Assert
+    assert offsets.tolist() == [0, 2, 2]
+    assert pos.tolist() == [5, 6] and val.tolist() == [3.0, 3.0]
+
+
+@settings(FILE_BACKED, max_examples=25)
+@given(bases=bigwig_bases(999, 40), windows=chr1_window_frames)
+def test_group_track_should_group_any_bigwig_as_the_track_of_its_values(
+    tmp_path_factory, bases, windows
+):
+    """Test the bigWig grouping against the track grouping over the domain.
+
+    Given:
+        A bigWig holding any non-zero ``float32`` values in runs of one or
+        more bases of chr1, the counts track holding the same
+        values, and any windows of two widths over chr1, starting
+        anywhere from before its first base to past its last.
+    When:
+        Each is grouped over the windows.
+    Then:
+        The two should answer identical arrays.
+    """
+
+    # Arrange
+    pytest.importorskip("polars_bio")
+    rows = bigwig_rows(bases)
+    bigwig, track = builders.write_bigwig_and_track(
+        tmp_path_factory.mktemp("bigwig-any"), TWO_CONTIGS, rows
+    )
+
+    # Act
+    from_bigwig = cache.group_track(windows, [bigwig])
+    from_track = cache.group_track(windows, [track])
+
+    # Assert
+    for got, expected in zip(from_bigwig, from_track):
+        numpy.testing.assert_array_equal(got, expected)
+
+
+@settings(FILE_BACKED, max_examples=25)
+@given(bases=bigwig_bases(999, 40), windows=chr1_window_frames)
+def test_group_track_should_densify_any_bigwig_to_its_values(
+    tmp_path_factory, bases, windows
+):
+    """Test the bigWig grouping against the values written, over the domain.
+
+    Given:
+        A bigWig holding any non-zero ``float32`` values in runs of one or
+        more bases of chr1, and any windows of two widths over
+        chr1, starting anywhere from before its first base to past its
+        last.
+    When:
+        The windows are grouped and each densified.
+    Then:
+        Every window should hold the value written at each of its bases
+        on chr1, and zero at every other.
+    """
+
+    # Arrange
+    rows = bigwig_rows(bases)
+    bigwig = builders.write_bigwig(
+        tmp_path_factory.mktemp("bigwig-dense") / "s.bw", TWO_CONTIGS, rows
+    )
+
+    # Act
+    dense = densify(cache.group_track(windows, [bigwig]), windows)
+
+    # Assert
+    for index, (lo, hi) in enumerate(zip(windows["sig_start"], windows["sig_end"])):
+        expected = numpy.zeros((1, hi - lo), dtype=numpy.float32)
+        for pos, value in bases.items():
+            if lo <= pos < hi:
+                expected[0, pos - lo] = value
+        numpy.testing.assert_array_equal(dense[index], expected)
+
+
+@settings(FILE_BACKED, max_examples=25)
+@given(bases=bigwig_bases(999, 40), windows=chr1_window_frames)
+def test_window_group_sums_should_total_any_bigwig_as_its_values_sum(
+    tmp_path_factory, bases, windows
+):
+    """Test the bigWig totals against the values written, over the domain.
+
+    Given:
+        A bigWig holding any non-zero ``float32`` values in runs of one or
+        more bases of chr1, and any windows of two widths over
+        chr1, starting anywhere from before its first base to past its
+        last.
+    When:
+        The windows are totalled.
+    Then:
+        Each total should be the window's dense values, as written,
+        summed in ``float64`` and rounded to ``float32``.
+
+    The oracle is the values rather than the track of them: a track's
+    totals are differences of prefix sums, which cancel a value far
+    smaller than one before it (2.0 then 2.2e-16 totals 0.0 over the
+    second base alone), and the bigWig's totals do not.
+    """
+
+    # Arrange
+    rows = bigwig_rows(bases)
+    bigwig = builders.write_bigwig(
+        tmp_path_factory.mktemp("bigwig-sums") / "s.bw", TWO_CONTIGS, rows
+    )
+    expected = numpy.zeros((len(windows), 1), dtype=numpy.float32)
+    for index, (lo, hi) in enumerate(zip(windows["sig_start"], windows["sig_end"])):
+        dense = numpy.zeros(hi - lo, dtype=numpy.float32)
+        for pos, value in bases.items():
+            if lo <= pos < hi:
+                dense[pos - lo] = value
+        expected[index, 0] = dense.sum(dtype=numpy.float64)
+
+    # Act
+    totals = cache.window_group_sums(windows, [bigwig], [1]).numpy()
+
+    # Assert
+    numpy.testing.assert_array_equal(totals, expected)
+
+
+@pytest.fixture(scope="module")
+def wide_windows(tmp_path_factory):
+    """A bigWig and its track on a 2**25-base contig, and windows too wide to share a read.
+
+    Three windows of 2**24 + 1 bases, wider than one read's budget, so
+    each is read on its own, one of them starting three bases before
+    the contig.
+    """
+
+    width = 2**24 + 1
+    rows = [
+        ("chr1", pos, float(pos % 5 + 1)) for pos in (0, 2, 99, 2**24 + 7, 2**25 - 1)
+    ]
+    bigwig, track = builders.write_bigwig_and_track(
+        tmp_path_factory.mktemp("cache-wide"), {"chr1": 2**25}, rows
+    )
+    windows = window_frame(
+        [
+            ("chr1", -3, width - 3),
+            ("chr1", 90, 90 + width),
+            ("chr1", 2**24, 2**24 + width),
+        ]
+    )
+    return bigwig, track, windows
+
+
+def test_group_track_should_group_a_bigwig_read_in_several_blocks(wide_windows):
+    """Test windows too wide for one read to hold more than one of them.
+
+    Given:
+        A bigWig and the counts track holding the same values on a
+        2**25-base contig, and three windows each read on its own, one
+        starting three bases before the contig.
+    When:
+        Each is grouped over the windows.
+    Then:
+        The arrays should be equal, so neither the split between reads
+        nor the shift of a window starting before the contig moves a
+        value.
+    """
+
+    # Arrange
+    pytest.importorskip("polars_bio")
+    bigwig, track, windows = wide_windows
+
+    # Act
+    from_bigwig = cache.group_track(windows, [bigwig])
+    from_track = cache.group_track(windows, [track])
+
+    # Assert
+    for got, expected in zip(from_bigwig, from_track):
+        numpy.testing.assert_array_equal(got, expected)
+    assert len(from_bigwig[1]) > 0
+
+
+def test_window_group_sums_should_total_a_bigwig_read_in_several_blocks(wide_windows):
+    """Test the totals of windows too wide for one read to hold more than one.
+
+    Given:
+        A bigWig and the counts track holding the same values on a
+        2**25-base contig, and three windows each read on its own, one
+        starting three bases before the contig.
+    When:
+        Each one's windows are totalled.
+    Then:
+        The totals should be equal and not all zero.
+    """
+
+    # Arrange
+    bigwig, track, windows = wide_windows
+
+    # Act
+    from_bigwig = cache.window_group_sums(windows, [bigwig], [1])
+    from_track = cache.window_group_sums(windows, [track], [1])
+
+    # Assert
+    assert torch.equal(from_bigwig, from_track) and float(from_bigwig.sum()) > 0
+
+
+@pytest.mark.parametrize(
+    ("order", "sizes"),
+    [((0, 1, 2), [2, 1]), ((1, 0, 2), [1, 2]), ((0, 2, 1), [2, 1])],
+    ids=["bigwig-second-in-a-pair", "bigwig-alone-first", "bigwig-alone-second"],
+)
+def test_window_group_sums_should_pool_a_bigwig_with_the_tracks_in_its_group(
+    bigwig_pair, tracks, order, sizes
+):
+    """Test a bigWig channel totalled inside a group with tracks.
+
+    Given:
+        A channel of counts, a bigWig and a second channel of counts,
+        in one order or another, grouped two and one or one and two,
+        so the bigWig is in the first group or the second.
+    When:
+        The windows are totalled.
+    Then:
+        Each group's total should be the sum of its members' own
+        totals, the bigWig's among them.
+    """
+
+    # Arrange
+    bigwig, _ = bigwig_pair
+    channels = [[tracks[0], bigwig, tracks[1]][index] for index in order]
+    windows = span_windows(TWO_CONTIGS, 60, 37)
+    alone = [cache.window_group_sums(windows, [c], [1])[:, 0] for c in channels]
+
+    # Act
+    totals = cache.window_group_sums(windows, channels, sizes)
+
+    # Assert
+    first = sizes[0]
+    assert torch.equal(totals[:, 0], sum(alone[:first]))
+    assert torch.equal(totals[:, 1], sum(alone[first:]))
+
+
+def test_window_group_sums_should_sum_a_bigwig_window_in_float64(tmp_path):
+    """Test that a bigWig window's values are summed in ``float64``.
+
+    Given:
+        A bigWig holding 2**24 at chr1's base 0 and 1.0 at bases 8 and
+        16, whose sum is 16777218 in ``float64`` and 16777216 in
+        ``float32``, where adding 1.0 to 2**24 rounds it away.
+    When:
+        The window ``[0, 24)`` is totalled.
+    Then:
+        The total should be 16777218.
+    """
+
+    # Arrange
+    bigwig = builders.write_bigwig(
+        tmp_path / "s.bw",
+        TWO_CONTIGS,
+        [("chr1", 0, float(2**24)), ("chr1", 8, 1.0), ("chr1", 16, 1.0)],
+    )
+
+    # Act
+    totals = cache.window_group_sums(window_frame([("chr1", 0, 24)]), [bigwig], [1])
+
+    # Assert
+    assert totals.tolist() == [[16777218.0]]
+
+
+@pytest.mark.parametrize("cores", [1, 16], ids=["serial", "pooled"])
+def test_window_group_sums_should_add_bigwig_channels_in_channel_order(
+    tmp_path, machine, mocker, cores
+):
+    """Test that bigWig channels read on a pool are added in channel order.
+
+    Given:
+        Three bigWig channels pooled in one group, holding 1e16, -1e16
+        and 1 at one base, whose ``float64`` sum is 1 in channel order
+        and 0 in any order that adds 1 before the two cancel, on a
+        machine of one CPU, where the channels are read one after
+        another, or of sixteen, where they are read on a pool, the
+        first channel's read made to finish last.
+    When:
+        A window over that base is totalled.
+    Then:
+        The total should be 1 either way, and the reads should have
+        overlapped on sixteen CPUs alone.
+    """
+
+    # Arrange
+    machine(cores, 64 * 1024**3)
+    bigwigs = builders.write_bigwigs(
+        tmp_path, TWO_CONTIGS, [[("chr1", 7, value)] for value in (1e16, -1e16, 1.0)]
+    )
+    windows = window_frame([("chr1", 0, 20)])
+    reading, most = [0], [0]
+    lock = threading.Lock()
+    real = figwig.BigWigReader.read
+
+    def read(reader, *args, **kwargs):
+        with lock:
+            reading[0] += 1
+            most[0] = max(most[0], reading[0])
+        try:
+            # The first channel's read finishes last, so a fold in the
+            # order reads finish adds it last.
+            if reader.path.endswith("t0.bw"):
+                time.sleep(0.2)
+            return real(reader, *args, **kwargs)
+        finally:
+            with lock:
+                reading[0] -= 1
+
+    mocker.patch.object(figwig.BigWigReader, "read", read)
+
+    # Act
+    totals = cache.window_group_sums(windows, bigwigs, [3])
+
+    # Assert
+    assert totals.tolist() == [[1.0]]
+    assert (most[0] > 1) == (cores > 1)
+
+
+@pytest.mark.parametrize("cores", [1, 16], ids=["serial", "pooled"])
+def test_window_group_sums_should_raise_naming_the_bigwig_that_cannot_be_read(
+    tmp_path, machine, cores
+):
+    """Test a bigWig channel whose data block cannot be read, among others.
+
+    Given:
+        Three bigWig channels, the second with its data block zeroed,
+        read one after another or on a pool.
+    When:
+        A window over the block is totalled.
+    Then:
+        It should raise `ValueError` naming the second file.
+    """
+
+    # Arrange
+    machine(cores, 64 * 1024**3)
+    bigwigs = builders.write_bigwigs(
+        tmp_path, TWO_CONTIGS, [[("chr1", 7, 1.0)] for _ in range(3)]
+    )
+    builders.zero_bigwig_block(bigwigs[1])
+    windows = window_frame([("chr1", 0, 20)])
+
+    # Act & assert
+    with pytest.raises(ValueError, match=r"t1\.bw"):
+        cache.window_group_sums(windows, bigwigs, [1, 1, 1])
+
+
+def skipped_windows():
+    """Return windows a bigWig read skips, and two that repeat one another.
+
+    Empty, ending at chr1's first base, wholly before it, two repeats
+    of one window, and one on a contig no test bigWig names.
+    """
+
+    return window_frame(
+        [
+            ("chr1", 5, 5),
+            ("chr1", -20, 0),
+            ("chr1", -20, -5),
+            ("chr1", 6, 12),
+            ("chr1", 6, 12),
+            ("chr3", 0, 10),
+        ]
+    )
+
+
+def test_group_track_should_hold_nothing_for_a_bigwig_window_that_reads_nothing(
+    bigwig_pair,
+):
+    """Test the windows a bigWig read skips, against the track of its values.
+
+    Given:
+        A bigWig and the counts track holding the same values, and
+        windows that are empty, end at or before chr1's first base,
+        repeat one another, or lie on a contig neither names.
+    When:
+        Each is grouped over the windows.
+    Then:
+        The arrays should be equal, and every window but the two
+        repeats should hold no row.
+    """
+
+    # Arrange
+    pytest.importorskip("polars_bio")
+    bigwig, track = bigwig_pair
+    windows = skipped_windows()
+
+    # Act
+    from_bigwig = cache.group_track(windows, [bigwig])
+    from_track = cache.group_track(windows, [track])
+
+    # Assert
+    for got, expected in zip(from_bigwig, from_track):
+        numpy.testing.assert_array_equal(got, expected)
+    held = numpy.diff(from_bigwig[0]) > 0
+    assert held.tolist() == [False, False, False, True, True, False]
+
+
+def test_window_group_sums_should_total_zero_for_a_bigwig_window_that_reads_nothing(
+    bigwig_pair,
+):
+    """Test the totals of the windows a bigWig read skips.
+
+    Given:
+        A bigWig and the counts track holding the same values, and
+        windows that are empty, end at or before chr1's first base,
+        repeat one another, or lie on a contig neither names.
+    When:
+        Each one's windows are totalled.
+    Then:
+        The totals should be equal, and zero for every window but the
+        two repeats.
+    """
+
+    # Arrange
+    bigwig, track = bigwig_pair
+    windows = skipped_windows()
+
+    # Act
+    from_bigwig = cache.window_group_sums(windows, [bigwig], [1])
+    from_track = cache.window_group_sums(windows, [track], [1])
+
+    # Assert
+    assert torch.equal(from_bigwig, from_track)
+    assert (from_bigwig[:, 0] != 0).tolist() == [False, False, False, True, True, False]
+
+
+def test_group_track_should_keep_a_bigwigs_negative_zero_as_a_site(tmp_path):
+    """Test that a site is a base whose value has any bit set.
+
+    Given:
+        A bigWig, written with NaN as its missing value, holding
+        ``-0.0``, ``0.0`` and ``1.0`` at three bases.
+    When:
+        A window over them is grouped.
+    Then:
+        The ``-0.0`` and the ``1.0`` should be sites and the ``0.0``
+        not, so a scattered window holds the bytes a dense read does.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(
+        tmp_path / "s.bw",
+        TWO_CONTIGS,
+        [("chr1", 5, -0.0), ("chr1", 6, 0.0), ("chr1", 7, 1.0)],
+        missing=float("nan"),
+    )
+    windows = window_frame([("chr1", 0, 10)])
+
+    # Act
+    offsets, pos, val, chan, n_channels = cache.group_track(windows, [path])
+
+    # Assert
+    assert pos.tolist() == [5, 7]
+    assert val.view(numpy.uint32).tolist() == [0x80000000, 0x3F800000]
+
+
+def test_group_track_should_hold_nothing_for_a_bigwig_holding_no_data(tmp_path):
+    """Test a bigWig that names contigs and holds no interval.
+
+    Given:
+        A bigWig naming both contigs and holding no interval, which
+        figwig writes with no data index.
+    When:
+        Windows over both contigs are grouped.
+    Then:
+        No window should hold a row, rather than the read raising for
+        the index the file lacks.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", TWO_CONTIGS, [])
+    windows = span_windows(TWO_CONTIGS, 60, 97)
+
+    # Act
+    offsets, pos, val, chan, n_channels = cache.group_track(windows, [path])
+
+    # Assert
+    assert int(offsets[-1]) == 0 and n_channels == 1
+
+
+def test_window_group_sums_should_total_zero_for_a_bigwig_holding_no_data(tmp_path):
+    """Test the totals of a bigWig that names contigs and holds no interval.
+
+    Given:
+        A bigWig naming both contigs and holding no interval.
+    When:
+        Windows over both contigs are totalled.
+    Then:
+        Every total should be zero, rather than the read raising for
+        the index the file lacks.
+    """
+
+    # Arrange
+    path = builders.write_bigwig(tmp_path / "s.bw", TWO_CONTIGS, [])
+    windows = span_windows(TWO_CONTIGS, 60, 97)
+
+    # Act
+    totals = cache.window_group_sums(windows, [path], [1])
+
+    # Assert
+    assert float(totals.abs().sum()) == 0.0
+
+
+def test_window_group_sums_should_total_a_bigwig_as_the_track_of_its_values(
+    bigwig_pair,
+):
+    """Test the totals of a bigWig against a track holding the same values.
+
+    Given:
+        A bigWig, the counts track holding its values base by base,
+        and windows tiling both contigs, overlapping and reaching past
+        either end.
+    When:
+        Each one's windows are totalled.
+    Then:
+        The totals should be identical, so the count filters and the
+        outlier mask keep the same windows whichever the signal is.
+    """
+
+    # Arrange
+    bigwig, track = bigwig_pair
+    windows = span_windows(TWO_CONTIGS, 150, 97)
+
+    # Act
+    from_bigwig = cache.window_group_sums(windows, [bigwig], [1]).numpy()
+    from_track = cache.window_group_sums(windows, [track], [1]).numpy()
+
+    # Assert
+    numpy.testing.assert_array_equal(from_bigwig, from_track)
+    assert from_bigwig.sum() > 0
+
+
 def last_base_windows():
     """Return one window per contig, from 40 bases before its end to 30 past it."""
 
@@ -2295,6 +2939,50 @@ def test_write_cache_arrays_should_write_the_four_the_layout_names(tmp_path, tra
     assert sorted(os.listdir(root)) == sorted(
         name + ".npy" for name in ("offsets", "pos", "val", "chan")
     )
+
+
+def test_make_scratch_dir_should_make_an_empty_directory_where_named(tmp_path):
+    """Test a scratch directory made under a named root.
+
+    Given:
+        A named scratch root and a prefix.
+    When:
+        A scratch directory is made.
+    Then:
+        It should be an empty directory under that root whose name
+        starts with the prefix.
+    """
+
+    # Act
+    made = cache.make_scratch_dir("quadrat-x-", str(tmp_path))
+
+    # Assert
+    assert os.path.dirname(made) == str(tmp_path)
+    assert os.path.basename(made).startswith("quadrat-x-")
+    assert os.listdir(made) == []
+
+
+def test_make_scratch_dir_should_follow_the_environment_when_unnamed(
+    tmp_path, monkeypatch
+):
+    """Test the scratch root a caller names nothing for.
+
+    Given:
+        No scratch root, and ``QUADRAT_SCRATCH_DIR`` set.
+    When:
+        A scratch directory is made.
+    Then:
+        It should sit under the directory the variable names.
+    """
+
+    # Arrange
+    monkeypatch.setenv("QUADRAT_SCRATCH_DIR", str(tmp_path))
+
+    # Act
+    made = cache.make_scratch_dir("quadrat-x-")
+
+    # Assert
+    assert os.path.dirname(made) == str(tmp_path)
 
 
 class TestWindowSignalCache:
@@ -3774,17 +4462,55 @@ def test_default_cache_dir_should_follow_the_environment_on_every_call(monkeypat
     assert second == os.path.join("/tmp/second", "windows")
 
 
-def test_default_cache_dir_should_fall_back_to_the_xdg_convention(monkeypatch):
+def test_default_cache_dir_should_put_each_kind_in_a_directory_of_its_own(monkeypatch):
+    """Test that window entries and managed track entries share a root.
+
+    Given:
+        A cache directory named in the environment.
+    When:
+        The default is asked for windows and for tracks.
+    Then:
+        Each should be a directory of its own, named for its kind,
+        under that root.
+    """
+
+    # Arrange
+    monkeypatch.setenv("QUADRAT_CACHE_DIR", "/tmp/root")
+
+    # Act & assert
+    assert cache.default_cache_dir("windows") == os.path.join("/tmp/root", "windows")
+    assert cache.default_cache_dir("tracks") == os.path.join("/tmp/root", "tracks")
+
+
+def test_default_cache_dir_should_raise_value_error_for_an_unknown_kind():
+    """Test the refusal of a kind of entry this package does not persist.
+
+    Given:
+        A kind that is neither ``"windows"`` nor ``"tracks"``.
+    When:
+        The default is asked for it.
+    Then:
+        It should raise `ValueError` naming the two kinds.
+    """
+
+    # Act & assert
+    with pytest.raises(ValueError, match="'windows', 'tracks'"):
+        cache.default_cache_dir("bigwigs")
+
+
+@pytest.mark.parametrize("kind", ["windows", "tracks"])
+def test_default_cache_dir_should_fall_back_to_the_xdg_convention(monkeypatch, kind):
     """Test where entries go with no variable of our own set.
 
     Given:
-        No ``QUADRAT_CACHE_DIR`` and an ``XDG_CACHE_HOME``.
+        No ``QUADRAT_CACHE_DIR`` and an ``XDG_CACHE_HOME``, for window
+        entries and for managed track entries.
     When:
         The default is asked for.
     Then:
-        It should sit under the XDG directory, named for this package,
-        so caching works with no configuration and relocating the
-        whole user cache relocates this too.
+        It should sit under the XDG directory, named for this package
+        and then for the kind, so caching works with no configuration
+        and relocating the whole user cache relocates this too.
     """
 
     # Arrange
@@ -3792,15 +4518,19 @@ def test_default_cache_dir_should_fall_back_to_the_xdg_convention(monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", "/tmp/xdg")
 
     # Act & assert
-    assert cache.default_cache_dir() == os.path.join("/tmp/xdg", "quadrat", "windows")
+    assert cache.default_cache_dir(kind) == os.path.join("/tmp/xdg", "quadrat", kind)
 
 
-def test_default_cache_dir_should_fall_back_to_a_home_relative_default(monkeypatch):
+@pytest.mark.parametrize("kind", ["windows", "tracks"])
+def test_default_cache_dir_should_fall_back_to_a_home_relative_default(
+    monkeypatch, kind
+):
     """Test where entries go with nothing in the environment at all.
 
     Given:
         Neither the package's variable nor the XDG one set, and a home
-        directory of its own.
+        directory of its own, for window entries and for managed track
+        entries.
     When:
         The default is asked for.
     Then:
@@ -3814,10 +4544,10 @@ def test_default_cache_dir_should_fall_back_to_a_home_relative_default(monkeypat
     monkeypatch.setenv("HOME", "/home/someone")
 
     # Act
-    resolved = cache.default_cache_dir()
+    resolved = cache.default_cache_dir(kind)
 
     # Assert
-    assert resolved == os.path.join("/home/someone", ".cache", "quadrat", "windows")
+    assert resolved == os.path.join("/home/someone", ".cache", "quadrat", kind)
 
 
 @pytest.mark.parametrize("variable", ["QUADRAT_CACHE_DIR", "XDG_CACHE_HOME"])
@@ -3869,6 +4599,158 @@ def test_default_cache_dir_should_ignore_a_variable_set_to_nothing(monkeypatch):
 
     # Assert
     assert resolved == os.path.join("/xdg", "quadrat", "windows")
+
+
+def test_hash_reference_should_index_a_reference_before_hashing_it(tmp_path):
+    """Test that a reference with no index is indexed first.
+
+    Given:
+        A reference with no index.
+    When:
+        It is folded into a digest, and then into a second.
+    Then:
+        An index should exist beside it, and the two digests should be
+        equal.
+    """
+
+    # Arrange
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(">chr1\nACGTACGT\n")
+    digests = [hashlib.sha256(), hashlib.sha256()]
+
+    # Act
+    for digest in digests:
+        cache.hash_reference(digest, str(fasta))
+
+    # Assert
+    assert (tmp_path / "ref.fa.fai").is_file()
+    assert digests[0].hexdigest() == digests[1].hexdigest()
+
+
+def test_hash_reference_should_ignore_the_sequence(tmp_path):
+    """Test that a key follows a reference's index and not its sequence.
+
+    Given:
+        An indexed reference, and then the same reference rewritten to
+        other bases of the same lengths and line widths, so its index
+        is unchanged.
+    When:
+        Each is folded into a fresh digest.
+    Then:
+        The two digests should be equal.
+    """
+
+    # Arrange
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(">chr1\nACGTACGT\n")
+    cache.hash_reference(hashlib.sha256(), str(fasta))
+    digests = []
+
+    # Act
+    for residues in ("ACGTACGT", "TTTTTTTT"):
+        fasta.write_text(">chr1\n{}\n".format(residues))
+        digest = hashlib.sha256()
+        cache.hash_reference(digest, str(fasta))
+        digests.append(digest.hexdigest())
+
+    # Assert
+    assert digests[0] == digests[1]
+
+
+def test_hash_reference_should_change_with_the_contigs(tmp_path):
+    """Test that a reference with other contigs keys differently.
+
+    Given:
+        Two references at one path, the second with a longer contig.
+    When:
+        Each is folded into a fresh digest, its stale index removed
+        between them.
+    Then:
+        The two digests should differ.
+    """
+
+    # Arrange
+    fasta = tmp_path / "ref.fa"
+    digests = []
+
+    # Act
+    for residues in ("ACGT", "ACGTACGT"):
+        fasta.write_text(">chr1\n{}\n".format(residues))
+        if (tmp_path / "ref.fa.fai").exists():
+            (tmp_path / "ref.fa.fai").unlink()
+        hashed = hashlib.sha256()
+        cache.hash_reference(hashed, str(fasta))
+        digests.append(hashed.hexdigest())
+
+    # Assert
+    assert digests[0] != digests[1]
+
+
+def test_file_stamp_should_answer_the_size_and_modification_time(tmp_path):
+    """Test the text a key holds for a file it does not hash.
+
+    Given:
+        A file of five bytes.
+    When:
+        Its stamp is taken.
+    Then:
+        It should be the size and the nanosecond modification time,
+        colon-separated.
+    """
+
+    # Arrange
+    path = tmp_path / "f"
+    path.write_bytes(b"12345")
+    info = os.stat(path)
+
+    # Act
+    stamp = cache.file_stamp(str(path))
+
+    # Assert
+    assert stamp == "5:{}".format(info.st_mtime_ns)
+
+
+def test_file_stamp_should_change_with_the_size(tmp_path):
+    """Test that a rewritten file stamps differently.
+
+    Given:
+        A file of five bytes, stamped, then rewritten with six and its
+        modification time set back to what it was.
+    When:
+        It is stamped again.
+    Then:
+        The two stamps should differ.
+    """
+
+    # Arrange
+    path = tmp_path / "f"
+    path.write_bytes(b"12345")
+    info = os.stat(path)
+    before = cache.file_stamp(str(path))
+    path.write_bytes(b"123456")
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+    # Act
+    after = cache.file_stamp(str(path))
+
+    # Assert
+    assert after != before
+
+
+def test_file_stamp_should_raise_file_not_found_error_for_a_missing_file(tmp_path):
+    """Test the refusal of a file that does not exist.
+
+    Given:
+        A path with nothing at it.
+    When:
+        Its stamp is taken.
+    Then:
+        It should raise `FileNotFoundError`.
+    """
+
+    # Act & assert
+    with pytest.raises(FileNotFoundError):
+        cache.file_stamp(str(tmp_path / "absent"))
 
 
 def test_window_cache_key_should_answer_the_same_key_for_the_same_inputs(tmp_path):
@@ -4420,10 +5302,12 @@ def test_window_cache_key_should_notice_a_rewritten_track(tmp_path):
         They should differ, so a re-piled corpus is not read through an
         entry grouped from the previous one.
 
-    A track is hashed by its record and a stat of every file rather
-    than by its bytes, which is why this is worth pinning: the record
-    carries the row counts and the pileup arguments, so a regenerated
-    track almost always moves it.
+    A track directory is hashed by its record and a stat of every file
+    rather than by its bytes, which is why this is worth pinning: the
+    record carries the row counts and the pileup arguments, so a
+    regenerated track almost always moves it. A single file has no
+    record and is hashed by its stat alone; see the tests that touch
+    one in place.
     """
 
     # Arrange
@@ -4435,6 +5319,88 @@ def test_window_cache_key_should_notice_a_rewritten_track(tmp_path):
 
     # Assert
     assert cache.window_cache_key(**given) != before
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda path: builders.write_flat_track(path, [("chr1", 10, 1.0)]),
+        lambda path: builders.write_bigwig(
+            path, {"chr1": 600, "chr2": 500}, [("chr1", 10, 1.0)]
+        ),
+    ],
+    ids=["parquet", "bigwig"],
+)
+def test_window_cache_key_should_notice_a_single_file_touched_in_place(tmp_path, write):
+    """Test the key's sensitivity to a single-file signal's modification time.
+
+    Given:
+        An input set whose signal is one file, a Parquet table or a
+        bigWig, rather than a track directory, which is then given a
+        later modification time and nothing else.
+    When:
+        Keys are taken before and after.
+    Then:
+        They should differ, a single file having no record whose
+        contents could move the key, so its stat has to.
+    """
+
+    # Arrange
+    given = inputs(tmp_path)
+    given["signals"] = [write(str(tmp_path / "s.single"))]
+    before = cache.window_cache_key(**given)
+    stat = os.stat(given["signals"][0])
+
+    # Act
+    os.utime(
+        given["signals"][0], ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000)
+    )
+
+    # Assert
+    assert cache.window_cache_key(**given) != before
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda path: builders.write_flat_track(path, [("chr1", 10, 1.0)]),
+        lambda path: builders.write_bigwig(
+            path, {"chr1": 600, "chr2": 500}, [("chr1", 10, 1.0)]
+        ),
+    ],
+    ids=["parquet", "bigwig"],
+)
+def test_window_cache_key_should_tell_apart_two_single_files_of_one_stat(
+    tmp_path, write
+):
+    """Test that a single-file signal is keyed by its path as well as its stat.
+
+    Given:
+        A single-file signal, a Parquet table or a bigWig, and a copy
+        of it at another path with the same size and modification time.
+    When:
+        A key is taken with each as the signal.
+    Then:
+        The keys should differ, the stat alone not telling the two
+        files apart.
+    """
+
+    # Arrange
+    given = inputs(tmp_path)
+    original = write(str(tmp_path / "a.single"))
+    copy = shutil.copy2(original, str(tmp_path / "b.single"))
+    stat = os.stat(original)
+    os.utime(copy, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    # Act
+    keys = [
+        cache.window_cache_key(**dict(given, signals=[signal]))
+        for signal in (original, copy)
+    ]
+
+    # Assert
+    assert os.stat(copy).st_mtime_ns == stat.st_mtime_ns
+    assert keys[0] != keys[1]
 
 
 def test_window_cache_key_should_notice_a_rewritten_locus_file(tmp_path):

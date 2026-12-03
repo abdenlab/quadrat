@@ -30,7 +30,9 @@ import copy
 import hashlib
 import math
 import os
+import shutil
 import sys
+import tempfile
 import types
 import weakref
 from types import MappingProxyType
@@ -43,12 +45,23 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from hypothesis.extra import numpy as hnp
 
-from quadrat import cache, dataset, groups, loader, loci, sampling, stores
+from quadrat import (
+    Aggregate,
+    cache,
+    dataset,
+    groups,
+    loader,
+    loci,
+    managed,
+    pileup_alignments,
+    sampling,
+    stores,
+)
 from quadrat.rules import Exclusion, Jitter
 from tests import (
     CONFIG_IDS,
     GOLDEN_CONFIGS,
-    NOT_PARQUET,
+    NOT_A_TRACK,
     SPLICED_READS,
     WORKER_TIMEOUT,
     before_92,
@@ -220,6 +233,39 @@ def peak_spans(request, corpus_factory, pysam):
 
 
 @pytest.fixture(scope="module")
+def alignment_corpus(corpus_factory):
+    """Build two indexed alignments over the loader geometry, with peaks and negatives.
+
+    It carries the signal tracks too, which `arguments` reads for its
+    default signals before a test overrides them.
+    """
+
+    pytest.importorskip("polars_bio")
+    return corpus_factory(
+        "loader-alignments",
+        CHROM_SIZES,
+        n_bams=2,
+        n_reads=400,
+        index_fasta=True,
+        peaks=PEAKS,
+        negatives=NEGATIVES,
+        tracks=SIGNAL_ROWS,
+        in_window=IN_WINDOW,
+        out_window=OUT_WINDOW,
+        max_jitter=MAX_JITTER,
+    )
+
+
+@pytest.fixture(scope="module")
+def bigwigs(tmp_path_factory):
+    """Write the corpus's five tracks' values as five bigWigs, in the same order."""
+
+    return builders.write_bigwigs(
+        tmp_path_factory.mktemp("loader-bigwig"), CHROM_SIZES, SIGNAL_ROWS + CONTROL_ROWS
+    )
+
+
+@pytest.fixture(scope="module")
 def golden(tmp_path_factory):
     """Build the corpus the golden batch digests were recorded over.
 
@@ -242,12 +288,7 @@ def golden(tmp_path_factory):
 
     tracks = [
         builders.write_track(
-            str(root / "ch{}.track.parquet".format(channel)),
-            [
-                (chrom, pos, float(pos % 7 + 1))
-                for chrom, size in GOLDEN_SIZES.items()
-                for pos in range(channel + 1, size, 3 + channel)
-            ],
+            str(root / "ch{}.track.parquet".format(channel)), golden_rows(channel)
         )
         for channel in range(2)
     ]
@@ -272,6 +313,29 @@ def golden(tmp_path_factory):
         "num_workers": 0,
         "pin_memory": False,
     }
+
+
+@pytest.fixture(scope="module")
+def golden_bigwigs(golden, tmp_path_factory):
+    """The golden corpus's arguments with its two channels given as bigWigs of the same rows."""
+
+    root = tmp_path_factory.mktemp("loader-golden-bigwig")
+    return dict(
+        golden,
+        signals=builders.write_bigwigs(
+            root, dict(GOLDEN_SIZES), [golden_rows(channel) for channel in range(2)]
+        ),
+    )
+
+
+def golden_rows(channel):
+    """Return one golden channel's rows, ``(chrom, pos, value)``, from index arithmetic alone."""
+
+    return [
+        (chrom, pos, float(pos % 7 + 1))
+        for chrom, size in GOLDEN_SIZES.items()
+        for pos in range(channel + 1, size, 3 + channel)
+    ]
 
 
 def arguments(corpus, **overrides):
@@ -1820,14 +1884,14 @@ def test_build_training_loader_should_raise_file_not_found_error_when_the_refere
 
 
 @pytest.mark.parametrize("keyed", [False, True], ids=["unkeyed", "keyed"])
-def test_build_training_loader_should_raise_when_a_signal_track_is_not_parquet(
+def test_build_training_loader_should_raise_when_a_signal_file_is_no_track(
     corpus, tmp_path, keyed
 ):
     """Test that a file that is no track is refused by name.
 
     Given:
-        The corpus's loci, a signal track that begins as a bigWig does,
-        and either no cache or an empty cache directory.
+        The corpus's loci, a signal track that begins as a big-endian
+        bigWig does, and either no cache or an empty cache directory.
     When:
         The loader is built.
     Then:
@@ -1838,7 +1902,7 @@ def test_build_training_loader_should_raise_when_a_signal_track_is_not_parquet(
 
     # Arrange
     track = tmp_path / "signal.bw"
-    track.write_bytes(NOT_PARQUET["bigwig"])
+    track.write_bytes(NOT_A_TRACK["big_endian_bigwig"])
     entries = tmp_path / "entries"
     entries.mkdir()
     cache_dir = str(entries) if keyed else False
@@ -2423,6 +2487,34 @@ def test_build_training_loader_should_match_the_golden_digest(golden, config_id)
 
 
 @pytest.mark.parametrize("config_id", CONFIG_IDS)
+def test_build_training_loader_should_match_the_golden_digest_when_read_from_bigwigs(
+    golden_bigwigs, config_id
+):
+    """Test that bigWigs of the golden rows emit the batches recorded from upstream.
+
+    Given:
+        The arithmetic corpus with its two channels written as bigWigs
+        of the same rows, and one golden sampler configuration.
+    When:
+        The loader is built and two epochs are hashed.
+    Then:
+        The digest should equal the one recorded for that
+        configuration, which upstream cherimoya's `PeakGenerator`
+        produced, so a bigWig reaches a batch byte for byte as
+        upstream reads it.
+    """
+
+    # Arrange
+    built = loader.build_training_loader(**golden_arguments(golden_bigwigs, config_id))
+
+    # Act
+    digest = batch_digest(drain(built))
+
+    # Assert
+    assert digest == GOLDEN_BATCHES[config_id]
+
+
+@pytest.mark.parametrize("config_id", CONFIG_IDS)
 def test_build_training_loader_should_match_the_golden_digest_before_92_when_its_jitter_is_given(
     golden, config_id
 ):
@@ -2806,3 +2898,601 @@ def test_build_training_loader_should_print_nothing_when_not_verbose(corpus, cap
 
     # Assert
     assert capsys.readouterr().out == ""
+
+
+def test_build_training_loader_should_draw_from_alignments_what_it_draws_from_their_tracks(
+    alignment_corpus, tmp_path
+):
+    """Test that a channel given as alignments reads as the tracks they pile up into.
+
+    Given:
+        Two alignments piled up directly, stranded as the signal and
+        unstranded as the control; and the same two given as
+        `quadrat.managed.Alignments`, the stranded one as a group of
+        its own.
+    When:
+        A loader is built from each, with one seed, and one epoch is
+        drawn from both.
+    Then:
+        The two streams should be equal batch for batch, and the
+        loaders' datasets should group the signal as one pair.
+    """
+
+    # Arrange
+    corpus = alignment_corpus
+    stranded = pileup_alignments(corpus.bams, corpus.fasta, str(tmp_path / "s"))
+    (pooled,) = pileup_alignments(
+        corpus.bams,
+        corpus.fasta,
+        str(tmp_path / "c"),
+        aggregate=Aggregate(unstranded=True),
+    )
+    shared = arguments(corpus, cache_dir=False)
+    direct = loader.build_training_loader(
+        **dict(shared, signals=[stranded], controls=[pooled])
+    )
+
+    # Act
+    piled = loader.build_training_loader(
+        **dict(
+            shared,
+            signals=[managed.Alignments(corpus.bams)],
+            controls=[managed.Alignments(corpus.bams, Aggregate(unstranded=True))],
+        )
+    )
+
+    # Assert
+    assert piled.dataset.signal_groups == direct.dataset.signal_groups == (2,)
+    assert same_batches(drain(piled, n_epochs=1), drain(direct, n_epochs=1))
+
+
+@pytest.mark.parametrize("cached", [True, False], ids=["cache", "no-cache"])
+def test_build_training_loader_should_draw_from_bigwigs_what_it_draws_from_tracks(
+    corpus, bigwigs, cached, tmp_path
+):
+    """Test that a channel given as a bigWig reads as the track of its values.
+
+    Given:
+        The corpus's five tracks, as signals grouped one and two and a
+        control pair, and five bigWigs holding the same values in the
+        same grouping, with the window cache in a directory of its own
+        or with no cache.
+    When:
+        A loader is built from each, with one seed, and two epochs are
+        drawn from both.
+    Then:
+        The two streams should be equal batch for batch, so the count
+        filters, the outlier mask, the grouping and the mirroring of a
+        pair all read a bigWig as the track of its values.
+    """
+
+    # Arrange
+    # A directory of its own for each build, so neither can be served
+    # the other's entry.
+    cache_dirs = [str(tmp_path / name) if cached else False for name in "ab"]
+    signals, controls = bigwigs[:3], bigwigs[3:]
+    direct = loader.build_training_loader(
+        **arguments(
+            corpus,
+            controls=[[corpus.tracks[3], corpus.tracks[4]]],
+            min_counts=1,
+            cache_dir=cache_dirs[0],
+        )
+    )
+
+    # Act
+    read = loader.build_training_loader(
+        **arguments(
+            corpus,
+            signals=[signals[0], [signals[1], signals[2]]],
+            controls=[[controls[0], controls[1]]],
+            min_counts=1,
+            cache_dir=cache_dirs[1],
+        )
+    )
+
+    # Assert
+    assert read.dataset.signal_groups == direct.dataset.signal_groups == (1, 2)
+    assert same_batches(drain(read, n_epochs=2), drain(direct, n_epochs=2))
+
+
+def test_build_training_loader_should_read_a_bigwig_beside_tracks_in_one_group(
+    corpus, bigwigs, tmp_path
+):
+    """Test a group mixing a bigWig and a track.
+
+    Given:
+        The corpus's signals grouped one and two, and the same grouping
+        with the pair's first channel given as the bigWig of its values.
+    When:
+        A loader is built from each, with one seed, and one epoch is
+        drawn from both.
+    Then:
+        The two streams should be equal batch for batch.
+    """
+
+    # Arrange
+    direct = loader.build_training_loader(
+        **arguments(corpus, cache_dir=str(tmp_path / "a"))
+    )
+
+    # Act
+    mixed = loader.build_training_loader(
+        **arguments(
+            corpus,
+            signals=[corpus.tracks[0], [bigwigs[1], corpus.tracks[2]]],
+            cache_dir=str(tmp_path / "b"),
+        )
+    )
+
+    # Assert
+    assert same_batches(drain(mixed, n_epochs=1), drain(direct, n_epochs=1))
+
+
+def bigwig_signals(bigwigs, root):
+    """Copy the first three bigWigs under ``root``, so a test may touch them, and return them grouped."""
+
+    copies = [shutil.copy(path, root) for path in bigwigs[:3]]
+    return [copies[0], [copies[1], copies[2]]]
+
+
+def test_build_training_loader_should_reuse_an_entry_grouped_from_bigwigs(
+    corpus, bigwigs, tmp_path, capsys
+):
+    """Test the window cache over bigWig signals, hit on a second build.
+
+    Given:
+        A loader built from bigWig signals into a cache directory of
+        its own.
+    When:
+        It is built again from the same files.
+    Then:
+        The second build should report reusing the entry and draw the
+        first's batches.
+    """
+
+    # Arrange
+    given = arguments(
+        corpus,
+        signals=bigwig_signals(bigwigs, tmp_path),
+        cache_dir=str(tmp_path / "windows"),
+        verbose=True,
+    )
+    first = drain(loader.build_training_loader(**given), n_epochs=1)
+    capsys.readouterr()
+
+    # Act
+    second = drain(loader.build_training_loader(**given), n_epochs=1)
+
+    # Assert
+    assert "Reusing the window cache" in capsys.readouterr().out
+    assert same_batches(second, first)
+
+
+def test_build_training_loader_should_miss_its_entry_when_a_bigwig_is_touched(
+    corpus, bigwigs, tmp_path, capsys
+):
+    """Test that a bigWig given a later modification time misses the window cache.
+
+    Given:
+        A loader built from bigWig signals into a cache directory of
+        its own, and one of the bigWigs then given a later modification
+        time and nothing else.
+    When:
+        It is built again.
+    Then:
+        It should report no reuse, and leave a second entry beside the
+        first, a bigWig being keyed by its stat.
+    """
+
+    # Arrange
+    signals = bigwig_signals(bigwigs, tmp_path)
+    given = arguments(
+        corpus, signals=signals, cache_dir=str(tmp_path / "windows"), verbose=True
+    )
+    loader.build_training_loader(**given)
+    stat = os.stat(signals[0])
+    os.utime(signals[0], ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    capsys.readouterr()
+
+    # Act
+    loader.build_training_loader(**given)
+
+    # Assert
+    assert "Reusing the window cache" not in capsys.readouterr().out
+    windows = given["cache_dir"]
+    assert len([name for name in os.listdir(windows) if "." not in name]) == 2
+
+
+def test_build_training_loader_should_group_alignments_beside_a_bigwig(
+    alignment_corpus, tmp_path
+):
+    """Test a signal group holding piled-up alignments and a bigWig.
+
+    Given:
+        Two alignments as an unstranded `quadrat.managed.Alignments`
+        and a bigWig, in one signal group; and the same pair with the
+        alignments piled up directly.
+    When:
+        A loader is built from each, with one seed, and one epoch is
+        drawn from both.
+    Then:
+        Both should group the signal as one pair, and the streams
+        should be equal batch for batch.
+    """
+
+    # Arrange
+    corpus = alignment_corpus
+    aggregate = Aggregate(unstranded=True)
+    (pooled,) = pileup_alignments(
+        corpus.bams, corpus.fasta, str(tmp_path / "p"), aggregate=aggregate
+    )
+    bigwig = builders.write_bigwig(tmp_path / "s.bw", CHROM_SIZES, SIGNAL_ROWS[0])
+    shared = arguments(corpus, cache_dir=False)
+    direct = loader.build_training_loader(**dict(shared, signals=[[pooled, bigwig]]))
+
+    # Act
+    mixed = loader.build_training_loader(
+        **dict(shared, signals=[[managed.Alignments(corpus.bams, aggregate), bigwig]])
+    )
+
+    # Assert
+    assert mixed.dataset.signal_groups == direct.dataset.signal_groups == (2,)
+    assert same_batches(drain(mixed, n_epochs=1), drain(direct, n_epochs=1))
+
+
+def test_build_training_loader_should_refuse_a_bigwig_control_on_other_contig_names(
+    corpus, tmp_path
+):
+    """Test the contig check of a control given as a bigWig.
+
+    Given:
+        The corpus's loci on ``chr`` names, and a control bigWig
+        naming its contigs without the prefix.
+    When:
+        A loader is built.
+    Then:
+        It should raise `ValueError` naming the ``controls`` and the
+        bigWig, before anything is grouped.
+    """
+
+    # Arrange
+    sizes = {name[3:]: size for name, size in CHROM_SIZES.items()}
+    control = builders.write_bigwig(
+        tmp_path / "ensembl.bw", sizes, [(next(iter(sizes)), 5, 1.0)]
+    )
+    windows = tmp_path / "windows"
+
+    # Act
+    with pytest.raises(
+        ValueError, match=r"no `controls` track holds .*`\S*ensembl\.bw`\."
+    ):
+        loader.build_training_loader(
+            **arguments(corpus, controls=[control], cache_dir=str(windows))
+        )
+
+    # Assert
+    assert not windows.exists() or not [
+        name for name in os.listdir(windows) if "." not in name
+    ]
+
+
+def test_build_training_loader_should_reuse_piled_up_tracks_across_window_sets(
+    alignment_corpus,
+):
+    """Test that managed tracks outlive the window entry they were grouped into.
+
+    Given:
+        A loader built from an `quadrat.managed.Alignments`, which
+        persists its tracks under the default managed track directory.
+    When:
+        A second loader is built from it over another window geometry,
+        which misses the window cache.
+    Then:
+        The managed track directory should hold the one entry it held
+        after the first build, the same directory, and the window cache
+        two entries.
+    """
+
+    # Arrange
+    corpus = alignment_corpus
+    given = arguments(corpus, signals=[managed.Alignments(corpus.bams)])
+    loader.build_training_loader(**given)
+    tracks = cache.default_cache_dir("tracks")
+    (entry,) = [name for name in os.listdir(tracks) if "." not in name]
+    inode = os.stat(os.path.join(tracks, entry)).st_ino
+
+    # Act
+    loader.build_training_loader(**dict(given, max_jitter=MAX_JITTER - 2))
+
+    # Assert
+    assert [name for name in os.listdir(tracks) if "." not in name] == [entry]
+    assert os.stat(os.path.join(tracks, entry)).st_ino == inode
+    windows = cache.default_cache_dir("windows")
+    assert len([name for name in os.listdir(windows) if "." not in name]) == 2
+
+
+def test_build_training_loader_should_persist_no_track_when_nothing_is_cached(
+    alignment_corpus, tmp_path, monkeypatch, mocker
+):
+    """Test that a build that persists nothing piles up into its scratch and removes it.
+
+    Given:
+        A loader built from an `quadrat.managed.Alignments` with
+        ``cache_dir=False`` and a named ``scratch_dir``, its mtime set to
+        the epoch, with ``QUADRAT_SCRATCH_DIR`` and the platform
+        temporary directory each pointed at a directory of their own.
+    When:
+        It is built and drawn from.
+    Then:
+        The named scratch directory should have been written to and be
+        empty again, the other two should be untouched, and nothing
+        should exist under the cache root.
+    """
+
+    # Arrange
+    corpus = alignment_corpus
+    named, variable, platform = (tmp_path / name for name in ("named", "var", "tmp"))
+    for directory in (named, variable, platform):
+        directory.mkdir()
+        os.utime(directory, ns=(0, 0))
+    monkeypatch.setenv("QUADRAT_SCRATCH_DIR", str(variable))
+    mocker.patch.object(tempfile, "tempdir", str(platform))
+
+    # Act
+    built = loader.build_training_loader(
+        **arguments(
+            corpus,
+            signals=[managed.Alignments(corpus.bams)],
+            cache_dir=False,
+            cache_residency="memory",
+            scratch_dir=str(named),
+        )
+    )
+    drain(built, n_epochs=1)
+
+    # Assert
+    assert named.stat().st_mtime_ns != 0 and list(named.iterdir()) == []
+    for untouched in (variable, platform):
+        assert untouched.stat().st_mtime_ns == 0 and list(untouched.iterdir()) == []
+    assert not os.path.exists(os.path.dirname(cache.default_cache_dir("tracks")))
+
+
+def test_build_training_loader_should_raise_file_not_found_error_for_a_missing_scratch_dir(
+    alignment_corpus, tmp_path
+):
+    """Test the refusal of a scratch directory that does not exist, for a pileup.
+
+    Given:
+        A loader built from an `quadrat.managed.Alignments` with
+        ``cache_dir=False`` and a ``scratch_dir`` with nothing at it.
+    When:
+        It is built.
+    Then:
+        It should raise `FileNotFoundError`.
+    """
+
+    # Arrange
+    corpus = alignment_corpus
+    given = arguments(
+        corpus,
+        signals=[managed.Alignments(corpus.bams)],
+        cache_dir=False,
+        cache_residency="memory",
+        scratch_dir=str(tmp_path / "absent"),
+    )
+
+    # Act & assert
+    with pytest.raises(FileNotFoundError):
+        loader.build_training_loader(**given)
+
+
+def test_build_training_loader_should_keep_tracks_in_the_default_directory_when_cache_dir_is_named(
+    alignment_corpus, tmp_path
+):
+    """Test that naming the window cache directory does not move the tracks.
+
+    Given:
+        A loader built from an `quadrat.managed.Alignments` with a
+        named ``cache_dir``.
+    When:
+        It is built.
+    Then:
+        The default managed track directory should hold one entry, and
+        the named directory's parent should hold only the named
+        directory.
+    """
+
+    # Arrange
+    corpus = alignment_corpus
+    windows = tmp_path / "named" / "windows"
+
+    # Act
+    loader.build_training_loader(
+        **arguments(
+            corpus, signals=[managed.Alignments(corpus.bams)], cache_dir=str(windows)
+        )
+    )
+
+    # Assert
+    tracks = cache.default_cache_dir("tracks")
+    assert len([name for name in os.listdir(tracks) if "." not in name]) == 1
+    assert os.listdir(windows.parent) == ["windows"]
+
+
+def test_build_training_loader_should_print_nothing_from_a_pileup_when_not_verbose(
+    alignment_corpus, capsys
+):
+    """Test the silence of a build that piles up.
+
+    Given:
+        A loader built from an `quadrat.managed.Alignments`, with
+        ``verbose`` off.
+    When:
+        It is built cold, piling the alignments up.
+    Then:
+        It should print nothing.
+    """
+
+    # Act
+    loader.build_training_loader(
+        **arguments(
+            alignment_corpus,
+            signals=[managed.Alignments(alignment_corpus.bams)],
+            cache_dir=False,
+        )
+    )
+
+    # Assert
+    assert capsys.readouterr().out == ""
+
+
+def test_build_training_loader_should_print_pileup_progress_when_verbose(
+    alignment_corpus, capsys
+):
+    """Test that ``verbose`` reaches the pileup.
+
+    Given:
+        A loader built from an `quadrat.managed.Alignments`, with
+        ``verbose`` on.
+    When:
+        It is built cold, piling the alignments up.
+    Then:
+        It should print the pileup's progress, which names the
+        positions it wrote.
+    """
+
+    # Act
+    loader.build_training_loader(
+        **arguments(
+            alignment_corpus,
+            signals=[managed.Alignments(alignment_corpus.bams)],
+            cache_dir=False,
+            verbose=True,
+        )
+    )
+
+    # Assert
+    assert "positions" in capsys.readouterr().out
+
+
+def test_build_training_loader_should_pile_up_into_a_named_track_dir(
+    alignment_corpus, tmp_path
+):
+    """Test that a managed track directory the caller names is used and kept.
+
+    Given:
+        A loader built from an `quadrat.managed.Alignments` with a
+        ``track_dir`` named and ``cache_dir=False``.
+    When:
+        It is built.
+    Then:
+        The named directory should hold one committed entry, and the
+        default managed track directory should not exist.
+    """
+
+    # Arrange
+    corpus = alignment_corpus
+    named = tmp_path / "named"
+
+    # Act
+    loader.build_training_loader(
+        **arguments(
+            corpus,
+            signals=[managed.Alignments(corpus.bams)],
+            cache_dir=False,
+            track_dir=named,
+        )
+    )
+
+    # Assert
+    entries = [path for path in named.iterdir() if "." not in path.name]
+    assert len(entries) == 1
+    assert (named / (entries[0].name + ".manifest.json")).is_file()
+    assert not os.path.exists(cache.default_cache_dir("tracks"))
+
+
+@pytest.mark.parametrize("track_dir", [False, True])
+def test_build_training_loader_should_refuse_a_track_dir_before_piling_up(
+    alignment_corpus, track_dir
+):
+    """Test the refusal of a managed track directory that is not one.
+
+    Given:
+        A loader built from an `quadrat.managed.Alignments` with
+        ``track_dir`` ``False``, which is not how scratch is asked for,
+        and ``True``.
+    When:
+        It is built.
+    Then:
+        It should raise `TypeError`, with nothing written under the
+        cache root.
+    """
+
+    # Arrange
+    corpus = alignment_corpus
+    given = arguments(
+        corpus, signals=[managed.Alignments(corpus.bams)], track_dir=track_dir
+    )
+
+    # Act & assert
+    with pytest.raises(TypeError, match="track_dir is a directory"):
+        loader.build_training_loader(**given)
+    assert not os.path.exists(os.path.dirname(cache.default_cache_dir("tracks")))
+
+
+def test_build_training_loader_should_refuse_a_stranded_alignments_inside_a_group(
+    alignment_corpus,
+):
+    """Test the refusal of a stranded pair given inside a larger group.
+
+    Given:
+        A loader whose signals are one group of a track and a stranded
+        `quadrat.managed.Alignments`.
+    When:
+        It is built.
+    Then:
+        It should raise `ValueError` saying a stranded `Alignments` is a
+        group of its own, with nothing written under the cache root.
+    """
+
+    # Arrange
+    corpus = alignment_corpus
+    given = arguments(
+        corpus, signals=[[corpus.tracks[0], managed.Alignments(corpus.bams)]]
+    )
+
+    # Act & assert
+    with pytest.raises(ValueError, match="a signal group of its own"):
+        loader.build_training_loader(**given)
+    assert not os.path.exists(os.path.dirname(cache.default_cache_dir("tracks")))
+
+
+def test_build_training_loader_should_refuse_a_control_group_before_piling_up_signals(
+    alignment_corpus,
+):
+    """Test that a refused control group piles nothing up for the signals.
+
+    Given:
+        A loader whose signals are one stranded
+        `quadrat.managed.Alignments`, which would be piled up, and whose
+        controls are one group of a track and a stranded `Alignments`.
+    When:
+        It is built.
+    Then:
+        It should raise `ValueError` saying a stranded `Alignments` is a
+        group of its own, with nothing written under the cache root.
+    """
+
+    # Arrange
+    corpus = alignment_corpus
+    given = arguments(
+        corpus,
+        signals=[managed.Alignments(corpus.bams)],
+        controls=[[corpus.tracks[0], managed.Alignments(corpus.bams[:1])]],
+    )
+
+    # Act & assert
+    with pytest.raises(ValueError, match="a signal group of its own"):
+        loader.build_training_loader(**given)
+    assert not os.path.exists(os.path.dirname(cache.default_cache_dir("tracks")))

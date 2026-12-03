@@ -136,11 +136,13 @@ def machine(mocker, tmp_path):
     used was to patch the private `n_cpus` and `memory_budget`, which
     made the helper the subject rather than the behaviour.
 
-    `plan.py` does `import os`, so `plan.os` is this module and
-    patching it here is what the planner sees. ``affinity=False`` makes
-    `os.sched_getaffinity` raise `AttributeError`, which is how a
-    platform without it presents -- `create=True` is needed the rest of
-    the time because Darwin has no such attribute to patch.
+    `plan.py` and `quadrat._engine`, whose `n_cpus` the planner sizes
+    itself by, both do `import os`, so `plan.os` is the one module both
+    read and patching it here is what the planner sees.
+    ``affinity=False`` makes `os.sched_getaffinity` raise
+    `AttributeError`, which is how a platform without it presents --
+    `create=True` is needed the rest of the time because Darwin has no
+    such attribute to patch.
 
     The allocation sources are pointed into ``tmp_path`` and the SLURM
     variables cleared on every call, whether or not a test asks about

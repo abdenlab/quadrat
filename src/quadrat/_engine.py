@@ -21,6 +21,10 @@ fixed names below takes that guard. Two such registrations of one name
 running at once in one process would bind and drop each other's
 tables, so concurrent calls of anything that makes them are
 unsupported for the same reason.
+
+The module also holds small helpers the package's modules share,
+which import nothing heavy, so a module needing one depends on this
+module alone rather than on another module that needs it too.
 """
 
 import contextlib
@@ -111,6 +115,32 @@ class EngineOptionWarning(UserWarning):
     Derived from `UserWarning` rather than from `Warning` directly, so
     that a caller already filtering `UserWarning` keeps seeing it.
     """
+
+
+def n_cpus():
+    """Return how many CPUs this process may run on.
+
+    The CPUs the process is pinned to on Linux, and the machine's CPU
+    count elsewhere. A CPU quota, as ``docker --cpus`` or a cgroup's
+    ``cpu.max`` sets one, is not seen: it leaves every CPU in the
+    affinity, so a process under one is sized as if it had them all.
+
+    .. rubric:: Implementation notes
+
+    ``sched_getaffinity`` rather than ``cpu_count`` because a pileup or
+    a build is usually launched under something that pins it to some
+    CPUs, e.g., SLURM, a cpuset cgroup or ``taskset``, and
+    ``cpu_count`` reports the whole machine regardless. Reading the
+    machine instead of the allocation would size work to a parallelism
+    the job cannot have and oversubscribe by whatever factor the
+    restriction was. ``sched_getaffinity`` is not available off Linux,
+    where ``cpu_count`` is the only answer there is.
+    """
+
+    try:
+        return len(os.sched_getaffinity(0)) or 1
+    except AttributeError:
+        return os.cpu_count() or 1
 
 
 def fspath_or_none(value):

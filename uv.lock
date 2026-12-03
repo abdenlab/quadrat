@@ -2068,6 +2068,7 @@ wheels = [
 name = "quadrat"
 source = { editable = "." }
 dependencies = [
+    { name = "figwig" },
     { name = "joblib" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -2103,6 +2104,7 @@ docs = [
 
 [package.metadata]
 requires-dist = [
+    { name = "figwig", specifier = ">=0.1" },
     { name = "giql", marker = "extra == 'pileup'", git = "https://github.com/abdenlab/giql?rev=59c74276e07cc4680cb24303a9192c3a71c11d59" },
     { name = "joblib", specifier = ">=1.0.0" },
     { name = "numpy", specifier = ">=1.14.2" },
