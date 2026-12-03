@@ -108,6 +108,22 @@ BIGWIG_ROWS = [
 ]
 
 
+# The sha256 of every array file and of the record in the entry
+# `mixed_tracks` and `mixed_windows` build: the bytes a build in any
+# number of runs and blocks has to write.
+PINNED_ENTRY_DIGESTS = {
+    "signal/chan.npy": "a31ed4bbe3576ba9f32e697abbe13c20524a4753a3df965c547610f3d51d9b3a",
+    "signal/offsets.npy": "6a18d36f9c58378d1d3390b78954a2722689aa96954ca2fa80f53242b4235348",
+    "signal/pos.npy": "fd236b2709373cc3df25d40f78efb9e8eb21b64be9686454879dda6cd429b7f0",
+    "signal/val.npy": "8c499f64bceff974b0e7430ded69543ebbed2c56e5abaacda8a451689690f946",
+    "control/chan.npy": "605d2d3136742d7e53589674d7c40fe2e8b6f2116a797cf0c96040ca8719bb94",
+    "control/offsets.npy": "ac7ce7fc1c65a44561612a201338be13cda9009a202a814279c4eab7554e01ba",
+    "control/pos.npy": "8481bac9db4ee30cd37c675aaf56928682547fb62d6a1fdef577aaf05ca6e54c",
+    "control/val.npy": "94e24d00c8215dd7f32cdd84f407811a5203ce2834a121db0a0a9492168add9c",
+    "manifest": "5ab90d28108a30c7e7cd1d160edcdfb7cd84fc811d3957ba4cbf686639c5b095",
+}
+
+
 @pytest.fixture(scope="module")
 def corpus(corpus_factory):
     return corpus_factory(
@@ -6817,3 +6833,142 @@ def test_window_cache_should_map_a_mapped_build_from_its_entry(tmp_path, tracks)
 
     # Assert
     assert signal.mapped_dir == os.path.join(str(tmp_path), "pkey", "signal")
+
+
+def mixed_tracks(root):
+    """Write one channel of each kind a grouping reads, and return them in channel order.
+
+    Counts at distinct positions; counts recording every fourth
+    position twice; coverage deltas of overlapping spans; and a bigWig
+    of runs. Every value is drawn from a fixed seed, so the same root
+    holds the same bytes.
+    """
+
+    rng = numpy.random.default_rng(32)
+    counts = builders.scattered_rows(TWO_CONTIGS, 11)
+    repeated = builders.scattered_rows(TWO_CONTIGS, 12)
+    repeated = repeated + [(c, p, v + 1.0) for c, p, v in repeated[::4]]
+    spans = [
+        (chrom, int(lo), int(lo) + int(width))
+        for chrom, size in TWO_CONTIGS.items()
+        for lo, width in zip(
+            rng.integers(0, size - 60, size // 20), rng.integers(1, 60, size // 20)
+        )
+    ]
+    deltas = [(chrom, lo, 1.0) for chrom, lo, _ in spans] + [
+        (chrom, hi, -1.0) for chrom, _, hi in spans
+    ]
+    runs = []
+    for chrom, size in TWO_CONTIGS.items():
+        edges = numpy.unique(rng.integers(0, size, size // 8))
+        for lo, hi in zip(edges[:-1:2], edges[1::2]):
+            runs.append((chrom, int(lo), int(hi), float(rng.integers(1, 9)) / 4))
+    return [
+        builders.write_track(str(root / "c.track.parquet"), counts),
+        builders.write_track(str(root / "r.track.parquet"), repeated),
+        builders.write_track(
+            str(root / "d.track.parquet"), deltas, signal="coverage_deltas", scale=0.5
+        ),
+        builders.write_bigwig(str(root / "b.bw"), TWO_CONTIGS, runs),
+    ]
+
+
+def mixed_windows():
+    """Return the peak and negative windows the pinned entry is built over.
+
+    Overlapping windows of two widths over both contigs, some reaching
+    past either end, as peaks; wider windows at another step as
+    negatives. Input bounds are seven bases wider on each side.
+    """
+
+    peaks = [
+        (chrom, start, start + width)
+        for width, step in ((150, 97), (40, 61))
+        for chrom, size in TWO_CONTIGS.items()
+        for start in range(-width // 2, size, step)
+    ]
+    negatives = [
+        (chrom, start, start + 150)
+        for chrom, size in TWO_CONTIGS.items()
+        for start in range(13, size, 211)
+    ]
+    return bounded_windows(peaks, margin=7), bounded_windows(negatives, margin=7)
+
+
+@pytest.fixture(scope="module")
+def mixed(tmp_path_factory):
+    """`mixed_tracks` written once, beside the joint windows of `mixed_windows`."""
+
+    pytest.importorskip("polars_bio")
+    root = tmp_path_factory.mktemp("cache-mixed")
+    peaks, negatives = mixed_windows()
+    return mixed_tracks(root), cache.joint_windows(peaks, negatives)
+
+
+@pytest.fixture(scope="module")
+def many_bigwigs(tmp_path_factory):
+    """33 bigWig channels, more than one group of readers, and the counts tracks of their values."""
+
+    root = tmp_path_factory.mktemp("cache-many-bigwigs")
+    rows = [
+        [
+            ("chr1", 5 + channel, 9 + 2 * channel, 1.0 + channel),
+            ("chr2", channel, channel + 1, 0.5),
+        ]
+        for channel in range(33)
+    ]
+    bigwigs = builders.write_bigwigs(root, TWO_CONTIGS, rows)
+    tracks = [
+        builders.write_track(
+            str(root / "t{}.track.parquet".format(index)), builders.interval_bases(row)
+        )
+        for index, row in enumerate(rows)
+    ]
+    return bigwigs, tracks
+
+
+def entry_digests(entry):
+    """Return the sha256 of every array file under an entry's ``signal`` and ``control``, and of its record."""
+
+    digests = {
+        "{}/{}".format(kind, path.name): hashlib.sha256(path.read_bytes()).hexdigest()
+        for kind in ("signal", "control")
+        if (entry / kind).is_dir()
+        for path in sorted((entry / kind).iterdir())
+    }
+    record = pathlib.Path(quadrat.manifest_path(str(entry)))
+    digests["manifest"] = hashlib.sha256(record.read_bytes()).hexdigest()
+    return digests
+
+
+def test_window_cache_should_write_the_pinned_entry_for_a_mix_of_every_channel_kind(
+    mixed, tmp_path
+):
+    """Test the bytes an entry holds against the digests it is pinned to.
+
+    Given:
+        A channel of counts, one recording positions twice, one of
+        coverage deltas and a bigWig, given as signals and, reversed,
+        as controls, over overlapping windows of two widths.
+    When:
+        The entry is built.
+    Then:
+        Every array file under ``signal`` and ``control``, and the
+        entry's record, should hash to its pinned digest.
+    """
+
+    # Arrange
+    tracks, _ = mixed
+    peaks, negatives = mixed_windows()
+
+    # Act
+    cache.window_cache(
+        "pinned",
+        lambda: (peaks, negatives, None),
+        tracks,
+        controls=tracks[::-1],
+        cache_dir=str(tmp_path),
+    )
+
+    # Assert
+    assert entry_digests(tmp_path / "pinned") == PINNED_ENTRY_DIGESTS
