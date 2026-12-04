@@ -32,6 +32,9 @@ Ordered foundational to derived, so ``pytest -x`` stops at the most
 fundamental failure.
 """
 
+import builtins
+import collections
+import errno
 import gc
 import hashlib
 import inspect
@@ -40,22 +43,26 @@ import multiprocessing
 import os
 import pathlib
 import pickle
+import re
 import shutil
 import sys
 import tempfile
 import threading
 import time
+import tracemalloc
+import weakref
 
 import figwig
 import numpy
 import polars
 import pytest
 import torch
-from hypothesis import given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 import quadrat
 from quadrat import cache, stores
+from quadrat.pileup import plan
 from quadrat.rules import Exclusion, Jitter
 from tests import (
     FILE_BACKED,
@@ -345,6 +352,176 @@ def inputs(root, *, peaks=(("chr1", 8, 16),), track_rows=None):
             os.path.join(root, "negatives.bed"), [("chr1", 100, 108)]
         ),
     }
+
+
+def mixed_tracks(root):
+    """Write one channel of each kind a grouping reads, and return them in channel order.
+
+    Counts at distinct positions; counts recording every fourth
+    position twice; coverage deltas of overlapping spans; and a bigWig
+    of runs. Every value is drawn from a fixed seed, so the same root
+    holds the same bytes.
+    """
+
+    rng = numpy.random.default_rng(32)
+    counts = builders.scattered_rows(TWO_CONTIGS, 11)
+    repeated = builders.scattered_rows(TWO_CONTIGS, 12)
+    repeated = repeated + [(c, p, v + 1.0) for c, p, v in repeated[::4]]
+    spans = [
+        (chrom, int(lo), int(lo) + int(width))
+        for chrom, size in TWO_CONTIGS.items()
+        for lo, width in zip(
+            rng.integers(0, size - 60, size // 20), rng.integers(1, 60, size // 20)
+        )
+    ]
+    deltas = [(chrom, lo, 1.0) for chrom, lo, _ in spans] + [
+        (chrom, hi, -1.0) for chrom, _, hi in spans
+    ]
+    runs = []
+    for chrom, size in TWO_CONTIGS.items():
+        edges = numpy.unique(rng.integers(0, size, size // 8))
+        for lo, hi in zip(edges[:-1:2], edges[1::2]):
+            runs.append((chrom, int(lo), int(hi), float(rng.integers(1, 9)) / 4))
+    return [
+        builders.write_track(str(root / "c.track.parquet"), counts),
+        builders.write_track(str(root / "r.track.parquet"), repeated),
+        builders.write_track(
+            str(root / "d.track.parquet"), deltas, signal="coverage_deltas", scale=0.5
+        ),
+        builders.write_bigwig(str(root / "b.bw"), TWO_CONTIGS, runs),
+    ]
+
+
+def mixed_windows():
+    """Return the peak and negative windows the pinned entry is built over.
+
+    Overlapping windows of two widths over both contigs, some reaching
+    past either end, as peaks; wider windows at another step as
+    negatives. Input bounds are seven bases wider on each side.
+    """
+
+    peaks = [
+        (chrom, start, start + width)
+        for width, step in ((150, 97), (40, 61))
+        for chrom, size in TWO_CONTIGS.items()
+        for start in range(-width // 2, size, step)
+    ]
+    negatives = [
+        (chrom, start, start + 150)
+        for chrom, size in TWO_CONTIGS.items()
+        for start in range(13, size, 211)
+    ]
+    return bounded_windows(peaks, margin=7), bounded_windows(negatives, margin=7)
+
+
+@pytest.fixture(scope="module")
+def mixed(tmp_path_factory):
+    """`mixed_tracks` written once, beside the joint windows of `mixed_windows`."""
+
+    pytest.importorskip("polars_bio")
+    root = tmp_path_factory.mktemp("cache-mixed")
+    peaks, negatives = mixed_windows()
+    return mixed_tracks(root), cache.joint_windows(peaks, negatives)
+
+
+@pytest.fixture(scope="module")
+def many_bigwigs(tmp_path_factory):
+    """33 bigWig channels, one more than a group of readers holds, and the counts tracks of their values."""
+
+    pytest.importorskip("polars_bio")
+    root = tmp_path_factory.mktemp("cache-many-bigwigs")
+    rows = [
+        [
+            ("chr1", 5 + channel, 9 + 2 * channel, 1.0 + channel),
+            ("chr2", channel, channel + 1, 0.5),
+        ]
+        for channel in range(33)
+    ]
+    bigwigs = builders.write_bigwigs(root, TWO_CONTIGS, rows)
+    tracks = [
+        builders.write_track(
+            str(root / "t{}.track.parquet".format(index)), builders.interval_bases(row)
+        )
+        for index, row in enumerate(rows)
+    ]
+    return bigwigs, tracks
+
+
+@pytest.fixture(scope="module")
+def dense_enough_bigwigs(tmp_path_factory):
+    """32 sparse bigWig channels holding a site every ninth base, and windows tiling their contigs."""
+
+    sizes = {"chr1": 100_000, "chr2": 100_000}
+    rows = [
+        [
+            (chrom, start, start + 1, 1.0 + channel)
+            for chrom, size in sizes.items()
+            for start in range(channel % 7, size, 9)
+        ]
+        for channel in range(32)
+    ]
+    bigwigs = builders.write_bigwigs(
+        tmp_path_factory.mktemp("cache-sparse"), sizes, rows
+    )
+    windows = window_frame(
+        [
+            (chrom, start, start + 1000)
+            for chrom, size in sizes.items()
+            for start in range(0, size, 1000)
+        ]
+    )
+    return bigwigs, windows
+
+
+#: The line `window_cache` prints for a grouping when ``verbose``.
+REPORT_LINE = re.compile(
+    r"Grouped the (?P<kind>\w+) channels to a budget of "
+    r"(?P<budget>[\d.,]+ (?:GiB|MiB|bytes?)): "
+    r"(?:bigWig channels read (?P<channels_at_once>\d+) at a time in "
+    r"(?P<channel_groups>[\d,]+) groups?, )?(?P<runs>[\d,]+) runs? flushed at "
+    r"(?P<run_sites>[\d,]+) sites? \((?P<spilled>[\d.]+) MiB spilled\), merged "
+    r"in (?P<blocks>[\d,]+) blocks? sized to (?P<block_sites>[\d,]+) sites?"
+)
+
+
+def reported(printed):
+    """Read each grouping's report out of what ``verbose`` printed, by kind, its counts as numbers and its budget as printed."""
+
+    reports = {}
+    for match in REPORT_LINE.finditer(printed):
+        fields = match.groupdict()
+        kind = fields.pop("kind")
+        budget = fields.pop("budget")
+        spilled = float(fields.pop("spilled"))
+        reports[kind] = {
+            name: None if value is None else int(value.replace(",", ""))
+            for name, value in fields.items()
+        }
+        reports[kind].update(budget=budget, spilled=spilled)
+    return reports
+
+
+def entry_digests(entry):
+    """Return the sha256 of every array file under an entry's ``signal`` and ``control``, and of its record."""
+
+    digests = {
+        "{}/{}".format(kind, path.name): hashlib.sha256(path.read_bytes()).hexdigest()
+        for kind in ("signal", "control")
+        if (entry / kind).is_dir()
+        for path in sorted((entry / kind).iterdir())
+    }
+    record = pathlib.Path(quadrat.manifest_path(str(entry)))
+    digests["manifest"] = hashlib.sha256(record.read_bytes()).hexdigest()
+    return digests
+
+
+def assert_same_arrays(left, right):
+    """Assert two grouped results hold the same arrays, at the same dtypes, and channel count."""
+
+    for a, b in zip(left[:4], right[:4]):
+        assert a.dtype == b.dtype
+        numpy.testing.assert_array_equal(a, b)
+    assert left[4] == right[4]
 
 
 @settings(deadline=None, max_examples=100)
@@ -2430,10 +2607,7 @@ def test_window_group_sums_should_raise_naming_the_bigwig_that_cannot_be_read(
 
     # Arrange
     machine(cores, 64 * 1024**3)
-    bigwigs = builders.write_bigwigs(
-        tmp_path, TWO_CONTIGS, [[("chr1", 7, 1.0)] for _ in range(3)]
-    )
-    builders.zero_bigwig_block(bigwigs[1])
+    bigwigs = builders.write_bigwigs_with_an_unreadable_block(tmp_path, TWO_CONTIGS, 3)
     windows = window_frame([("chr1", 0, 20)])
 
     # Act & assert
@@ -2868,6 +3042,331 @@ def test_window_group_sums_should_refuse_a_track_whose_signal_it_cannot_read(
     # Act & assert
     with pytest.raises(ValueError, match=message):
         cache.window_group_sums(window_frame([("chr1", 8, 16)]), [root], [1])
+
+
+@settings(max_examples=25, deadline=None)
+@example(budget=1, channels=[0, 1, 2, 3])
+@example(budget=500, channels=[0, 1, 2, 3])
+@example(budget=5000, channels=[3, 2, 1, 0])
+@given(
+    budget=st.integers(1, 10**6),
+    channels=st.lists(st.integers(0, 3), min_size=1, max_size=4, unique=True),
+)
+def test_group_track_should_answer_the_same_arrays_for_any_budget_and_channels(
+    mixed, budget, channels
+):
+    """Test the grouping's independence of its budget over any choice of channels.
+
+    Given:
+        Any budget from one byte, which splits the grouping into many
+        runs and blocks, to a megabyte, which leaves a contig whole, and
+        any non-empty selection of a channel of each kind, in any order.
+    When:
+        They are grouped within that budget and within the default.
+    Then:
+        Both should answer the same arrays, value for value and dtype
+        for dtype.
+    """
+
+    # Arrange
+    tracks, joint = mixed
+    chosen = [tracks[channel] for channel in channels]
+
+    # Act
+    bounded = cache.group_track(joint, chosen, budget=budget)
+    unbounded = cache.group_track(joint, chosen)
+
+    # Assert
+    assert_same_arrays(bounded, unbounded)
+
+
+def test_group_track_should_leave_nothing_in_the_scratch_directory_it_is_given(
+    mixed, tmp_path
+):
+    """Test where the grouping works and what it leaves there.
+
+    Given:
+        An empty directory named as the scratch directory.
+    When:
+        A channel of each kind is grouped there.
+    Then:
+        It should answer the arrays, and leave the directory empty.
+    """
+
+    # Arrange
+    tracks, joint = mixed
+
+    # Act
+    grouped = cache.group_track(joint, tracks, scratch_dir=str(tmp_path))
+
+    # Assert
+    assert len(grouped[1]) > 0
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_group_track_should_leave_nothing_in_its_scratch_directory_when_a_bigwig_cannot_be_read(
+    tmp_path,
+):
+    """Test what a grouping that fails leaves in the scratch directory it is given.
+
+    Given:
+        Two bigWig channels, the second with its data block zeroed, and
+        an empty directory named as the scratch directory.
+    When:
+        They are grouped there over a window on the block.
+    Then:
+        It should raise `ValueError` naming the file, and leave the
+        directory empty.
+    """
+
+    # Arrange
+    root = tmp_path / "bigwigs"
+    root.mkdir()
+    bigwigs = builders.write_bigwigs_with_an_unreadable_block(root, TWO_CONTIGS, 2)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    # Act & assert
+    with pytest.raises(ValueError, match=r"t1\.bw"):
+        cache.group_track(
+            window_frame([("chr1", 0, 20)]), bigwigs, scratch_dir=str(scratch)
+        )
+    assert list(scratch.iterdir()) == []
+
+
+def test_group_track_should_raise_os_error_when_its_scratch_directory_cannot_be_made(
+    mixed, tmp_path
+):
+    """Test a scratch directory named where none can be made.
+
+    Given:
+        A scratch directory named under a regular file, where no
+        directory can be made.
+    When:
+        A channel of each kind is grouped there.
+    Then:
+        It should raise `OSError`, so the directory named is the one the
+        grouping works in.
+    """
+
+    # Arrange
+    tracks, joint = mixed
+    blocker = tmp_path / "file"
+    blocker.write_bytes(b"")
+
+    # Act & assert
+    with pytest.raises(OSError):
+        cache.group_track(joint, tracks, scratch_dir=str(blocker / "scratch"))
+
+
+def test_window_group_sums_should_add_bigwig_channels_in_channel_order_across_groups(
+    tmp_path,
+):
+    """Test the order totals are added in across a group of readers.
+
+    Given:
+        33 bigWig channels in one totalling group, read as two groups of
+        readers (32 and 1), the last three holding 1e16, -1e16 and 1 at
+        one base, so the 1 is the second group of readers' one channel,
+        and the rest a value only on the other contig; their ``float64``
+        sum is 1 in channel order and 0 in any order that adds 1 before
+        the two cancel.
+    When:
+        A window over that base is totalled.
+    Then:
+        The total should be 1.
+    """
+
+    # Arrange
+    values = [None] * 30 + [1e16, -1e16, 1.0]
+    bigwigs = builders.write_bigwigs(
+        tmp_path,
+        TWO_CONTIGS,
+        [
+            [("chr2", 0, 1.0)] if value is None else [("chr1", 7, value)]
+            for value in values
+        ],
+    )
+
+    # Act
+    totals = cache.window_group_sums(window_frame([("chr1", 0, 20)]), bigwigs, [33])
+
+    # Assert
+    assert totals.tolist() == [[1.0]]
+
+
+def test_window_group_sums_should_add_bigwig_channels_before_the_other_channels(
+    tmp_path,
+):
+    """Test the order a window's totals are added in when channel kinds are mixed.
+
+    Given:
+        A channel of counts holding 1 at one base, then two bigWig
+        channels holding 1e16 and -1e16 there, in one totalling group;
+        their ``float64`` sum is 0 in channel order and 1 where the
+        bigWigs are added first.
+    When:
+        A window over that base is totalled.
+    Then:
+        The total should be 1: the bigWig channels in channel order,
+        then the others.
+    """
+
+    # Arrange
+    pytest.importorskip("polars_bio")
+    counts = builders.write_track(str(tmp_path / "c.track.parquet"), [("chr1", 7, 1.0)])
+    bigwigs = builders.write_bigwigs(
+        tmp_path, TWO_CONTIGS, [[("chr1", 7, 1e16)], [("chr1", 7, -1e16)]]
+    )
+
+    # Act
+    totals = cache.window_group_sums(
+        window_frame([("chr1", 0, 20)]), [counts, *bigwigs], [3]
+    )
+
+    # Assert
+    assert totals.tolist() == [[1.0]]
+
+
+def test_group_track_should_group_more_bigwigs_than_one_group_of_readers(
+    many_bigwigs, machine, mocker
+):
+    """Test a grouping of more bigWig channels than are read in one group.
+
+    Given:
+        33 bigWig channels, and the counts tracks holding their values,
+        on a machine of sixteen CPUs, where several channels are read at
+        once, the first channel's reads made to finish last.
+    When:
+        Each set is grouped over windows on both contigs.
+    Then:
+        The two should answer the same arrays.
+    """
+
+    # Arrange
+    machine(16, 64 * 2**30)
+    bigwigs, tracks = many_bigwigs
+    windows = span_windows(TWO_CONTIGS, 60, 37)
+    real = figwig.BigWigReader.read
+
+    def read(reader, *args, **kwargs):
+        # The first channel's reads finish last, so its sites join their
+        # contig's run after every other channel's.
+        if reader.path.endswith("t0.bw"):
+            time.sleep(0.05)
+        return real(reader, *args, **kwargs)
+
+    mocker.patch.object(figwig.BigWigReader, "read", read)
+
+    # Act
+    from_bigwigs = cache.group_track(windows, bigwigs)
+    from_tracks = cache.group_track(windows, tracks)
+
+    # Assert
+    assert len(from_bigwigs[1]) > 0
+    assert_same_arrays(from_bigwigs, from_tracks)
+
+
+@pytest.mark.parametrize("budget", [True, 2.5, "1"])
+def test_group_track_should_raise_type_error_for_a_budget_that_is_not_an_integer(
+    mixed, budget
+):
+    """Test the refusal of a budget of the wrong type.
+
+    Given:
+        A bool, a float or a string as the budget.
+    When:
+        The channels are grouped.
+    Then:
+        It should raise `TypeError` naming ``budget``.
+    """
+
+    # Arrange
+    tracks, joint = mixed
+
+    # Act & assert
+    with pytest.raises(TypeError, match="budget"):
+        cache.group_track(joint, tracks, budget=budget)
+
+
+@pytest.mark.parametrize("budget", [0, -1])
+def test_group_track_should_raise_value_error_for_a_budget_below_one(mixed, budget):
+    """Test the refusal of a budget of no bytes.
+
+    Given:
+        A budget of zero or less.
+    When:
+        The channels are grouped.
+    Then:
+        It should raise `ValueError` naming ``budget``.
+    """
+
+    # Arrange
+    tracks, joint = mixed
+
+    # Act & assert
+    with pytest.raises(ValueError, match="budget"):
+        cache.group_track(joint, tracks, budget=budget)
+
+
+def test_group_track_should_group_a_bigwig_alike_whole_and_in_blocks_of_one_window(
+    mixed,
+):
+    """Test one bigWig channel grouped in one block a contig and in many.
+
+    Given:
+        The bigWig channel of ``mixed`` alone, whose sites on a contig
+        are one run at any budget, so its every block is drawn from one
+        run.
+    When:
+        It is grouped at the default budget, a block a contig, and
+        within one byte, a block a window.
+    Then:
+        Both should answer the same arrays.
+    """
+
+    # Arrange
+    tracks, joint = mixed
+
+    # Act
+    whole = cache.group_track(joint, tracks[3:])
+    split = cache.group_track(joint, tracks[3:], budget=1)
+
+    # Assert
+    assert_same_arrays(whole, split)
+    assert len(whole[1]) > 0
+
+
+def test_window_group_sums_should_total_more_bigwigs_than_one_group_of_readers(
+    many_bigwigs,
+):
+    """Test totals over more bigWig channels than are read in one group.
+
+    Given:
+        33 bigWig channels, and the counts tracks holding their values.
+    When:
+        Each set is totalled over windows on both contigs, in groups of
+        one channel, and of every channel.
+    Then:
+        The two should answer the same totals.
+    """
+
+    # Arrange
+    bigwigs, tracks = many_bigwigs
+    windows = span_windows(TWO_CONTIGS, 60, 37)
+
+    # Act
+    from_bigwigs = [
+        cache.window_group_sums(windows, bigwigs, sizes) for sizes in ([1] * 33, [33])
+    ]
+    from_tracks = [
+        cache.window_group_sums(windows, tracks, sizes) for sizes in ([1] * 33, [33])
+    ]
+
+    # Assert
+    for bigwig_totals, track_totals in zip(from_bigwigs, from_tracks):
+        assert torch.equal(bigwig_totals, track_totals)
+    assert from_bigwigs[1].sum() > 0
 
 
 def test_array_meta_should_count_windows_from_the_offsets_and_sites_from_the_rows():
@@ -3515,6 +4014,156 @@ class TestWindowSignalCache:
         assert os.path.isdir(root)
         assert numpy.array_equal(built.window(0, 0, 8).numpy(), expected)
 
+    @pytest.mark.parametrize("residency", cache.RESIDENCIES)
+    def test_build_should_draw_the_same_within_one_byte_as_within_the_default(
+        self, mixed, residency
+    ):
+        """Test that a budget changes how a cache is built and not what it draws.
+
+        Given:
+            A channel of each kind over overlapping windows, in either
+            residency.
+        When:
+            A cache is built within a budget of one byte, and another
+            within the default.
+        Then:
+            Every window should draw the same from both.
+        """
+
+        # Arrange
+        tracks, joint = mixed
+
+        # Act
+        bounded = cache.WindowSignalCache.build(
+            joint, tracks, residency=residency, budget=1
+        )
+        unbounded = cache.WindowSignalCache.build(joint, tracks, residency=residency)
+
+        # Assert
+        for index in range(len(joint)):
+            assert torch.equal(
+                bounded.window(index, 0, 160), unbounded.window(index, 0, 160)
+            )
+
+    def test_build_should_group_a_mapped_cache_straight_into_its_scratch_directory(
+        self, mixed, tmp_path
+    ):
+        """Test what a mapped build leaves in its scratch directory.
+
+        Given:
+            A channel of each kind over overlapping windows.
+        When:
+            A cache is built mapped, into a named scratch directory, and
+            another in memory.
+        Then:
+            Every window should draw the same from both, and the mapped
+            cache's directory should hold the four arrays and nothing
+            else.
+        """
+
+        # Arrange
+        tracks, joint = mixed
+
+        # Act
+        mapped = cache.WindowSignalCache.build(
+            joint, tracks, residency="mapped", scratch_dir=str(tmp_path)
+        )
+        held = cache.WindowSignalCache.build(joint, tracks, residency="memory")
+
+        # Assert
+        for index in range(len(joint)):
+            assert torch.equal(mapped.window(index, 0, 160), held.window(index, 0, 160))
+        assert os.listdir(tmp_path) == [os.path.basename(mapped.mapped_dir)]
+        assert sorted(os.listdir(mapped.mapped_dir)) == sorted(
+            name + ".npy" for name in ("offsets", "pos", "val", "chan")
+        )
+
+    def test_build_should_write_the_arrays_write_cache_arrays_writes_when_posix_fallocate_is_missing(
+        self, mixed, tmp_path, monkeypatch
+    ):
+        """Test a mapped build on a platform with no `os.posix_fallocate`.
+
+        Given:
+            A platform with no `os.posix_fallocate`, so the arrays are
+            reserved by writing zeros, and a channel of each kind.
+        When:
+            A cache is built mapped within a budget of one byte.
+        Then:
+            Its arrays should be the files `write_cache_arrays` writes for
+            `group_track`'s arrays.
+        """
+
+        # Arrange
+        tracks, joint = mixed
+        expected = cache.group_track(joint, tracks)
+        reference = tmp_path / "reference"
+        reference.mkdir()
+        cache.write_cache_arrays(str(reference), *expected[:4])
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        monkeypatch.delattr(os, "posix_fallocate", raising=False)
+
+        # Act
+        built = cache.WindowSignalCache.build(
+            joint, tracks, residency="mapped", scratch_dir=str(scratch), budget=1
+        )
+
+        # Assert
+        for path in reference.iterdir():
+            assert (
+                pathlib.Path(built.mapped_dir, path.name).read_bytes()
+                == path.read_bytes()
+            )
+
+    def test_build_should_raise_and_leave_nothing_when_its_zeros_cannot_be_written(
+        self, mixed, tmp_path, monkeypatch, mocker
+    ):
+        """Test a full disk on a platform with no `os.posix_fallocate`.
+
+        Given:
+            A platform with no `os.posix_fallocate`, and a disk that
+            refuses the zeros an array is reserved with, as a full one
+            does.
+        When:
+            A cache is built mapped.
+        Then:
+            It should raise `OSError` carrying ``ENOSPC`` rather than end
+            the process, and leave the scratch directory empty.
+        """
+
+        # Arrange
+        tracks, joint = mixed
+        monkeypatch.delattr(os, "posix_fallocate", raising=False)
+        real_open = open
+        refused = []
+
+        def full_disk_open(path, mode="r", *args, **kwargs):
+            handle = real_open(path, mode, *args, **kwargs)
+            if mode == "r+b":
+                write = handle.write
+
+                def refuse_zeros(data):
+                    if len(data) > 1 and not any(bytes(data[:64])):
+                        refused.append(path)
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return write(data)
+
+                handle.write = refuse_zeros
+            return handle
+
+        mocker.patch.object(builtins, "open", side_effect=full_disk_open)
+
+        # Act
+        with pytest.raises(OSError) as raised:
+            cache.WindowSignalCache.build(
+                joint, tracks, residency="mapped", scratch_dir=str(tmp_path)
+            )
+
+        # Assert
+        assert refused
+        assert raised.value.errno == errno.ENOSPC
+        assert os.listdir(tmp_path) == []
+
     @pytest.mark.packaging
     def test_build_should_leave_no_scratch_behind_when_the_write_fails(
         self, mocker, tmp_path, tracks
@@ -3522,21 +4171,27 @@ class TestWindowSignalCache:
         """Test what a failed array write leaves on disk.
 
         Given:
-            A scratch write that fails, as it does on a full disk.
+            A scratch disk on which the arrays' blocks cannot be
+            allocated, as on a full disk.
         When:
-            A cache is built.
+            A cache is built mapped.
         Then:
-            It should raise, and leave no directory behind at once
-            rather than at exit, because a full disk is the worst moment to
-            go on holding a partly written set of arrays until the
-            process ends.
+            It should raise `OSError` carrying ``ENOSPC``, and leave no
+            directory behind at once rather than at exit, because a full
+            disk is the worst moment to go on holding a partly written
+            set of arrays until the process ends.
         """
 
         # Arrange
-        mocker.patch.object(numpy, "save", side_effect=OSError("disk full"))
+        mocker.patch.object(
+            os,
+            "posix_fallocate",
+            create=True,
+            side_effect=OSError(errno.ENOSPC, "No space left on device"),
+        )
 
         # Act
-        with pytest.raises(OSError, match="disk full"):
+        with pytest.raises(OSError) as raised:
             cache.WindowSignalCache.build(
                 window_frame([("chr1", 8, 16)]),
                 tracks,
@@ -3545,7 +4200,237 @@ class TestWindowSignalCache:
             )
 
         # Assert
+        assert raised.value.errno == errno.ENOSPC
         assert os.listdir(tmp_path) == []
+
+    @pytest.mark.parametrize("residency", ["mapped", "memory"])
+    def test_build_should_raise_the_error_its_write_raised(
+        self, mocker, tmp_path, tracks, residency
+    ):
+        """Test the type of a failed write's error on a build that persists nothing.
+
+        Given:
+            A scratch disk whose arrays' blocks cannot be allocated, for
+            want of permission.
+        When:
+            A cache is built in either residency.
+        Then:
+            It should raise `PermissionError` itself, as the write did,
+            rather than another `OSError` carrying its errno, and leave
+            the scratch directory empty.
+        """
+
+        # Arrange
+        mocker.patch.object(
+            os,
+            "posix_fallocate",
+            create=True,
+            side_effect=PermissionError(errno.EACCES, "Permission denied"),
+        )
+
+        # Act
+        with pytest.raises(OSError) as raised:
+            cache.WindowSignalCache.build(
+                window_frame([("chr1", 8, 16)]),
+                tracks,
+                residency=residency,
+                scratch_dir=str(tmp_path),
+            )
+
+        # Assert
+        assert type(raised.value) is PermissionError
+        assert os.listdir(tmp_path) == []
+
+    def test_build_should_write_a_mapped_cache_as_write_cache_arrays_writes_its_arrays(
+        self, mixed, tmp_path
+    ):
+        """Test the files a mapped build groups straight to disk.
+
+        Given:
+            A channel of each kind, and a scratch directory.
+        When:
+            A cache is built mapped within a budget of one byte.
+        Then:
+            Its directory should hold exactly the four array files, with the
+            bytes `write_cache_arrays` writes for `group_track`'s arrays,
+            and its counts should be `array_meta`'s for them.
+        """
+
+        # Arrange
+        tracks, joint = mixed
+        expected = cache.group_track(joint, tracks)
+        reference = tmp_path / "reference"
+        reference.mkdir()
+        cache.write_cache_arrays(str(reference), *expected[:4])
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+
+        # Act
+        built = cache.WindowSignalCache.build(
+            joint, tracks, residency="mapped", scratch_dir=str(scratch), budget=1
+        )
+
+        # Assert
+        directory = pathlib.Path(built.mapped_dir)
+        assert sorted(path.name for path in directory.iterdir()) == sorted(
+            path.name for path in reference.iterdir()
+        )
+        for path in reference.iterdir():
+            assert (directory / path.name).read_bytes() == path.read_bytes()
+        assert built.meta == cache.array_meta(expected)
+
+    def test_build_should_write_empty_arrays_where_no_window_holds_a_site(
+        self, mixed, tmp_path
+    ):
+        """Test the arrays a mapped build that finds nothing writes.
+
+        Given:
+            Windows on a contig no track records anything on.
+        When:
+            A cache is built mapped over them.
+        Then:
+            It should write ``offsets`` of one more than the windows, all
+            zero, and ``pos``, ``val`` and ``chan`` of no element, each
+            readable whether mapped or loaded.
+        """
+
+        # Arrange
+        tracks, _ = mixed
+        windows = window_frame([("chr9", 0, 10), ("chr9", 20, 30)])
+
+        # Act
+        built = cache.WindowSignalCache.build(
+            windows, tracks, residency="mapped", scratch_dir=str(tmp_path)
+        )
+
+        # Assert
+        assert built.meta == {"n_channels": 4, "n_windows": 2, "n_sites": 0}
+        for mode in (None, "r"):
+            offsets, pos, val, chan = (
+                numpy.load(os.path.join(built.mapped_dir, name + ".npy"), mmap_mode=mode)
+                for name in ("offsets", "pos", "val", "chan")
+            )
+            assert offsets.tolist() == [0, 0, 0]
+            assert (len(pos), len(val), len(chan)) == (0, 0, 0)
+
+    def test_build_should_leave_no_spill_behind_when_a_bigwig_cannot_be_read(
+        self, tmp_path
+    ):
+        """Test what a mapped build that fails leaves in its scratch directory.
+
+        Given:
+            Two bigWig channels, the second with its data block zeroed.
+        When:
+            A cache is built mapped over a window on the block.
+        Then:
+            It should raise `ValueError`, and leave the scratch directory
+            empty.
+        """
+
+        # Arrange
+        root = tmp_path / "bigwigs"
+        root.mkdir()
+        bigwigs = builders.write_bigwigs_with_an_unreadable_block(root, TWO_CONTIGS, 2)
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+
+        # Act & assert
+        with pytest.raises(ValueError, match=r"t1\.bw"):
+            cache.WindowSignalCache.build(
+                window_frame([("chr1", 0, 20)]),
+                bigwigs,
+                residency="mapped",
+                scratch_dir=str(scratch),
+            )
+        assert list(scratch.iterdir()) == []
+
+    def test_build_should_hold_the_readers_of_one_group_at_a_time(
+        self, many_bigwigs, tmp_path, mocker
+    ):
+        """Test how many bigWig readers a build holds at once.
+
+        Given:
+            33 bigWig channels, one more than a group's worth, and a
+            record of the files readers are made for and of the readers
+            alive each time one is made.
+        When:
+            A cache is built mapped over them.
+        Then:
+            Every channel's reader should be made, and fewer readers than
+            there are channels should ever be alive at once, which with
+            one channel past a full group means no more than a group's.
+        """
+
+        # Arrange
+        bigwigs, _ = many_bigwigs
+        alive = weakref.WeakSet()
+        most = []
+        per_file = collections.Counter()
+        made = figwig.BigWigReader
+
+        def counted(path):
+            reader = made(path)
+            alive.add(reader)
+            most.append(len(alive))
+            per_file[os.fspath(path)] += 1
+            return reader
+
+        mocker.patch.object(figwig, "BigWigReader", side_effect=counted)
+
+        # Act
+        cache.WindowSignalCache.build(
+            span_windows(TWO_CONTIGS, 60, 37),
+            bigwigs,
+            residency="mapped",
+            scratch_dir=str(tmp_path),
+        )
+
+        # Assert
+        assert sorted(per_file) == sorted(os.fspath(path) for path in bigwigs)
+        assert max(most) < len(bigwigs)
+
+    def test_build_should_peak_under_twice_its_budget_at_four_times_the_bigwig_channels(
+        self, dense_enough_bigwigs, tmp_path
+    ):
+        """Test that what a build allocates follows its budget rather than its channels.
+
+        Given:
+            Sparse bigWig channels, 8 of whose sites spilled take more
+            than a budget of 1 MiB, and 32 of whose take about four times
+            that.
+        When:
+            A cache is built mapped within that budget over the 8, and
+            over all 32, each with its Python and numpy allocations traced
+            (figwig's and polars' own are not).
+        Then:
+            Both traced peaks should be under twice the budget.
+        """
+
+        # Arrange
+        bigwigs, windows = dense_enough_bigwigs
+        budget = 1 << 20
+        peaks, sites = [], []
+
+        # Act
+        for count in (8, 32):
+            tracemalloc.start()
+            try:
+                built = cache.WindowSignalCache.build(
+                    windows,
+                    bigwigs[:count],
+                    residency="mapped",
+                    scratch_dir=str(tmp_path),
+                    budget=budget,
+                )
+                peaks.append(tracemalloc.get_traced_memory()[1])
+                sites.append(built.meta["n_sites"])
+            finally:
+                tracemalloc.stop()
+
+        # Assert
+        assert sites[0] * 10 > budget
+        assert sites[1] > 3.9 * sites[0]
+        assert max(peaks) < 2 * budget
 
     def test_adopt_should_leave_the_directory_when_the_cache_is_dropped(
         self, tmp_path, tracks
@@ -6770,19 +7655,19 @@ def test_window_cache_should_make_its_scratch_directory_where_it_is_told(
         assert os.path.dirname(built.mapped_dir) == str(scratch)
 
 
-def test_window_cache_should_answer_a_memory_build_without_reading_its_entry(
+def test_window_cache_should_load_a_memory_build_once_from_its_entry(
     tmp_path, tracks, mocker
 ):
-    """Test that a build held in memory is not loaded a second time.
+    """Test that a build held in memory loads its arrays once, from the entry it wrote.
 
     Given:
         An empty cache directory, a key, and the in-memory residency.
     When:
         The cache is built, and then asked for again.
     Then:
-        The build should load no array, answering the arrays it
-        grouped, and a hit on the entry it committed should load them
-        and read the same signal.
+        The build should load each of its four arrays once and answer
+        them in memory; and a hit on the entry should read the same
+        signal.
     """
 
     # Arrange
@@ -6796,14 +7681,20 @@ def test_window_cache_should_answer_a_memory_build_without_reading_its_entry(
     built = cache.window_cache(
         "mkey", windows, tracks, cache_dir=str(tmp_path), residency="memory"
     )
-    loaded_on_build = loads.call_count
+    loaded_on_build = [call.args[0] for call in loads.call_args_list]
     hit = cache.window_cache(
         "mkey", windows, tracks, cache_dir=str(tmp_path), residency="memory"
     )
 
     # Assert
-    assert loaded_on_build == 0
-    assert loads.call_count > 0
+    assert sorted(os.path.basename(path) for path in loaded_on_build) == sorted(
+        name + ".npy" for name in ("offsets", "pos", "val", "chan")
+    )
+    assert all(
+        os.path.dirname(path) == os.path.join(str(tmp_path), "mkey", "signal")
+        for path in loaded_on_build
+    )
+    assert built[2].mapped_dir is None
     assert torch.equal(built[2].window(0, 0, 8), hit[2].window(0, 0, 8))
 
 
@@ -6835,126 +7726,24 @@ def test_window_cache_should_map_a_mapped_build_from_its_entry(tmp_path, tracks)
     assert signal.mapped_dir == os.path.join(str(tmp_path), "pkey", "signal")
 
 
-def mixed_tracks(root):
-    """Write one channel of each kind a grouping reads, and return them in channel order.
-
-    Counts at distinct positions; counts recording every fourth
-    position twice; coverage deltas of overlapping spans; and a bigWig
-    of runs. Every value is drawn from a fixed seed, so the same root
-    holds the same bytes.
-    """
-
-    rng = numpy.random.default_rng(32)
-    counts = builders.scattered_rows(TWO_CONTIGS, 11)
-    repeated = builders.scattered_rows(TWO_CONTIGS, 12)
-    repeated = repeated + [(c, p, v + 1.0) for c, p, v in repeated[::4]]
-    spans = [
-        (chrom, int(lo), int(lo) + int(width))
-        for chrom, size in TWO_CONTIGS.items()
-        for lo, width in zip(
-            rng.integers(0, size - 60, size // 20), rng.integers(1, 60, size // 20)
-        )
-    ]
-    deltas = [(chrom, lo, 1.0) for chrom, lo, _ in spans] + [
-        (chrom, hi, -1.0) for chrom, _, hi in spans
-    ]
-    runs = []
-    for chrom, size in TWO_CONTIGS.items():
-        edges = numpy.unique(rng.integers(0, size, size // 8))
-        for lo, hi in zip(edges[:-1:2], edges[1::2]):
-            runs.append((chrom, int(lo), int(hi), float(rng.integers(1, 9)) / 4))
-    return [
-        builders.write_track(str(root / "c.track.parquet"), counts),
-        builders.write_track(str(root / "r.track.parquet"), repeated),
-        builders.write_track(
-            str(root / "d.track.parquet"), deltas, signal="coverage_deltas", scale=0.5
-        ),
-        builders.write_bigwig(str(root / "b.bw"), TWO_CONTIGS, runs),
-    ]
-
-
-def mixed_windows():
-    """Return the peak and negative windows the pinned entry is built over.
-
-    Overlapping windows of two widths over both contigs, some reaching
-    past either end, as peaks; wider windows at another step as
-    negatives. Input bounds are seven bases wider on each side.
-    """
-
-    peaks = [
-        (chrom, start, start + width)
-        for width, step in ((150, 97), (40, 61))
-        for chrom, size in TWO_CONTIGS.items()
-        for start in range(-width // 2, size, step)
-    ]
-    negatives = [
-        (chrom, start, start + 150)
-        for chrom, size in TWO_CONTIGS.items()
-        for start in range(13, size, 211)
-    ]
-    return bounded_windows(peaks, margin=7), bounded_windows(negatives, margin=7)
-
-
-@pytest.fixture(scope="module")
-def mixed(tmp_path_factory):
-    """`mixed_tracks` written once, beside the joint windows of `mixed_windows`."""
-
-    pytest.importorskip("polars_bio")
-    root = tmp_path_factory.mktemp("cache-mixed")
-    peaks, negatives = mixed_windows()
-    return mixed_tracks(root), cache.joint_windows(peaks, negatives)
-
-
-@pytest.fixture(scope="module")
-def many_bigwigs(tmp_path_factory):
-    """33 bigWig channels, more than one group of readers, and the counts tracks of their values."""
-
-    root = tmp_path_factory.mktemp("cache-many-bigwigs")
-    rows = [
-        [
-            ("chr1", 5 + channel, 9 + 2 * channel, 1.0 + channel),
-            ("chr2", channel, channel + 1, 0.5),
-        ]
-        for channel in range(33)
-    ]
-    bigwigs = builders.write_bigwigs(root, TWO_CONTIGS, rows)
-    tracks = [
-        builders.write_track(
-            str(root / "t{}.track.parquet".format(index)), builders.interval_bases(row)
-        )
-        for index, row in enumerate(rows)
-    ]
-    return bigwigs, tracks
-
-
-def entry_digests(entry):
-    """Return the sha256 of every array file under an entry's ``signal`` and ``control``, and of its record."""
-
-    digests = {
-        "{}/{}".format(kind, path.name): hashlib.sha256(path.read_bytes()).hexdigest()
-        for kind in ("signal", "control")
-        if (entry / kind).is_dir()
-        for path in sorted((entry / kind).iterdir())
-    }
-    record = pathlib.Path(quadrat.manifest_path(str(entry)))
-    digests["manifest"] = hashlib.sha256(record.read_bytes()).hexdigest()
-    return digests
-
-
+@pytest.mark.parametrize("budget", [None, 1])
 def test_window_cache_should_write_the_pinned_entry_for_a_mix_of_every_channel_kind(
-    mixed, tmp_path
+    mixed, tmp_path, budget
 ):
     """Test the bytes an entry holds against the digests it is pinned to.
 
     Given:
         A channel of counts, one recording positions twice, one of
         coverage deltas and a bigWig, given as signals and, reversed,
-        as controls, over overlapping windows of two widths.
+        as controls, over overlapping windows of two widths, and the
+        default budget or one of a byte, too small for any contig.
     When:
         The entry is built.
     Then:
         Every array file under ``signal`` and ``control``, and the
-        entry's record, should hash to its pinned digest.
+        entry's record, should hash to its pinned digest, and the entry
+        should hold its two window tables and two array directories and
+        nothing else.
     """
 
     # Arrange
@@ -6968,7 +7757,622 @@ def test_window_cache_should_write_the_pinned_entry_for_a_mix_of_every_channel_k
         tracks,
         controls=tracks[::-1],
         cache_dir=str(tmp_path),
+        budget=budget,
     )
 
     # Assert
     assert entry_digests(tmp_path / "pinned") == PINNED_ENTRY_DIGESTS
+    assert sorted(path.name for path in (tmp_path / "pinned").iterdir()) == [
+        "control",
+        "negatives.parquet",
+        "peaks.parquet",
+        "signal",
+    ]
+
+
+def test_window_cache_should_build_within_a_budget_when_nothing_is_persisted(
+    mixed, tmp_path
+):
+    """Test a build that persists nothing, within a small budget.
+
+    Given:
+        No key, a budget of one byte, the mapped residency and a named
+        scratch directory.
+    When:
+        The cache is built with controls.
+    Then:
+        Its caches should draw what a keyed build's draw, and the
+        scratch directory should hold only the two caches' arrays.
+    """
+
+    # Arrange
+    tracks, joint = mixed
+    peaks, negatives = mixed_windows()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    # Act
+    _, _, signal, control, _ = cache.window_cache(
+        None,
+        lambda: (peaks, negatives, None),
+        tracks,
+        controls=tracks[::-1],
+        residency="mapped",
+        scratch_dir=str(scratch),
+        budget=1,
+    )
+    _, _, keyed_signal, keyed_control, _ = cache.window_cache(
+        "keyed",
+        lambda: (peaks, negatives, None),
+        tracks,
+        controls=tracks[::-1],
+        cache_dir=str(tmp_path / "entries"),
+    )
+
+    # Assert
+    for index in range(len(joint)):
+        assert torch.equal(
+            signal.window(index, 0, 160), keyed_signal.window(index, 0, 160)
+        )
+        assert torch.equal(
+            control.window(index, 0, 174), keyed_control.window(index, 0, 174)
+        )
+    assert sorted(os.listdir(scratch)) == sorted(
+        os.path.basename(held.mapped_dir) for held in (signal, control)
+    )
+    for held in (signal, control):
+        assert sorted(os.listdir(held.mapped_dir)) == sorted(
+            name + ".npy" for name in ("offsets", "pos", "val", "chan")
+        )
+
+
+def test_window_cache_should_report_how_a_build_was_split_when_verbose(
+    mixed, tmp_path, capsys
+):
+    """Test the report of a build, and the silence of a hit.
+
+    Given:
+        A key, an empty cache directory, controls, and ``verbose`` on.
+    When:
+        The cache is built, and then asked for again.
+    Then:
+        The build should print a line for the signals and one for the
+        controls, and the hit should print neither.
+    """
+
+    # Arrange
+    tracks, _ = mixed
+    peaks, negatives = mixed_windows()
+
+    def ask():
+        cache.window_cache(
+            "verbose",
+            lambda: (peaks, negatives, None),
+            tracks,
+            controls=tracks[::-1],
+            cache_dir=str(tmp_path),
+            verbose=True,
+        )
+        return capsys.readouterr().out
+
+    # Act
+    built = ask()
+    hit = ask()
+
+    # Assert
+    assert set(reported(built)) == {"signal", "control"}
+    assert "Grouped" not in hit
+
+
+def test_window_cache_should_report_how_it_split_a_build_within_a_budget_of_one_byte(
+    mixed, tmp_path, capsys
+):
+    """Test the figures a build reports.
+
+    Given:
+        A channel of each kind, no key, and a budget of one byte.
+    When:
+        The cache is built with ``verbose`` on.
+    Then:
+        It should report the budget of one byte, one bigWig channel read
+        at a time in one group, runs flushed at and blocks sized to one
+        site, more than one of each, and spilled bytes.
+    """
+
+    # Arrange
+    tracks, _ = mixed
+    peaks, negatives = mixed_windows()
+
+    # Act
+    cache.window_cache(
+        None,
+        lambda: (peaks, negatives, None),
+        tracks,
+        residency="mapped",
+        scratch_dir=str(tmp_path),
+        verbose=True,
+        budget=1,
+    )
+
+    # Assert
+    report = reported(capsys.readouterr().out)["signal"]
+    assert report["budget"] == "1 byte"
+    assert (report["channels_at_once"], report["channel_groups"]) == (1, 1)
+    assert (report["run_sites"], report["block_sites"]) == (1, 1)
+    assert report["runs"] > 1
+    assert report["blocks"] > 1
+    assert report["spilled"] > 0
+
+
+def test_window_cache_should_report_half_of_the_memory_budget_as_its_default(
+    mixed, tmp_path, capsys, machine
+):
+    """Test the budget a build sizes itself to when it is given none.
+
+    Given:
+        A machine of 4 cores and 64 GiB whose cgroup allows 8 GiB, and
+        no budget.
+    When:
+        The cache is built with ``verbose`` on.
+    Then:
+        It should report half of what `quadrat.pileup.plan.memory_budget`
+        reads there.
+    """
+
+    # Arrange
+    machine(4, 64 * 2**30, cgroup=8 * 2**30)
+    tracks, _ = mixed
+    peaks, negatives = mixed_windows()
+    expected = "{:.2f} GiB".format(plan.memory_budget() / 2 / 2**30)
+
+    # Act
+    cache.window_cache(
+        None,
+        lambda: (peaks, negatives, None),
+        tracks,
+        residency="mapped",
+        scratch_dir=str(tmp_path),
+        verbose=True,
+    )
+
+    # Assert
+    assert reported(capsys.readouterr().out)["signal"]["budget"] == expected
+
+
+def test_window_cache_should_report_two_gib_as_its_default_where_no_memory_can_be_read(
+    mixed, tmp_path, capsys, machine
+):
+    """Test the budget a build sizes itself to where the memory is unknown.
+
+    Given:
+        A machine whose physical memory cannot be read and which has no
+        allocation, and no budget.
+    When:
+        The cache is built with ``verbose`` on.
+    Then:
+        It should report half of 4 GiB.
+    """
+
+    # Arrange
+    machine(4, None)
+    tracks, _ = mixed
+    peaks, negatives = mixed_windows()
+
+    # Act
+    cache.window_cache(
+        None,
+        lambda: (peaks, negatives, None),
+        tracks,
+        residency="mapped",
+        scratch_dir=str(tmp_path),
+        verbose=True,
+    )
+
+    # Assert
+    assert reported(capsys.readouterr().out)["signal"]["budget"] == "2.00 GiB"
+
+
+@given(budget=st.integers(1, 4 * 2**30), cores=st.integers(1, 16))
+@example(budget=1, cores=16)
+@example(budget=4 * 2**30, cores=16)
+@example(budget=4 * 2**30, cores=2)
+@settings(
+    max_examples=15,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+def test_window_cache_should_size_a_build_as_group_track_states_for_any_budget(
+    many_bigwigs, tmp_path, capsys, machine, budget, cores
+):
+    """Test the sizes a build reports against the rules `group_track` states.
+
+    Given:
+        33 bigWig channels, any budget up to 4 GiB, and a machine of any
+        number of cores up to sixteen.
+    When:
+        The cache is built with ``verbose`` on.
+    Then:
+        The report should give as many channels read at once as half the
+        budget holds of one read's buffers -- a chunk of
+        `quadrat.stores.BIGWIG_CHUNK_BYTES`, its mask of a quarter of
+        that, and figwig's 64 MiB -- up to eight and the cores, and at
+        least one; runs flushed at half of what those reads leave, or of
+        a quarter of the budget where they leave less, at 42 bytes a
+        site; and blocks sized to the whole budget at that rate; each at
+        least one site.
+    """
+
+    # Arrange
+    machine(cores, 64 * 2**30)
+    bigwigs, _ = many_bigwigs
+    peaks = bounded_windows([(chrom, 0, 60) for chrom in TWO_CONTIGS])
+    read = stores.BIGWIG_CHUNK_BYTES * 5 // 4 + (64 << 20)
+    at_once = max(1, min(len(bigwigs), 8, cores, budget // (2 * read)))
+
+    # Act
+    cache.window_cache(
+        None,
+        lambda: (peaks, bounded_windows([]), None),
+        bigwigs,
+        residency="mapped",
+        scratch_dir=str(tmp_path),
+        verbose=True,
+        budget=budget,
+    )
+
+    # Assert
+    report = reported(capsys.readouterr().out)["signal"]
+    assert report["channels_at_once"] == at_once
+    assert report["run_sites"] == max(
+        1, max(budget - at_once * read, budget // 4) // (2 * 42)
+    )
+    assert report["block_sites"] == max(1, budget // 42)
+
+
+def test_window_cache_should_leave_the_bigwig_reads_out_of_a_report_with_no_bigwig(
+    mixed, tmp_path, capsys
+):
+    """Test the report of a build with no bigWig channel.
+
+    Given:
+        The channels of ``mixed`` other than its bigWig, its last.
+    When:
+        The cache is built with ``verbose`` on.
+    Then:
+        Its report should say nothing of bigWig channels.
+    """
+
+    # Arrange
+    tracks, _ = mixed
+    peaks, negatives = mixed_windows()
+
+    # Act
+    cache.window_cache(
+        None,
+        lambda: (peaks, negatives, None),
+        tracks[:3],
+        residency="mapped",
+        scratch_dir=str(tmp_path),
+        verbose=True,
+    )
+
+    # Assert
+    printed = capsys.readouterr().out
+    assert "Grouped the signal channels" in printed
+    assert "bigWig" not in printed
+    assert reported(printed)["signal"]["channels_at_once"] is None
+
+
+@pytest.mark.parametrize("budget, error", [(2.5, TypeError), (0, ValueError)])
+def test_window_cache_should_refuse_a_budget_that_is_not_one_on_a_hit(
+    mixed, tmp_path, budget, error
+):
+    """Test a refused budget where the entry is already persisted.
+
+    Given:
+        An entry already persisted under a key.
+    When:
+        It is asked for with a budget that is not an integer, or is
+        below one.
+    Then:
+        It should raise `TypeError` or `ValueError` as it does on a
+        build, though nothing would be grouped.
+    """
+
+    # Arrange
+    tracks, _ = mixed
+    peaks, negatives = mixed_windows()
+    cache.window_cache(
+        "hit", lambda: (peaks, negatives, None), tracks, cache_dir=str(tmp_path)
+    )
+
+    # Act & assert
+    with pytest.raises(error, match="budget"):
+        cache.window_cache(
+            "hit",
+            lambda: (peaks, negatives, None),
+            tracks,
+            cache_dir=str(tmp_path),
+            budget=budget,
+        )
+
+
+def test_window_cache_should_raise_and_leave_nothing_when_a_track_cannot_be_read(
+    tmp_path,
+):
+    """Test a build whose grouping fails on a track, with a key.
+
+    Given:
+        Two bigWig signals, the second with its data block zeroed, a key
+        and an empty cache directory.
+    When:
+        The cache is asked for over a window on the block.
+    Then:
+        It should raise `ValueError` naming the file, and leave the
+        cache directory with no entry and nothing staged.
+    """
+
+    # Arrange
+    root = tmp_path / "bigwigs"
+    root.mkdir()
+    bigwigs = builders.write_bigwigs_with_an_unreadable_block(root, TWO_CONTIGS, 2)
+    entries = tmp_path / "entries"
+    peaks = bounded_windows([("chr1", 4, 16)])
+
+    # Act & assert
+    with pytest.raises(ValueError, match=r"t1\.bw"):
+        cache.window_cache(
+            "broken",
+            lambda: (peaks, bounded_windows([]), None),
+            bigwigs,
+            cache_dir=str(entries),
+        )
+    assert not entries.exists() or list(entries.iterdir()) == []
+
+
+def test_window_cache_should_raise_before_staging_when_a_control_cannot_be_found(
+    mixed, tmp_path
+):
+    """Test a build with a key whose control is missing.
+
+    Given:
+        The channels of ``mixed`` as signals, a control path at which
+        nothing exists, a key and an empty cache directory.
+    When:
+        The cache is asked for.
+    Then:
+        It should raise `FileNotFoundError` before anything is grouped or
+        staged, so no cache directory is even made.
+    """
+
+    # Arrange
+    tracks, _ = mixed
+    peaks, negatives = mixed_windows()
+    missing = str(tmp_path / "missing.bw")
+
+    # Act & assert
+    with pytest.raises(FileNotFoundError):
+        cache.window_cache(
+            "missing",
+            lambda: (peaks, negatives, None),
+            tracks,
+            controls=[missing],
+            cache_dir=str(tmp_path / "entries"),
+        )
+    assert not (tmp_path / "entries").exists()
+
+
+@pytest.mark.parametrize("integer", [numpy.int16, numpy.int64, numpy.uint64])
+def test_window_cache_should_size_a_numpy_integer_budget_as_the_int_it_holds(
+    mixed, tmp_path, capsys, integer
+):
+    """Test a budget given as a numpy integer.
+
+    Given:
+        A budget of 20,000 bytes as a ``numpy.int16``, ``numpy.int64`` or
+        ``numpy.uint64``, and the same budget as a plain `int`.
+    When:
+        The cache is built mapped within each, with ``verbose`` on.
+    Then:
+        Both should write the same arrays and report the same split.
+    """
+
+    # Arrange
+    tracks, _ = mixed
+    peaks, negatives = mixed_windows()
+
+    def build(budget):
+        built = cache.window_cache(
+            None,
+            lambda: (peaks, negatives, None),
+            tracks,
+            residency="mapped",
+            scratch_dir=str(tmp_path),
+            verbose=True,
+            budget=budget,
+        )[2]
+        return built, capsys.readouterr().out
+
+    # Act
+    (from_numpy, numpy_report), (from_plain, plain_report) = (
+        build(integer(20000)),
+        build(20000),
+    )
+
+    # Assert
+    for name in ("offsets", "pos", "val", "chan"):
+        assert (pathlib.Path(from_numpy.mapped_dir) / (name + ".npy")).read_bytes() == (
+            pathlib.Path(from_plain.mapped_dir) / (name + ".npy")
+        ).read_bytes()
+    assert numpy_report == plain_report
+    assert reported(plain_report)["signal"]["runs"] > 1
+
+
+def test_window_cache_should_read_more_bigwigs_than_one_group_in_several_groups(
+    many_bigwigs, tmp_path, capsys
+):
+    """Test that a build of many bigWig channels reads them in more than one group.
+
+    Given:
+        33 bigWig channels.
+    When:
+        A cache is built over them with ``verbose`` on.
+    Then:
+        Its report should count more than one group.
+    """
+
+    # Arrange
+    bigwigs, _ = many_bigwigs
+    peaks = bounded_windows(
+        [(chrom, start, start + 60) for chrom in TWO_CONTIGS for start in (0, 37)]
+    )
+
+    # Act
+    cache.window_cache(
+        None,
+        lambda: (peaks, bounded_windows([]), None),
+        bigwigs,
+        residency="mapped",
+        scratch_dir=str(tmp_path),
+        verbose=True,
+    )
+
+    # Assert
+    assert reported(capsys.readouterr().out)["signal"]["channel_groups"] > 1
+
+
+@pytest.mark.parametrize(
+    "failing",
+    [(os, "posix_fallocate"), (polars.DataFrame, "write_parquet")],
+    ids=["arrays", "tables"],
+)
+def test_window_cache_should_build_in_scratch_when_the_entry_cannot_be_written(
+    mixed, tmp_path, mocker, failing
+):
+    """Test a keyed build whose staged entry fails partway through being written.
+
+    Given:
+        A key, the mapped residency, and a disk that refuses either the
+        arrays' blocks, as a full one does, or the window tables.
+    When:
+        The cache is built with controls.
+    Then:
+        It should answer caches that draw what a build that persists
+        nothing draws, and leave the cache directory with no entry and
+        nothing staged.
+    """
+
+    # Arrange
+    tracks, joint = mixed
+    peaks, negatives = mixed_windows()
+    expected = cache.window_cache(
+        None,
+        lambda: (peaks, negatives, None),
+        tracks,
+        controls=tracks[::-1],
+        residency="mapped",
+        scratch_dir=str(tmp_path),
+    )
+    # Only the first write is refused, the staged entry's; the scratch
+    # directory the build falls back to is another disk, so every write
+    # after it is the real one -- where the platform has one: where it
+    # has no `os.posix_fallocate`, the stand-in reserves nothing.
+    target, name = failing
+    original = getattr(target, name, None)
+    refusals = [OSError(errno.ENOSPC, "No space left on device")]
+
+    def refuse_once(*args, **kwargs):
+        if refusals:
+            raise refusals.pop()
+        if original is not None:
+            return original(*args, **kwargs)
+        return None
+
+    mocker.patch.object(target, name, refuse_once, create=True)
+    entries = tmp_path / "entries"
+
+    # Act
+    built = cache.window_cache(
+        "refused",
+        lambda: (peaks, negatives, None),
+        tracks,
+        controls=tracks[::-1],
+        cache_dir=str(entries),
+        residency="mapped",
+        scratch_dir=str(tmp_path),
+    )
+
+    # Assert
+    for index in range(len(joint)):
+        assert torch.equal(
+            built[2].window(index, 0, 160), expected[2].window(index, 0, 160)
+        )
+        assert torch.equal(
+            built[3].window(index, 0, 174), expected[3].window(index, 0, 174)
+        )
+    assert list(entries.iterdir()) == []
+    for held in built[2:4]:
+        assert os.path.dirname(held.mapped_dir) == str(tmp_path)
+
+
+def test_window_cache_should_build_in_scratch_when_the_entry_cannot_take_its_spill(
+    mixed, tmp_path, mocker
+):
+    """Test a keyed build whose first pass cannot write its spill into the staged entry.
+
+    Given:
+        A key, the mapped residency, and a disk that refuses, once, the
+        first file of the spill a grouping makes inside the staged entry.
+    When:
+        The cache is built.
+    Then:
+        It should answer a cache drawing what a build that persists
+        nothing draws, in the scratch directory given, and leave the
+        cache directory with no entry and nothing staged.
+    """
+
+    # Arrange
+    tracks, joint = mixed
+    peaks, negatives = mixed_windows()
+    expected = cache.window_cache(
+        None,
+        lambda: (peaks, negatives, None),
+        tracks,
+        residency="mapped",
+        scratch_dir=str(tmp_path),
+    )
+    entries = tmp_path / "entries"
+    real_open = open
+    refused = []
+
+    def full_disk_open(path, mode="r", *args, **kwargs):
+        if (
+            not refused
+            and "w" in mode
+            and str(entries) in os.fspath(path)
+            and ".spill-" in os.fspath(path)
+        ):
+            refused.append(path)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_open(path, mode, *args, **kwargs)
+
+    mocker.patch.object(builtins, "open", side_effect=full_disk_open)
+
+    # Act
+    built = cache.window_cache(
+        "refused",
+        lambda: (peaks, negatives, None),
+        tracks,
+        cache_dir=str(entries),
+        residency="mapped",
+        scratch_dir=str(tmp_path),
+    )
+
+    # Assert
+    assert refused
+    for index in range(len(joint)):
+        assert torch.equal(
+            built[2].window(index, 0, 160), expected[2].window(index, 0, 160)
+        )
+    assert os.path.dirname(built[2].mapped_dir) == str(tmp_path)
+    assert list(entries.iterdir()) == []

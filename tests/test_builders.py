@@ -2376,6 +2376,35 @@ def test_zero_bigwig_block_should_zero_the_first_block_and_leave_the_index(tmp_p
     )
 
 
+def test_write_bigwigs_with_an_unreadable_block_should_break_the_second_alone(
+    tmp_path,
+):
+    """Test the builder of a channel set one of whose bigWigs cannot be read.
+
+    Given:
+        A directory and two contigs.
+    When:
+        Three bigWigs are written with an unreadable block.
+    Then:
+        It should answer ``t0.bw`` to ``t2.bw`` in order; the first and
+        third should read base 7 of ``chr1`` as 1.0; and reading the
+        second should raise `ValueError`.
+    """
+
+    # Act
+    paths = builders.write_bigwigs_with_an_unreadable_block(
+        tmp_path, {"chr1": 20, "chr2": 10}, 3
+    )
+
+    # Assert
+    assert [os.path.basename(path) for path in paths] == ["t0.bw", "t1.bw", "t2.bw"]
+    for path in (paths[0], paths[2]):
+        values = figwig.BigWigReader(path).read("chr1", numpy.array([7]), 1)
+        assert numpy.asarray(values).ravel().tolist() == [1.0]
+    with pytest.raises(ValueError):
+        figwig.BigWigReader(paths[1]).read("chr1", numpy.array([7]), 1)
+
+
 def test_swap_bigwig_leaves_should_swap_the_first_two_leaf_items(tmp_path):
     """Test the builder of a bigWig whose index blocks are out of order.
 
