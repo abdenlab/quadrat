@@ -502,8 +502,13 @@ def extract_signal(windows, tracks, bound_columns=("sig_start", "sig_end")):
         them, or if a track is of no shape a track can take.
     :raises ValueError: if the windows are not all one non-negative
         width, or for a track `quadrat.stores.open_track` refuses.
-    :raises FileNotFoundError: if a track path does not exist.
-    :raises OSError: for a track `quadrat.stores.open_track` cannot read.
+    :raises FileNotFoundError: if a track path does not exist, or the
+        directory `quadrat.cache.make_scratch_dir` makes a scratch
+        directory in by default does not.
+    :raises OSError: for a track `quadrat.stores.open_track` cannot read,
+        or if the grouping's scratch directory, made where
+        `quadrat.cache.make_scratch_dir` makes one by default, cannot be
+        made or written.
     :raises ImportError: if the ``pileup`` extra is needed, as
         `quadrat.cache.group_track` states, and not installed.
 
@@ -513,10 +518,10 @@ def extract_signal(windows, tracks, bound_columns=("sig_start", "sig_end")):
     second join answering the same rows in another layout would be a
     second implementation to keep in agreement with the first.
 
-    Going through the grouping costs a transient the dense tensor does
-    not need: the grouping holds every contig's hits until it returns,
-    at the figure its own notes give, where a scatter made contig by
-    contig would hold one contig's hits.
+    Going through the grouping costs what the grouping costs beside the
+    dense tensor: the grouped arrays, held once they are loaded, and
+    while it works what its docstring says it fits to its budget, with
+    its sites spilled to the scratch directory.
     """
 
     torch = import_on_first_use("torch")
@@ -727,11 +732,15 @@ def extract_loci(
         value; for the one `require_track_contigs` refuses; or for a
         residue `extract_sequences` refuses.
     :raises FileNotFoundError: for a reference `quadrat.chrom_lengths` refuses as missing; if a track
-        path does not exist; or for a locus file or an exclusion list
-        `readable_windows` finds nothing at.
+        path does not exist; for a locus file or an exclusion list
+        `readable_windows` finds nothing at; or if the directory
+        `quadrat.cache.make_scratch_dir` makes a scratch directory in by
+        default does not exist.
     :raises OSError: if the reference cannot otherwise be read, or has
-        no index and none can be written beside it, or for a track
-        `quadrat.stores.open_track` cannot read.
+        no index and none can be written beside it, for a track
+        `quadrat.stores.open_track` cannot read, or if the grouping's
+        scratch directory, made where `quadrat.cache.make_scratch_dir`
+        makes one by default, cannot be made or written.
     :raises ImportError: if the ``pileup`` extra is needed and not
         installed.
 

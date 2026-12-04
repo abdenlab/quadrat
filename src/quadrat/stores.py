@@ -37,7 +37,7 @@ from quadrat.tables import (
 #: The most dense ``float32`` one bigWig read holds, in bytes, unless
 #: one window is wider; see `bigwig_windows`. 64 MiB is about 8,000
 #: windows of 2,114 bases.
-_BIGWIG_CHUNK_BYTES = 64 << 20
+BIGWIG_CHUNK_BYTES = 64 << 20
 
 
 # Defined ahead of the stores that use it, against the public-first
@@ -739,11 +739,11 @@ def bigwig_windows(reader, chrom, rows, starts, ends, threads=1):
     anything: about 0.06 ms for an index of a few thousand blocks, as
     figwig writes a sample's, and about 0.6 ms for one of 200,000, as
     UCSC's tools write a genome's coverage. A read covers one width on
-    one contig, at most `_BIGWIG_CHUNK_BYTES` of it, so a set of
+    one contig, at most `BIGWIG_CHUNK_BYTES` of it, so a set of
     windows costs one read per contig, per distinct width and per
     chunk: a few dozen for a training set's two widths on a genome's
     main contigs, and thousands for windows of a thousand widths or on
-    a thousand contigs. A chunk holds at most `_BIGWIG_CHUNK_BYTES` of
+    a thousand contigs. A chunk holds at most `BIGWIG_CHUNK_BYTES` of
     dense ``float32``, or one window where a window is wider than that.
 
     :raises ValueError: if figwig cannot read a data block a window
@@ -754,7 +754,7 @@ def bigwig_windows(reader, chrom, rows, starts, ends, threads=1):
     figwig reads windows of one width per call, so the rows are
     grouped by width -- a peak and a negative differ by twice the
     jitter margin -- and each width is read in chunks of at most
-    `_BIGWIG_CHUNK_BYTES`. A chunk is released before the next is
+    `BIGWIG_CHUNK_BYTES`. A chunk is released before the next is
     read, so a reader that releases what it was given before asking
     for more holds one chunk at a time, and the mask that tests it
     for a value that is not finite, a quarter of its size. figwig reads
@@ -777,7 +777,7 @@ def bigwig_windows(reader, chrom, rows, starts, ends, threads=1):
     for width in numpy.unique(widths).tolist():
         same = widths == width
         group, group_lo = rows[same], lo[same]
-        step = max(1, _BIGWIG_CHUNK_BYTES // (4 * width))
+        step = max(1, BIGWIG_CHUNK_BYTES // (4 * width))
         for at in range(0, len(group), step):
             chunk, chunk_lo = group[at : at + step], group_lo[at : at + step]
             lead = numpy.maximum(-chunk_lo, 0)

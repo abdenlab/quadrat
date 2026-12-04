@@ -333,8 +333,10 @@ def build_training_loader(
         not the batch this rank's loader yields, which holds
         ``batch_size // world_size``.
     :param verbose: Whether to print how many loci were kept, or that
-        an entry was reused, and the progress of any pileup, as
-        `quadrat.pileup_alignments` takes ``verbose``.
+        an entry was reused; how a build of the window cache split its
+        work, as `quadrat.cache.window_cache` takes ``verbose``; and the
+        progress of any pileup, as `quadrat.pileup_alignments` takes
+        ``verbose``.
     :param cache_residency: Where the caches keep their arrays, as
         `quadrat.cache.WindowSignalCache.build` takes ``residency``.
     :param cache_dir: The directory holding entries, ``None`` for
@@ -432,8 +434,10 @@ def build_training_loader(
         `quadrat.managed.alignments_key` refuses, whatever ``cache_dir``
         is, where a channel is a `quadrat.managed.Alignments`, or one
         `quadrat.loci.load_windows` cannot examine; for a track
-        `quadrat.stores.open_track` cannot read; or for an entry
-        `quadrat.managed.managed_tracks` cannot write.
+        `quadrat.stores.open_track` cannot read; for an entry
+        `quadrat.managed.managed_tracks` cannot write; or where a build
+        that persists nothing, in either residency, cannot make or
+        write its scratch directory.
     :raises ImportError: if a pileup is needed, or a build needs the
         ``pileup`` extra as stated above, and it is not installed.
 
@@ -614,6 +618,7 @@ def build_training_loader(
                 cache_dir=None if cache_dir is False else cache_dir,
                 residency=cache_residency,
                 scratch_dir=scratch_dir,
+                verbose=verbose,
             )
         )
 
