@@ -501,6 +501,30 @@ def reported(printed):
     return reports
 
 
+def residency_built(tmp_path, tracks, path, **given):
+    """Return ``(signal, control)`` as `window_cache` answers them on ``path``.
+
+    ``path`` is ``"build"`` for a keyed build into an empty cache
+    directory, ``"hit"`` for the entry asked for again, and
+    ``"unkeyed"`` for a build that persists nothing, made in
+    ``tmp_path / "scratch"``. The tracks are both signals and controls.
+    """
+
+    peaks = bounded_windows([("chr1", 8, 16), ("chr1", 20, 28)])
+    common = dict(
+        windows_factory=lambda: (peaks, bounded_windows([]), None),
+        signals=tracks,
+        controls=tracks,
+        cache_dir=str(tmp_path / "entries"),
+        scratch_dir=str(tmp_path / "scratch"),
+    )
+    (tmp_path / "scratch").mkdir(parents=True, exist_ok=True)
+    key = None if path == "unkeyed" else "rkey"
+    if path == "hit":
+        cache.window_cache(key, **common, residency="mapped")
+    return cache.window_cache(key, **common, **given)[2:4]
+
+
 def entry_digests(entry):
     """Return the sha256 of every array file under an entry's ``signal`` and ``control``, and of its record."""
 
@@ -883,6 +907,233 @@ def test_window_columns_should_partition_the_rows_by_contig_for_any_window_set(r
         assert all(rows[index][0] == str(chrom) for index in indices)
     held = [int(index) for _, indices in groups for index in indices]
     assert sorted(held) == list(range(len(rows)))
+
+
+@pytest.mark.parametrize("world_size", [None, 1, 4])
+def test_resolve_memory_budget_should_answer_a_budget_given_as_it_is(
+    machine, monkeypatch, world_size
+):
+    """Test a budget the caller gives.
+
+    Given:
+        A budget of 3,000,000 bytes, any number of ranks, four ranks on
+        this node by ``LOCAL_WORLD_SIZE``, and ``QUADRAT_MEMORY_BUDGET``
+        stating 6 GiB.
+    When:
+        It is resolved.
+    Then:
+        It should answer the budget undivided, it being this process's
+        own, and over the variable.
+    """
+
+    # Arrange
+    machine(8, 64 * 2**30, cgroup=8 * 2**30)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("QUADRAT_MEMORY_BUDGET", "6G")
+
+    # Act
+    resolved = cache.resolve_memory_budget(3_000_000, world_size)
+
+    # Assert
+    assert resolved == 3_000_000
+
+
+@pytest.mark.parametrize(
+    "world_size, variables, ranks",
+    [
+        (None, {}, 1),
+        (1, {"LOCAL_WORLD_SIZE": "4"}, 1),
+        (4, {"LOCAL_WORLD_SIZE": "2", "SLURM_NTASKS_PER_NODE": "3"}, 2),
+        (4, {"SLURM_NTASKS_PER_NODE": "3"}, 3),
+        (4, {"SLURM_TASKS_PER_NODE": "2(x2)"}, 2),
+        (7, {"SLURM_TASKS_PER_NODE": "1,2(x3)"}, 2),
+        (4, {"LOCAL_WORLD_SIZE": "2x", "SLURM_NTASKS_PER_NODE": "\u0663"}, 4),
+        (4, {}, 4),
+        (2, {"LOCAL_WORLD_SIZE": "8"}, 2),
+        (4, {"LOCAL_WORLD_SIZE": "none", "SLURM_NTASKS_PER_NODE": "0"}, 4),
+    ],
+)
+def test_resolve_memory_budget_should_divide_the_node_budget_among_its_ranks(
+    machine, monkeypatch, world_size, variables, ranks
+):
+    """Test the budget each rank on a node takes when none is given.
+
+    Given:
+        A pinned 8 GiB allocation, no budget, and one rank or several,
+        with the ranks on this node stated by ``LOCAL_WORLD_SIZE``, by
+        ``SLURM_NTASKS_PER_NODE``, by ``SLURM_TASKS_PER_NODE`` with one
+        count or several, by more than one, by none, by more than the
+        ranks there are, or by values that state no whole count.
+    When:
+        It is resolved.
+    Then:
+        It should answer `quadrat.pileup.plan.memory_budget` divided by
+        ``LOCAL_WORLD_SIZE``, else ``SLURM_NTASKS_PER_NODE``, else the
+        largest count of ``SLURM_TASKS_PER_NODE``, else the ranks there
+        are, never by more than those, reading only whole ASCII counts,
+        and undivided for one rank.
+    """
+
+    # Arrange
+    machine(8, 64 * 2**30, cgroup=8 * 2**30)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+
+    # Act
+    resolved = cache.resolve_memory_budget(None, world_size)
+
+    # Assert
+    assert resolved == plan.memory_budget() // ranks
+
+
+def test_resolve_memory_budget_should_assume_four_gib_where_no_memory_can_be_read(
+    machine,
+):
+    """Test the budget assumed where the machine states none.
+
+    Given:
+        A machine whose memory cannot be read, no allocation, and no
+        budget.
+    When:
+        It is resolved.
+    Then:
+        It should answer 4 GiB.
+    """
+
+    # Arrange
+    machine(8, None)
+
+    # Act
+    resolved = cache.resolve_memory_budget()
+
+    # Assert
+    assert resolved == 4 * 2**30
+
+
+@pytest.mark.parametrize(
+    "memory_budget, world_size, variables, ram_bytes, line",
+    [
+        (
+            3 * 2**30,
+            None,
+            {},
+            64 * 2**30,
+            "Memory budget: 3.00 GiB, as memory_budget gives it",
+        ),
+        (
+            None,
+            None,
+            {"QUADRAT_MEMORY_BUDGET": "6G"},
+            64 * 2**30,
+            "Memory budget: 6.00 GiB, from QUADRAT_MEMORY_BUDGET",
+        ),
+        (
+            None,
+            2,
+            {"QUADRAT_MEMORY_BUDGET": "6G", "LOCAL_WORLD_SIZE": "2"},
+            64 * 2**30,
+            "Memory budget: 3.00 GiB, from QUADRAT_MEMORY_BUDGET, divided among "
+            "2 ranks on this node (from LOCAL_WORLD_SIZE)",
+        ),
+        (
+            None,
+            None,
+            {},
+            None,
+            "Memory budget: 4.00 GiB, assumed, none being read",
+        ),
+        (
+            None,
+            2,
+            {"QUADRAT_MEMORY_BUDGET": "6G"},
+            64 * 2**30,
+            "Memory budget: 3.00 GiB, from QUADRAT_MEMORY_BUDGET, divided among "
+            "2 ranks on this node (assumed from world_size)",
+        ),
+    ],
+)
+def test_resolve_memory_budget_should_report_the_budget_and_its_source_when_verbose(
+    machine, monkeypatch, capsys, memory_budget, world_size, variables, ram_bytes, line
+):
+    """Test the report of the budget and where it came from.
+
+    Given:
+        A budget given, one stated by ``QUADRAT_MEMORY_BUDGET`` for one
+        rank or divided between two on this node, stated or assumed, or
+        none read.
+    When:
+        It is resolved with ``verbose`` on.
+    Then:
+        It should print the budget and its source.
+    """
+
+    # Arrange
+    machine(8, ram_bytes)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+
+    # Act
+    cache.resolve_memory_budget(memory_budget, world_size, verbose=True)
+
+    # Assert
+    assert capsys.readouterr().out.strip() == line
+
+
+def test_resolve_memory_budget_should_report_an_allocation_as_its_source(
+    machine, capsys
+):
+    """Test the source reported for a budget read from an allocation.
+
+    Given:
+        An 8 GiB cgroup allocation on a 64 GiB host, and no budget.
+    When:
+        It is resolved with ``verbose`` on.
+    Then:
+        It should print the budget `quadrat.pileup.plan.memory_budget`
+        reads, from the allocation.
+    """
+
+    # Arrange
+    machine(8, 64 * 2**30, cgroup=8 * 2**30)
+
+    # Act
+    cache.resolve_memory_budget(verbose=True)
+
+    # Assert
+    assert capsys.readouterr().out.strip() == (
+        "Memory budget: {:.2f} GiB, from the allocation".format(
+            plan.memory_budget() / 2**30
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "given, error, name",
+    [
+        (dict(memory_budget=2.5), TypeError, "memory_budget"),
+        (dict(memory_budget=True), TypeError, "memory_budget"),
+        (dict(memory_budget=0), ValueError, "memory_budget"),
+        (dict(world_size=1.5), TypeError, "world_size"),
+        (dict(world_size=0), ValueError, "world_size"),
+    ],
+)
+def test_resolve_memory_budget_should_refuse_a_budget_or_rank_count_that_is_not_one(
+    given, error, name
+):
+    """Test the refusal of a budget or rank count that is not one.
+
+    Given:
+        A budget or a ``world_size`` that is not an integer, or is
+        below one.
+    When:
+        It is resolved.
+    Then:
+        It should raise `TypeError` or `ValueError` naming it.
+    """
+
+    # Act & assert
+    with pytest.raises(error, match=name):
+        cache.resolve_memory_budget(**given)
 
 
 @pytest.mark.parametrize(
@@ -3369,6 +3620,98 @@ def test_window_group_sums_should_total_more_bigwigs_than_one_group_of_readers(
     assert from_bigwigs[1].sum() > 0
 
 
+@settings(
+    max_examples=10,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@example(memory_budget=1)
+@given(memory_budget=st.integers(1, 4 * 2**30))
+def test_window_group_sums_should_total_the_same_within_any_memory_budget(
+    many_bigwigs, machine, memory_budget
+):
+    """Test that a memory budget changes how bigWigs are read and not what they total.
+
+    Given:
+        33 bigWig channels on a machine of eight cores, and any memory
+        budget from one byte, which reads one channel at a time, up to
+        4 GiB.
+    When:
+        They are totalled within that budget, and within 1 TiB, which
+        reads eight at a time.
+    Then:
+        The two should answer the same totals.
+    """
+
+    # Arrange
+    machine(8, 64 * 2**30)
+    bigwigs, _ = many_bigwigs
+    windows = span_windows(TWO_CONTIGS, 60, 37)
+
+    # Act
+    within = cache.window_group_sums(windows, bigwigs, [33], memory_budget=memory_budget)
+    reference = cache.window_group_sums(windows, bigwigs, [33], memory_budget=2**40)
+
+    # Assert
+    assert torch.equal(within, reference)
+    assert reference.sum() > 0
+
+
+@pytest.mark.parametrize("memory_budget, error", [(2.5, TypeError), (0, ValueError)])
+def test_window_group_sums_should_refuse_a_memory_budget_that_is_not_one(
+    tracks, memory_budget, error
+):
+    """Test the refusal of a memory budget that is not one.
+
+    Given:
+        A memory budget that is not an integer, or is below one.
+    When:
+        Totals are asked for within it.
+    Then:
+        It should raise `TypeError` or `ValueError` naming
+        ``memory_budget``.
+    """
+
+    # Arrange
+    windows = bounded_windows([("chr1", 8, 16)])
+
+    # Act & assert
+    with pytest.raises(error, match="memory_budget"):
+        cache.window_group_sums(
+            windows, tracks, [len(tracks)], memory_budget=memory_budget
+        )
+
+
+@pytest.mark.parametrize(
+    "memory_budget, variable, error",
+    [(0, None, ValueError), ("x", None, TypeError), (None, "junk", ValueError)],
+)
+def test_window_group_sums_should_refuse_a_memory_budget_over_no_windows(
+    tracks, monkeypatch, memory_budget, variable, error
+):
+    """Test the refusal of a budget where there is no window to total.
+
+    Given:
+        No windows, and a memory budget below one or not an integer, or
+        none with ``QUADRAT_MEMORY_BUDGET`` set to text.
+    When:
+        Totals are asked for.
+    Then:
+        It should raise `ValueError` or `TypeError` as it does over
+        windows, rather than answer the empty totals.
+    """
+
+    # Arrange
+    if variable is not None:
+        monkeypatch.setenv("QUADRAT_MEMORY_BUDGET", variable)
+
+    # Act & assert
+    with pytest.raises(error):
+        cache.window_group_sums(
+            bounded_windows([]), tracks, [len(tracks)], memory_budget=memory_budget
+        )
+
+
 def test_array_meta_should_count_windows_from_the_offsets_and_sites_from_the_rows():
     """Test the three counts read off grouped arrays.
 
@@ -4164,6 +4507,44 @@ class TestWindowSignalCache:
         assert raised.value.errno == errno.ENOSPC
         assert os.listdir(tmp_path) == []
 
+    def test_build_should_leave_no_scratch_when_loading_into_memory_fails(
+        self, tracks, tmp_path, mocker
+    ):
+        """Test a build in memory whose load fails partway.
+
+        Given:
+            A named scratch directory, and the second array's load into
+            memory refused with `OSError`.
+        When:
+            A cache is built in memory.
+        Then:
+            It should raise the `OSError`, and leave the scratch
+            directory empty.
+        """
+
+        # Arrange
+        load = numpy.load
+        calls = []
+
+        def refused(path, *args, **kwargs):
+            if kwargs.get("mmap_mode") is None:
+                calls.append(path)
+                if len(calls) == 2:
+                    raise OSError("refused")
+            return load(path, *args, **kwargs)
+
+        mocker.patch.object(numpy, "load", side_effect=refused)
+
+        # Act & assert
+        with pytest.raises(OSError, match="refused"):
+            cache.WindowSignalCache.build(
+                window_frame([("chr1", 8, 16)]),
+                tracks,
+                residency="memory",
+                scratch_dir=str(tmp_path),
+            )
+        assert list(tmp_path.iterdir()) == []
+
     @pytest.mark.packaging
     def test_build_should_leave_no_scratch_behind_when_the_write_fails(
         self, mocker, tmp_path, tracks
@@ -4628,6 +5009,85 @@ class TestWindowSignalCache:
 
         # Act & assert
         assert built.nbytes() == 2 * 8 + 3 * (4 + 4 + 2)
+
+    def test_nbytes_should_total_the_arrays_of_a_cache_without_counts(self):
+        """Test the byte count of a cache constructed with no record.
+
+        Given:
+            Grouped arrays for three windows, constructed into a cache
+            with no ``meta``.
+        When:
+            Its byte count is taken.
+        Then:
+            It should be the sum over the four arrays.
+        """
+
+        # Arrange
+        offsets, pos, val, chan, n_channels = builders.empty_grouped(3)
+        made = cache.WindowSignalCache(offsets, pos, val, chan, n_channels=n_channels)
+
+        # Act
+        counted = made.nbytes()
+
+        # Assert
+        assert counted == sum(array.nbytes for array in (offsets, pos, val, chan))
+
+    @pytest.mark.parametrize(
+        "meta", [{}, {"n_windows": "x", "n_sites": 1}, ["n_windows", "n_sites"]]
+    )
+    def test_nbytes_should_raise_value_error_for_a_record_that_counts_nothing(
+        self, meta
+    ):
+        """Test the byte count of a cache whose record carries no counts.
+
+        Given:
+            Grouped arrays constructed into a cache whose ``meta`` is
+            empty, holds a count that is not one, or is not a mapping.
+        When:
+            Its byte count is taken.
+        Then:
+            It should raise `ValueError` rather than guess.
+        """
+
+        # Arrange
+        offsets, pos, val, chan, n_channels = builders.empty_grouped(3)
+        made = cache.WindowSignalCache(
+            offsets, pos, val, chan, n_channels=n_channels, meta=meta
+        )
+
+        # Act & assert
+        with pytest.raises(ValueError):
+            made.nbytes()
+
+    def test_nbytes_should_count_a_mapped_cache_without_mapping_it(
+        self, tracks, tmp_path, mocker
+    ):
+        """Test the byte count of a cache held mapped.
+
+        Given:
+            A cache over one window built mapped, which carries its
+            counts.
+        When:
+            Its byte count is taken.
+        Then:
+            It should equal the count of the same cache held in memory,
+            and map no array to answer it.
+        """
+
+        # Arrange
+        windows = window_frame([("chr1", 8, 16)])
+        mapped = cache.WindowSignalCache.build(
+            windows, tracks, residency="mapped", scratch_dir=str(tmp_path)
+        )
+        held = cache.WindowSignalCache.build(windows, tracks, residency="memory")
+        loads = mocker.spy(numpy, "load")
+
+        # Act
+        counted = mapped.nbytes()
+
+        # Assert
+        assert counted == held.nbytes()
+        assert loads.call_count == 0
 
     @pytest.mark.parametrize("residency", ["memory", "mapped"])
     def test_window_should_read_back_what_a_coordinate_read_returns(
@@ -7665,9 +8125,9 @@ def test_window_cache_should_load_a_memory_build_once_from_its_entry(
     When:
         The cache is built, and then asked for again.
     Then:
-        The build should load each of its four arrays once and answer
-        them in memory; and a hit on the entry should read the same
-        signal.
+        The build should load each of its four arrays into memory once,
+        from the entry, and answer them in memory; and a hit on the
+        entry should read the same signal.
     """
 
     # Arrange
@@ -7681,7 +8141,11 @@ def test_window_cache_should_load_a_memory_build_once_from_its_entry(
     built = cache.window_cache(
         "mkey", windows, tracks, cache_dir=str(tmp_path), residency="memory"
     )
-    loaded_on_build = [call.args[0] for call in loads.call_args_list]
+    loaded_on_build = [
+        call.args[0]
+        for call in loads.call_args_list
+        if call.kwargs.get("mmap_mode") is None
+    ]
     hit = cache.window_cache(
         "mkey", windows, tracks, cache_dir=str(tmp_path), residency="memory"
     )
@@ -7726,6 +8190,328 @@ def test_window_cache_should_map_a_mapped_build_from_its_entry(tmp_path, tracks)
     assert signal.mapped_dir == os.path.join(str(tmp_path), "pkey", "signal")
 
 
+@pytest.mark.parametrize("path", ["build", "hit", "unkeyed"])
+def test_window_cache_should_map_caches_over_half_the_memory_budget_under_fork(
+    tmp_path, tracks, mocker, path
+):
+    """Test the residency ``None`` resolves to for caches the budget cannot hold.
+
+    Given:
+        Workers that start by ``fork``, one rank, and a memory budget
+        of one byte, less than twice any cache.
+    When:
+        The caches are built with a key, read back from their entry, or
+        built with no key, with no residency named.
+    Then:
+        Both caches should be mapped.
+    """
+
+    # Arrange
+    mocker.patch.object(multiprocessing, "get_start_method", return_value="fork")
+
+    # Act
+    caches = residency_built(tmp_path, tracks, path, memory_budget=1)
+
+    # Assert
+    assert all(built.mapped_dir is not None for built in caches)
+
+
+@pytest.mark.parametrize("path", ["build", "hit", "unkeyed"])
+def test_window_cache_should_hold_caches_within_half_the_memory_budget_under_fork(
+    tmp_path, tracks, mocker, path
+):
+    """Test the residency ``None`` resolves to for caches the budget holds.
+
+    Given:
+        Workers that start by ``fork``, one rank, and a memory budget
+        of 1 TiB.
+    When:
+        The caches are built with a key, read back from their entry, or
+        built with no key, with no residency named.
+    Then:
+        Both caches should be held in memory and draw what mapped
+        caches draw; an entry they were read from should keep its
+        arrays, and a scratch directory they were grouped into should
+        be gone.
+    """
+
+    # Arrange
+    mocker.patch.object(multiprocessing, "get_start_method", return_value="fork")
+    mapped = residency_built(tmp_path / "mapped", tracks, "build", residency="mapped")
+
+    # Act
+    caches = residency_built(tmp_path, tracks, path, memory_budget=2**40)
+
+    # Assert
+    assert all(built.mapped_dir is None for built in caches)
+    for held, reference in zip(caches, mapped):
+        for index in range(2):
+            assert torch.equal(held.window(index, 0, 8), reference.window(index, 0, 8))
+    if path == "unkeyed":
+        assert list((tmp_path / "scratch").iterdir()) == []
+    else:
+        for kind in ("signal", "control"):
+            assert sorted(os.listdir(tmp_path / "entries" / "rkey" / kind)) == sorted(
+                name + ".npy" for name in ("offsets", "pos", "val", "chan")
+            )
+
+
+def test_window_cache_should_map_no_scratch_array_to_hold_caches_in_memory(
+    tmp_path, tracks, mocker
+):
+    """Test that deciding to hold caches in memory maps none of their scratch files.
+
+    Given:
+        Workers that start by ``fork``, one rank, a memory budget of
+        1 TiB, and no key.
+    When:
+        The caches are built.
+    Then:
+        No array should be memory-mapped, so each scratch file is freed
+        as it is loaded, and the scratch directory should be left
+        empty.
+    """
+
+    # Arrange
+    mocker.patch.object(multiprocessing, "get_start_method", return_value="fork")
+    loads = mocker.spy(numpy, "load")
+
+    # Act
+    caches = residency_built(tmp_path, tracks, "unkeyed", memory_budget=2**40)
+
+    # Assert
+    assert all(built.mapped_dir is None for built in caches)
+    assert [call for call in loads.call_args_list if call.kwargs.get("mmap_mode")] == []
+    assert list((tmp_path / "scratch").iterdir()) == []
+
+
+def test_window_cache_should_leave_no_scratch_when_holding_caches_in_memory_fails(
+    tmp_path, tracks, mocker
+):
+    """Test an unkeyed build held in memory whose load fails partway.
+
+    Given:
+        Workers that start by ``fork``, one rank, a memory budget of
+        1 TiB, no key, and the fifth array's load into memory refused
+        with `OSError`, so the control's load fails after the signal's.
+    When:
+        The caches are built.
+    Then:
+        It should raise the `OSError`, and leave the scratch directory
+        empty.
+    """
+
+    # Arrange
+    mocker.patch.object(multiprocessing, "get_start_method", return_value="fork")
+    load = numpy.load
+    calls = []
+
+    def refused(path, *args, **kwargs):
+        if kwargs.get("mmap_mode") is None:
+            calls.append(path)
+            if len(calls) == 5:
+                raise OSError("refused")
+        return load(path, *args, **kwargs)
+
+    mocker.patch.object(numpy, "load", side_effect=refused)
+
+    # Act & assert
+    with pytest.raises(OSError, match="refused"):
+        residency_built(tmp_path, tracks, "unkeyed", memory_budget=2**40)
+    assert list((tmp_path / "scratch").iterdir()) == []
+
+
+@pytest.mark.parametrize("over, held", [(0, True), (1, False)])
+def test_window_cache_should_hold_caches_up_to_exactly_half_the_memory_budget(
+    tmp_path, tracks, mocker, over, held
+):
+    """Test the edge of the share caches may take and still be held.
+
+    Given:
+        Workers that start by ``fork``, one rank, and a memory budget
+        of exactly twice the two caches' bytes, or one byte less.
+    When:
+        The caches are read back from their entry with no residency
+        named.
+    Then:
+        Caches of exactly half the budget should be held in memory, and
+        caches of more than half mapped.
+    """
+
+    # Arrange
+    mocker.patch.object(multiprocessing, "get_start_method", return_value="fork")
+    sized = residency_built(tmp_path, tracks, "build", residency="mapped")
+    nbytes = sum(built.nbytes() for built in sized)
+
+    # Act
+    caches = residency_built(tmp_path, tracks, "hit", memory_budget=2 * nbytes - over)
+
+    # Assert
+    assert all((built.mapped_dir is None) == held for built in caches)
+
+
+@pytest.mark.parametrize(
+    "method, world_size", [("fork", 2), ("spawn", 1), ("forkserver", 1)]
+)
+def test_window_cache_should_map_caches_the_budget_holds_where_memory_cannot_help(
+    tmp_path, tracks, mocker, method, world_size
+):
+    """Test the two cases ``None`` maps whatever the budget.
+
+    Given:
+        A memory budget of 1 TiB, and either two ranks under ``fork``
+        or one rank whose workers start by ``spawn`` or
+        ``forkserver``.
+    When:
+        The caches are built with no residency named.
+    Then:
+        Both should be mapped.
+    """
+
+    # Arrange
+    mocker.patch.object(multiprocessing, "get_start_method", return_value=method)
+
+    # Act
+    caches = residency_built(
+        tmp_path, tracks, "build", memory_budget=2**40, world_size=world_size
+    )
+
+    # Assert
+    assert all(built.mapped_dir is not None for built in caches)
+
+
+@pytest.mark.parametrize("path", ["build", "hit", "unkeyed"])
+@pytest.mark.parametrize(
+    "residency, memory_budget, world_size, held",
+    [("memory", 1, 1, True), ("memory", 2**40, 2, True), ("mapped", 2**40, 1, False)],
+)
+def test_window_cache_should_hold_caches_where_a_named_residency_says(
+    tmp_path, tracks, mocker, residency, memory_budget, world_size, held, path
+):
+    """Test that a named residency wins over the budget.
+
+    Given:
+        Workers that start by ``fork``, and the in-memory residency
+        named with a budget of one byte or for two ranks, or the mapped
+        one with a budget of 1 TiB.
+    When:
+        The caches are built with a key, read back from their entry, or
+        built with no key.
+    Then:
+        Both should be held where the residency named says.
+    """
+
+    # Arrange
+    mocker.patch.object(multiprocessing, "get_start_method", return_value="fork")
+
+    # Act
+    caches = residency_built(
+        tmp_path,
+        tracks,
+        path,
+        residency=residency,
+        memory_budget=memory_budget,
+        world_size=world_size,
+    )
+
+    # Assert
+    assert all((built.mapped_dir is None) == held for built in caches)
+
+
+@pytest.mark.parametrize(
+    "method, world_size, memory_budget, residency, line",
+    [
+        (
+            "fork",
+            1,
+            2**40,
+            None,
+            r"Holding in memory the window caches: [\d,]+ bytes is within 50% "
+            r"of the 1024\.00 GiB budget",
+        ),
+        (
+            "fork",
+            1,
+            1,
+            None,
+            r"Mapping the window caches: [\d,]+ bytes is over 50% of the 1 byte "
+            r"budget",
+        ),
+        ("fork", 3, 2**40, None, r"Mapping the window caches: 3 ranks train at once"),
+        ("spawn", 1, 2**40, None, r"Mapping the window caches: workers start by spawn"),
+        (
+            "fork",
+            1,
+            2**40,
+            "mapped",
+            r"Mapping the window caches: as residency asks",
+        ),
+    ],
+)
+@pytest.mark.parametrize("path", ["build", "hit"])
+def test_window_cache_should_report_where_it_holds_the_caches_when_verbose(
+    tmp_path,
+    tracks,
+    mocker,
+    capsys,
+    method,
+    world_size,
+    memory_budget,
+    residency,
+    line,
+    path,
+):
+    """Test the report of where the caches are held and why.
+
+    Given:
+        Caches the budget holds or cannot, under ``fork`` or
+        ``spawn``, for one rank or three, with or without a residency
+        named.
+    When:
+        They are built, or read back from their entry, with
+        ``verbose`` on.
+    Then:
+        It should print where they are held and the reason, on the
+        build and the hit alike.
+    """
+
+    # Arrange
+    mocker.patch.object(multiprocessing, "get_start_method", return_value=method)
+    given = dict(memory_budget=memory_budget, world_size=world_size, verbose=True)
+    if residency is not None:
+        given["residency"] = residency
+
+    # Act
+    residency_built(tmp_path, tracks, path, **given)
+
+    # Assert
+    assert re.search(line, capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("world_size, error", [(1.5, TypeError), (0, ValueError)])
+def test_window_cache_should_refuse_a_world_size_that_is_not_one_on_a_hit(
+    tmp_path, tracks, world_size, error
+):
+    """Test a refused rank count where the entry is already persisted.
+
+    Given:
+        An entry already persisted under a key.
+    When:
+        It is asked for with a ``world_size`` that is not an integer,
+        or is below one.
+    Then:
+        It should raise `TypeError` or `ValueError` naming
+        ``world_size``.
+    """
+
+    # Arrange
+    residency_built(tmp_path, tracks, "build")
+
+    # Act & assert
+    with pytest.raises(error, match="world_size"):
+        residency_built(tmp_path, tracks, "hit", world_size=world_size)
+
+
 @pytest.mark.parametrize("budget", [None, 1])
 def test_window_cache_should_write_the_pinned_entry_for_a_mix_of_every_channel_kind(
     mixed, tmp_path, budget
@@ -7757,7 +8543,7 @@ def test_window_cache_should_write_the_pinned_entry_for_a_mix_of_every_channel_k
         tracks,
         controls=tracks[::-1],
         cache_dir=str(tmp_path),
-        budget=budget,
+        memory_budget=budget,
     )
 
     # Assert
@@ -7776,8 +8562,8 @@ def test_window_cache_should_build_within_a_budget_when_nothing_is_persisted(
     """Test a build that persists nothing, within a small budget.
 
     Given:
-        No key, a budget of one byte, the mapped residency and a named
-        scratch directory.
+        No key, a memory budget of one byte, the mapped residency and a
+        named scratch directory.
     When:
         The cache is built with controls.
     Then:
@@ -7799,7 +8585,7 @@ def test_window_cache_should_build_within_a_budget_when_nothing_is_persisted(
         controls=tracks[::-1],
         residency="mapped",
         scratch_dir=str(scratch),
-        budget=1,
+        memory_budget=1,
     )
     _, _, keyed_signal, keyed_control, _ = cache.window_cache(
         "keyed",
@@ -7870,11 +8656,11 @@ def test_window_cache_should_report_how_it_split_a_build_within_a_budget_of_one_
     """Test the figures a build reports.
 
     Given:
-        A channel of each kind, no key, and a budget of one byte.
+        A channel of each kind, no key, and a memory budget of one byte.
     When:
         The cache is built with ``verbose`` on.
     Then:
-        It should report the budget of one byte, one bigWig channel read
+        It should report a grouping budget of one byte, one bigWig channel read
         at a time in one group, runs flushed at and blocks sized to one
         site, more than one of each, and spilled bytes.
     """
@@ -7891,7 +8677,7 @@ def test_window_cache_should_report_how_it_split_a_build_within_a_budget_of_one_
         residency="mapped",
         scratch_dir=str(tmp_path),
         verbose=True,
-        budget=1,
+        memory_budget=1,
     )
 
     # Assert
@@ -7990,7 +8776,8 @@ def test_window_cache_should_size_a_build_as_group_track_states_for_any_budget(
         33 bigWig channels, any budget up to 4 GiB, and a machine of any
         number of cores up to sixteen.
     When:
-        The cache is built with ``verbose`` on.
+        The cache is built with ``verbose`` on, within a memory budget
+        of twice that budget, so its grouping is sized to the budget.
     Then:
         The report should give as many channels read at once as half the
         budget holds of one read's buffers -- a chunk of
@@ -8017,7 +8804,7 @@ def test_window_cache_should_size_a_build_as_group_track_states_for_any_budget(
         residency="mapped",
         scratch_dir=str(tmp_path),
         verbose=True,
-        budget=budget,
+        memory_budget=2 * budget,
     )
 
     # Assert
@@ -8064,16 +8851,16 @@ def test_window_cache_should_leave_the_bigwig_reads_out_of_a_report_with_no_bigw
 
 
 @pytest.mark.parametrize("budget, error", [(2.5, TypeError), (0, ValueError)])
-def test_window_cache_should_refuse_a_budget_that_is_not_one_on_a_hit(
+def test_window_cache_should_refuse_a_memory_budget_that_is_not_one_on_a_hit(
     mixed, tmp_path, budget, error
 ):
-    """Test a refused budget where the entry is already persisted.
+    """Test a refused memory budget where the entry is already persisted.
 
     Given:
         An entry already persisted under a key.
     When:
-        It is asked for with a budget that is not an integer, or is
-        below one.
+        It is asked for with a memory budget that is not an integer, or
+        is below one.
     Then:
         It should raise `TypeError` or `ValueError` as it does on a
         build, though nothing would be grouped.
@@ -8087,13 +8874,13 @@ def test_window_cache_should_refuse_a_budget_that_is_not_one_on_a_hit(
     )
 
     # Act & assert
-    with pytest.raises(error, match="budget"):
+    with pytest.raises(error, match="memory_budget"):
         cache.window_cache(
             "hit",
             lambda: (peaks, negatives, None),
             tracks,
             cache_dir=str(tmp_path),
-            budget=budget,
+            memory_budget=budget,
         )
 
 
@@ -8163,13 +8950,13 @@ def test_window_cache_should_raise_before_staging_when_a_control_cannot_be_found
 
 
 @pytest.mark.parametrize("integer", [numpy.int16, numpy.int64, numpy.uint64])
-def test_window_cache_should_size_a_numpy_integer_budget_as_the_int_it_holds(
+def test_window_cache_should_size_a_numpy_integer_memory_budget_as_the_int_it_holds(
     mixed, tmp_path, capsys, integer
 ):
-    """Test a budget given as a numpy integer.
+    """Test a memory budget given as a numpy integer.
 
     Given:
-        A budget of 20,000 bytes as a ``numpy.int16``, ``numpy.int64`` or
+        A memory budget of 20,000 bytes as a ``numpy.int16``, ``numpy.int64`` or
         ``numpy.uint64``, and the same budget as a plain `int`.
     When:
         The cache is built mapped within each, with ``verbose`` on.
@@ -8189,7 +8976,7 @@ def test_window_cache_should_size_a_numpy_integer_budget_as_the_int_it_holds(
             residency="mapped",
             scratch_dir=str(tmp_path),
             verbose=True,
-            budget=budget,
+            memory_budget=budget,
         )[2]
         return built, capsys.readouterr().out
 

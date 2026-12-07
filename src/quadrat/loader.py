@@ -18,6 +18,7 @@ import torch
 from quadrat._engine import require_integer
 from quadrat.cache import (
     default_cache_dir,
+    resolve_memory_budget,
     resolve_residency,
     window_cache,
     window_cache_key,
@@ -198,6 +199,7 @@ def build_training_loader(
     max_fetch_bytes=MAX_FETCH_BYTES,
     scratch_dir=None,
     timeout=0,
+    memory_budget=None,
 ):
     """Build the loader that turns locus files and tracks into training batches.
 
@@ -332,13 +334,17 @@ def build_training_loader(
         ``world_size`` it is the global batch, summed over ranks, and
         not the batch this rank's loader yields, which holds
         ``batch_size // world_size``.
-    :param verbose: Whether to print how many loci were kept, or that
-        an entry was reused; how a build of the window cache split its
-        work, as `quadrat.cache.window_cache` takes ``verbose``; and the
-        progress of any pileup, as `quadrat.pileup_alignments` takes
-        ``verbose``.
-    :param cache_residency: Where the caches keep their arrays, as
-        `quadrat.cache.WindowSignalCache.build` takes ``residency``.
+    :param verbose: Whether to print the memory budget and where it came
+        from, as `quadrat.cache.resolve_memory_budget` prints it; how
+        many loci were kept, or that an entry was reused; where the
+        window caches are held and why, and how a build of them split
+        its work, as `quadrat.cache.window_cache` takes ``verbose``; and
+        the progress of any pileup, as `quadrat.pileup_alignments`
+        takes ``verbose``.
+    :param cache_residency: Where the caches keep their arrays,
+        ``"memory"`` or ``"mapped"``, or ``None`` to choose by the rule
+        `quadrat.cache.window_cache` states, which weighs the caches'
+        size against ``memory_budget``.
     :param cache_dir: The directory holding entries, ``None`` for
         `quadrat.cache.default_cache_dir`, or ``False`` to neither
         read nor write one. A build that persists nothing, whether for
@@ -374,6 +380,13 @@ def build_training_loader(
     :param timeout: How long to wait for a fetch from a worker, in
         seconds, as `torch.utils.data.DataLoader` takes it; ``0`` waits
         for as long as it takes.
+    :param memory_budget: The bytes this process may use, used as
+        given; or ``None`` for the node's budget divided among the ranks
+        on this node, both as `quadrat.cache.resolve_memory_budget`
+        resolves them. The window cache is built, totalled and held to
+        it, as `quadrat.cache.window_cache` takes it. A pileup the
+        loader runs is planned against the node's budget, as
+        `quadrat.pileup_alignments` states.
     :returns: A `RechunkedLoader` whose ``dataset`` is the
         `quadrat.dataset.LocusDataset`, whose ``sampler`` is the
         sampler it draws through, whose ``batch_size`` is the batch it
@@ -393,6 +406,9 @@ def build_training_loader(
         refuses by value of ``batch_size``, ``rank`` and ``world_size``, not
         sharding counting as rank ``0`` of a world of ``1``; for a
         ``cache_residency`` `quadrat.cache.resolve_residency` refuses;
+        if ``memory_budget`` is less than one; where ``memory_budget``
+        is ``None``, if ``QUADRAT_MEMORY_BUDGET`` holds a value
+        `quadrat.pileup_alignments` refuses;
         for a ``num_workers`` or ``timeout``
         `torch.utils.data.DataLoader` refuses; if a stranded
         `quadrat.managed.Alignments` shares its group with another
@@ -405,6 +421,10 @@ def build_training_loader(
         read or keyed, and the last three before anything is grouped or
         a window entry is persisted, though after every
         `quadrat.managed.Alignments` has been piled up into its entry.
+        A pileup also refuses a ``QUADRAT_MEMORY_BUDGET`` that
+        `quadrat.pileup_alignments` refuses where ``memory_budget`` is
+        given, raised as that function raises it, after the pileup's
+        entry is keyed.
     :raises TypeError: if ``signals`` or ``controls`` is anything but
         ``None``, a `list` or a `tuple`; if a locus set, an exclusion
         list or a track is held in memory while ``cache_dir`` is not
@@ -414,7 +434,8 @@ def build_training_loader(
         ``world_size``
         `quadrat.sampling.ShardedEpochSampler.validate_arguments`
         refuses by type; if ``in_window``, ``out_window``,
-        ``num_workers`` or ``max_fetch_bytes`` is not an integer as
+        ``num_workers``, ``max_fetch_bytes`` or ``memory_budget`` is
+        not an integer as
         `quadrat._engine.require_integer` takes one; if ``fetch_size``
         or ``random_state`` is given and is not one; if ``track_dir``
         is neither ``None`` nor a path; or for anything
@@ -511,6 +532,7 @@ def build_training_loader(
                 "a batch holds here, got {!r}".format(step, fetch_size)
             )
     resolve_residency(cache_residency)
+    memory_budget = resolve_memory_budget(memory_budget, world_size, verbose=verbose)
     # A loader over nothing, for the refusals `torch.utils.data.DataLoader`
     # makes of these two, so they come before the build and not after.
     torch.utils.data.DataLoader((), num_workers=num_workers, timeout=timeout)
@@ -542,7 +564,9 @@ def build_training_loader(
     def counted(windows):
         if min_counts is None and max_counts is None:
             return windows
-        totals = window_group_sums(windows, signal_tracks[:1], [1])[:, 0]
+        totals = window_group_sums(
+            windows, signal_tracks[:1], [1], memory_budget=memory_budget
+        )[:, 0]
         return windows.filter(within_counts(totals.numpy(), min_counts, max_counts))
 
     def kept_windows():
@@ -561,7 +585,9 @@ def build_training_loader(
         negative_windows = counted(negative_windows)
 
         outliers = outlier_mask(
-            window_group_sums(peak_windows, signal_tracks, signal_groups)
+            window_group_sums(
+                peak_windows, signal_tracks, signal_groups, memory_budget=memory_budget
+            )
         )
         peak_windows = peak_windows.filter(~outliers.numpy())
         # Refused here, ahead of the grouping and the commit, so a
@@ -619,6 +645,8 @@ def build_training_loader(
                 residency=cache_residency,
                 scratch_dir=scratch_dir,
                 verbose=verbose,
+                memory_budget=memory_budget,
+                world_size=world_size,
             )
         )
 

@@ -786,6 +786,107 @@ def test_plan_pileup_should_admit_fewer_workers_when_the_machine_has_more_cores(
     assert small_budget - large_budget == 240 * plan.PEAK_BYTES_PER_CORE
 
 
+@pytest.mark.parametrize(
+    "cgroup, slurm, ram_bytes, source, total",
+    [
+        (4 * 1024**3, None, 16 * 1024**3, "the allocation", 4 * 1024**3),
+        (
+            None,
+            {"SLURM_MEM_PER_NODE": "4096"},
+            16 * 1024**3,
+            "the allocation",
+            4 * 1024**3,
+        ),
+        (16 * 1024**3, None, 16 * 1024**3, "the host's memory", 16 * 1024**3),
+        (64 * 1024**3, None, 16 * 1024**3, "the host's memory", 16 * 1024**3),
+        (None, None, 16 * 1024**3, "the host's memory", 16 * 1024**3),
+        (None, None, None, None, None),
+    ],
+)
+def test_memory_budget_and_source_should_name_what_the_budget_was_read_from(
+    machine, cgroup, slurm, ram_bytes, source, total
+):
+    """Test the source named for a budget read from the machine.
+
+    Given:
+        A cgroup or SLURM allocation smaller than the host's memory, one
+        equal to it or larger, none, or a host whose memory cannot be
+        read, and no ``QUADRAT_MEMORY_BUDGET``.
+    When:
+        The source is read.
+    Then:
+        It should name the allocation only where it is the smaller,
+        the host's memory otherwise, and nothing where there is no
+        budget, beside the budget the smaller total leaves eight cores.
+    """
+
+    # Arrange
+    machine(8, ram_bytes, cgroup=cgroup, slurm=slurm)
+
+    # Act
+    found, named = plan.memory_budget_and_source()
+
+    # Assert
+    assert named == source
+    assert found == (None if total is None else budget(plan, total, 8))
+
+
+@pytest.mark.parametrize("cgroup", [2 * 1024**3, 64 * 1024**3])
+def test_memory_budget_and_source_should_answer_the_environment_in_place_of_the_allocation(
+    machine, monkeypatch, cgroup
+):
+    """Test a budget stated in ``QUADRAT_MEMORY_BUDGET``.
+
+    Given:
+        A cgroup allocation smaller or larger than 8 GiB, and
+        ``QUADRAT_MEMORY_BUDGET`` set to ``8G``.
+    When:
+        The budget and its source are read.
+    Then:
+        It should answer 8 GiB, with no headroom taken from it, from
+        the variable.
+    """
+
+    # Arrange
+    machine(8, 128 * 1024**3, cgroup=cgroup)
+    monkeypatch.setenv(plan.MEMORY_BUDGET_ENV, "8G")
+
+    # Act
+    stated, source = plan.memory_budget_and_source()
+
+    # Assert
+    assert stated == 8 * 1024**3
+    assert source == "QUADRAT_MEMORY_BUDGET"
+
+
+@pytest.mark.parametrize("value", ["", "  "])
+def test_memory_budget_and_source_should_read_the_machine_where_the_environment_is_empty(
+    machine, monkeypatch, value
+):
+    """Test an empty ``QUADRAT_MEMORY_BUDGET``.
+
+    Given:
+        A 16 GiB host of 8 cores, and ``QUADRAT_MEMORY_BUDGET`` set to
+        nothing or to spaces.
+    When:
+        The budget and its source are read.
+    Then:
+        It should answer what the host gives, from the host's memory,
+        as though the variable were unset.
+    """
+
+    # Arrange
+    machine(8, 16 * 1024**3)
+    monkeypatch.setenv(plan.MEMORY_BUDGET_ENV, value)
+
+    # Act
+    found, source = plan.memory_budget_and_source()
+
+    # Assert
+    assert found == budget(plan, 16 * 1024**3, 8)
+    assert source == "the host's memory"
+
+
 def test_memory_budget_should_keep_room_for_a_worker_when_the_cores_outweigh_it(
     machine,
 ):
@@ -815,6 +916,128 @@ def test_memory_budget_should_keep_room_for_a_worker_when_the_cores_outweigh_it(
 
     # Assert
     assert allowance > plan.PEAK_BYTES_PER_WORKER
+
+
+@settings(max_examples=50, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    figure=st.integers(1, 10**6),
+    unit=st.sampled_from(["", "k", "K", "m", "M", "g", "G", "t", "T"]),
+    padding=st.sampled_from(["", " ", "\t"]),
+)
+def test_memory_budget_should_read_the_environment_in_bytes_or_any_unit(
+    machine, monkeypatch, figure, unit, padding
+):
+    """Test the spellings ``QUADRAT_MEMORY_BUDGET`` takes.
+
+    Given:
+        Any whole figure up to a million, with no suffix or any of
+        ``K``, ``M``, ``G`` and ``T`` in either case, padded or not.
+    When:
+        It is set as ``QUADRAT_MEMORY_BUDGET`` and the budget is read.
+    Then:
+        It should answer the figure in bytes, times 1,024 per step of
+        the suffix.
+    """
+
+    # Arrange
+    machine(8, 16 * 1024**3)
+    monkeypatch.setenv(plan.MEMORY_BUDGET_ENV, padding + str(figure) + unit + padding)
+    steps = " KMGT".index(unit.upper()) if unit else 0
+
+    # Act
+    stated = plan.memory_budget()
+
+    # Assert
+    assert stated == figure * 1024**steps
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "abc",
+        "0",
+        "0G",
+        "-5",
+        "+5",
+        "1.5G",
+        "8X",
+        "G",
+        "8 G",
+        "1 024",
+        "\u00b2G",
+        "\u0663G",
+    ],
+)
+def test_memory_budget_should_raise_value_error_for_an_environment_it_cannot_read(
+    machine, monkeypatch, value
+):
+    """Test a ``QUADRAT_MEMORY_BUDGET`` that states no positive whole figure.
+
+    Given:
+        ``QUADRAT_MEMORY_BUDGET`` set to text, zero, a signed or
+        fractional figure, an unknown suffix, a suffix alone, space
+        inside the figure, or digits outside ASCII.
+    When:
+        The budget is read.
+    Then:
+        It should raise `ValueError` naming the variable, rather than
+        fall back to the machine.
+    """
+
+    # Arrange
+    machine(8, 16 * 1024**3)
+    monkeypatch.setenv(plan.MEMORY_BUDGET_ENV, value)
+
+    # Act & assert
+    with pytest.raises(ValueError, match="QUADRAT_MEMORY_BUDGET"):
+        plan.memory_budget()
+
+
+def test_plan_pileup_should_solve_against_the_budget_the_environment_states(
+    machine, monkeypatch
+):
+    """Test the plan when ``QUADRAT_MEMORY_BUDGET`` states the budget.
+
+    Given:
+        A 64 GiB host of 8 cores, and ``QUADRAT_MEMORY_BUDGET`` set to
+        6 GiB.
+    When:
+        Four pileups of 4 GiB each are planned with no budget passed.
+    Then:
+        It should answer the plan for a budget of 6 GiB passed outright.
+    """
+
+    # Arrange
+    machine(8, 64 * 1024**3)
+    monkeypatch.setenv(plan.MEMORY_BUDGET_ENV, "6G")
+
+    # Act
+    planned = plan.plan_pileup(4, 4 * 1024**3)
+
+    # Assert
+    assert planned == plan.plan_pileup(4, 4 * 1024**3, budget=6 * 1024**3)
+
+
+def test_plan_pileup_should_raise_value_error_for_a_budget_environment_it_cannot_read(
+    machine, monkeypatch
+):
+    """Test the plan when ``QUADRAT_MEMORY_BUDGET`` states no figure.
+
+    Given:
+        ``QUADRAT_MEMORY_BUDGET`` set to ``8GB``.
+    When:
+        Four pileups are planned with no budget passed.
+    Then:
+        It should raise `ValueError` naming the variable.
+    """
+
+    # Arrange
+    machine(8, 64 * 1024**3)
+    monkeypatch.setenv(plan.MEMORY_BUDGET_ENV, "8GB")
+
+    # Act & assert
+    with pytest.raises(ValueError, match="QUADRAT_MEMORY_BUDGET"):
+        plan.plan_pileup(4)
 
 
 def test_plan_pileup_should_split_the_genome_when_a_memory_cap_meets_many_cores(

@@ -48,6 +48,18 @@ from tests import (
 # Progress bars in a captured suite are noise that also slows it down.
 os.environ.setdefault("TQDM_DISABLE", "1")
 
+# The variables that state a budget or a rank count outright, cleared
+# so a developer's or a job's own setting never sizes a test's build or
+# residency; a test that wants one sets it. The allocation SLURM states
+# is cleared by the `machine` fixture, for the tests that pin one.
+for _name in (
+    "QUADRAT_MEMORY_BUDGET",
+    "LOCAL_WORLD_SIZE",
+    "SLURM_NTASKS_PER_NODE",
+    "SLURM_TASKS_PER_NODE",
+):
+    os.environ.pop(_name, None)
+
 # Fresh per session and never the user's own; see the module docstring.
 # The name has to be the one `quadrat.cache.default_cache_dir` reads,
 # spelled here as a literal because importing the package to ask would

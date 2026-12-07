@@ -158,6 +158,13 @@ def pileup_alignments(
         ``"span"`` and 0.8 GiB under a spliced one -- however much
         memory the machine has, and more again when one batch would
         project past what memory is free, and never more than eight.
+        The memory budget is read from the machine, or stated outright
+        by ``QUADRAT_MEMORY_BUDGET`` where it is set and not blank:
+        whole bytes, or a figure with one ``K``, ``M``, ``G`` or ``T``
+        suffix in either case, each 1,024 times the last, surrounding
+        whitespace aside. Either way it is the whole node's or
+        allocation's, shared by every process on it, not divided among
+        ranks.
         Eight is the solver's ceiling and not the parameter's: a count
         you pass is honoured as given, because how much of the genome
         to hold at once is a decision this surface exposes rather than
@@ -193,7 +200,10 @@ def pileup_alignments(
         ``"span"`` entry states. That last is raised when the
         first contig batch holding such a record has been grouped,
         before any table is committed; pass ``spliced=True`` to cover
-        such records with their skipped runs left out.
+        such records with their skipped runs left out. Also if
+        ``contig_groups`` is ``None`` and ``QUADRAT_MEMORY_BUDGET`` is
+        not blank and holds anything but the figure ``contig_groups``
+        describes.
     :raises FileNotFoundError: For a reference `quadrat.chrom_lengths`
         refuses as missing, before any alignment is read.
     :raises OSError: For a reference `quadrat.chrom_lengths` cannot

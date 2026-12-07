@@ -5,8 +5,9 @@ cache holds within a memory budget, `window_group_sums` for
 per-window totals over the same rows, the
 functions that key, write and read a persisted entry, `window_cache`
 that reads an entry or builds it, `joint_windows` that lays peaks and
-negatives out as one window set, `resolve_residency` that decides where
-a cache keeps its arrays, `default_cache_dir` and `make_scratch_dir`
+negatives out as one window set, `resolve_memory_budget` that resolves
+the bytes a process may use, `resolve_residency` that resolves where a
+cache whose size nothing weighs keeps its arrays, `default_cache_dir` and `make_scratch_dir`
 that decide where entries and scratch directories go, `hash_reference`
 and `file_stamp` that a key folds a reference and a file in with, and
 `require_windows`, `require_index`, `track_list` and `window_columns`,
@@ -26,6 +27,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -44,7 +46,7 @@ from quadrat._engine import (
     require_integer,
     transpile_intervals,
 )
-from quadrat.pileup.plan import memory_budget
+from quadrat.pileup.plan import memory_budget_and_source
 from quadrat.rules import as_exclusions, as_jitter
 from quadrat.stores import (
     BIGWIG_CHUNK_BYTES,
@@ -145,9 +147,9 @@ _NPY_HEADER_BYTES = 128
 #: written at.
 _SITE_DTYPES = (numpy.int64, numpy.int32, numpy.float32, numpy.int16)
 
-#: The most bigWig channels a grouping or a total reads at once. A
-#: grouping reads fewer where its budget or the cores this process may
-#: use hold fewer, as `_build_sizes` fits them; what each holds while it
+#: The most bigWig channels a grouping or a total reads at once. Either
+#: reads fewer where its budget or the cores this process may use hold
+#: fewer, as `_build_sizes` fits them; what each holds while it
 #: reads is in `group_track`'s docstring.
 _BIGWIG_CHANNELS_AT_ONCE = 8
 
@@ -166,17 +168,32 @@ _BIGWIG_CHANNELS_PER_GROUP = 32
 #: `group_track` itemises them.
 _BIGWIG_READ_BYTES = BIGWIG_CHUNK_BYTES * 5 // 4 + (64 << 20)
 
-#: The share of `quadrat.pileup.plan.memory_budget` a grouping holds
-#: when no budget is given. The rest is the process's own -- the window
-#: frames, torch, and whatever reads the cache afterwards. That budget
-#: has already set aside a pileup's cost per core, which a grouping
-#: does not run; it is left set aside, as headroom, rather
-#: than the allocation read a second way.
+#: The share of the memory budget a grouping holds, whether
+#: `window_cache` is given the budget or reads it. The rest is the
+#: process's own -- the window frames, torch, and whatever reads the
+#: cache afterwards. A budget read from the machine has already set
+#: aside a pileup's cost per core, which a grouping does not run, and
+#: that is left set aside as headroom rather than the allocation read a
+#: second way; a budget given or stated outright has none, and the
+#: other half is the process's whole margin.
 _BUILD_SHARE = 0.5
 
-#: The budget a grouping assumes, before `_BUILD_SHARE`, where
-#: `quadrat.pileup.plan.memory_budget` cannot read one.
+#: The memory budget `resolve_memory_budget` assumes where
+#: `quadrat.pileup.plan.memory_budget` answers none.
 _UNKNOWN_BUDGET_BYTES = 4 << 30
+
+#: The share of the memory budget a window cache may take and still be
+#: held in memory, where `window_cache` chooses its residency. The share
+#: `_BUILD_SHARE` gives a build, so a cache held in memory stays within
+#: what its build held.
+_RESIDENT_SHARE = _BUILD_SHARE
+
+#: The exit hook `_owned_scratch_dir` registered for each scratch
+#: directory this process owns, by path, so a directory removed early
+#: drops its hook rather than leaving it registered until exit. A live
+#: registry, not a constant: an entry for a cache left mapped lasts as
+#: long as its hook and its directory, until the process exits.
+_scratch_reaps = {}
 
 #: The most a site costs, in bytes, while a run or a block of them is
 #: put in order, as measured with `tracemalloc` over 4M sites: a run
@@ -332,6 +349,7 @@ class WindowSignalCache(ProcessLocalHandles):
             yet chosen one resolves as the platform's default method
             would. The choice is made on every call, so a start method
             set after this package was imported is the one that counts.
+            It weighs nothing else, the cache's size included.
         :param scratch_dir: Where a scratch directory is made, or
             ``None`` to read ``QUADRAT_SCRATCH_DIR`` and fall back to
             the platform's temporary directory -- which on many compute
@@ -475,9 +493,19 @@ class WindowSignalCache(ProcessLocalHandles):
         return cls(mapped_dir=directory, n_channels=int(n_channels), meta=meta)
 
     def nbytes(self):
-        """Return how many bytes the four arrays occupy."""
+        """Return how many bytes the four arrays occupy.
 
-        return int(sum(array.nbytes for array in self._arrays()))
+        Counted from ``meta`` where the cache carries it, so a mapped
+        cache is sized without mapping anything, and from the arrays
+        otherwise.
+
+        :raises ValueError: if ``meta`` carries no array counts, or
+            counts that are not counts, as `array_meta` records them.
+        """
+
+        if self.meta is None:
+            return int(sum(array.nbytes for array in self._arrays()))
+        return sum(width * length for _, width, length in _array_lengths(self.meta))
 
     def window(self, index, jitter, length, reverse_complement=False, perm=None):
         """Return the dense signal for window ``index`` at ``jitter``, every channel.
@@ -1192,9 +1220,9 @@ def read_window_cache(cache_dir, key, residency=None):
     :param cache_dir: The directory holding entries.
     :param key: The key, from `window_cache_key`.
     :param residency: As `WindowSignalCache.build` takes it. A hit
-        answers in the residency a cold build of the same arguments
-        would have chosen, so the two paths are indistinguishable
-        downstream.
+        answers in the residency `WindowSignalCache.build` would have
+        chosen for the same arguments, so the two paths are
+        indistinguishable downstream.
     :returns: ``(peak_windows, negative_windows, signal_cache,
         control_cache)``, the last ``None`` where the entry carries no
         controls; or ``None`` for a miss.
@@ -1337,7 +1365,8 @@ def window_cache(
     scratch_dir=None,
     *,
     verbose=False,
-    budget=None,
+    memory_budget=None,
+    world_size=None,
 ):
     """Return the entry ``key`` names, read where one is persisted and built where not.
 
@@ -1362,9 +1391,34 @@ def window_cache(
     spills inside the entry it stages, so ``cache_dir`` holds about 10
     bytes a site beside the entry while it builds.
 
-    ``residency`` and ``budget`` are checked on every call, a hit
-    included, so an argument that would be refused on a build is
-    refused whether or not the entry exists.
+    ``residency``, ``memory_budget`` and ``world_size`` are checked on
+    every call, a hit included, so an argument that would be refused
+    on a build is refused whether or not the entry exists.
+
+    **Where the caches are held.** Both caches are held where one rule
+    resolves ``residency``, on a hit and on a build alike. A named
+    residency is taken as given. ``None`` resolves as
+    `resolve_residency` resolves it, and where that is ``"memory"``,
+    then to ``"mapped"`` where ``world_size`` is above ``1``, so ranks on
+    a node map one copy of the entry rather than each holding one; to
+    ``"mapped"`` where the two caches together take more than
+    `_RESIDENT_SHARE` of ``memory_budget``, the share a build takes, so
+    a cache held in memory stays within what its build held; and to
+    ``"memory"`` otherwise, the faster to draw from. Under any start
+    method but ``fork``, ``None`` therefore maps even a small cache. The
+    ranks are counted by ``world_size``, not by the ranks on this node,
+    so a job of one rank per node maps too; ranks share one copy only
+    of a persisted entry, and where nothing persists each maps its own
+    scratch copy. A mapped cache that persists nothing keeps its
+    scratch directory until the process exits, as
+    `WindowSignalCache.from_arrays` states, so a process that builds
+    many should name a ``cache_dir``, or a ``scratch_dir`` on disk
+    rather than a tmpfs.
+
+    A cache held in memory costs one read of its files, on a hit and on
+    a build alike. A cache grouped into a scratch directory, where
+    nothing persists, has that directory removed once it is loaded into
+    memory, whether the load returns or raises.
 
     The signals are grouped over each window's ``bound_columns`` and
     the controls over its ``in_start`` and ``in_end``.
@@ -1390,30 +1444,40 @@ def window_cache(
     :param controls: The same for the controls, or ``None``.
     :param cache_dir: The directory holding entries, or ``None`` for
         `default_cache_dir`. Unused where ``key`` is ``None``.
-    :param residency: As `WindowSignalCache.build` takes it.
+    :param residency: ``"memory"``, ``"mapped"``, or ``None`` to choose
+        by the rule above.
     :param bound_columns: The window's start and end column names the
         signals are grouped over, as `group_track` takes them.
     :param scratch_dir: As `WindowSignalCache.build` takes it, for a
         build answered from a scratch directory.
-    :param verbose: Whether a build prints, for the signals and for the
-        controls, the budget its grouping was sized to and how it split
-        the work: the bigWig channels read at once and the groups they
-        were read in, the runs spilled, the sites a run is flushed at
-        and the bytes the runs took, and the blocks merged and the sites
-        a block is sized to. A run or a block may hold more than that,
-        as `group_track` states.
-    :param budget: The bytes each grouping of a build is sized to, as
-        `group_track` takes it.
+    :param verbose: Whether to print where the caches are held and why,
+        on a hit and on a build; and whether a build prints, for the
+        signals and for the controls, the budget its grouping was sized
+        to and how it split the work: the bigWig channels read at once
+        and the groups they were read in, the runs spilled, the sites a
+        run is flushed at and the bytes the runs took, and the blocks
+        merged and the sites a block is sized to. A run or a block may
+        hold more than that, as `group_track` states.
+    :param memory_budget: The bytes this process may use, as
+        `resolve_memory_budget` resolves it with ``world_size``. Each
+        grouping of a build is sized to `_BUILD_SHARE` of it, half, as
+        `group_track` sizes one to its ``budget``, and
+        ``residency=None`` weighs the caches against it.
+    :param world_size: How many ranks train at once, as
+        `quadrat.loader.build_training_loader` takes it, or ``None``
+        for one. Above ``1``, ``residency=None`` maps the caches.
     :returns: ``(peak_windows, negative_windows, signal_cache,
         control_cache, report)``: the fourth ``None`` without controls,
         and the fifth the ``report`` ``windows_factory`` returned, or
         ``None`` where an entry was read. Window ``i`` of either cache
         is row ``i`` of the `joint_windows` of the two frames.
     :raises TypeError: if ``windows_factory`` is not callable, or if
-        ``budget`` is not an integer as
+        ``memory_budget`` or ``world_size`` is not an integer as
         `quadrat._engine.require_integer` takes one.
     :raises ValueError: if ``residency`` is neither a member of
-        `RESIDENCIES` nor ``None``, or if ``budget`` is less than one.
+        `RESIDENCIES` nor ``None``, if ``memory_budget`` or
+        ``world_size`` is less than one, or where ``memory_budget`` is
+        ``None`` and `quadrat.pileup.plan.memory_budget` raises.
 
     .. rubric:: Implementation notes
 
@@ -1422,28 +1486,46 @@ def window_cache(
     raises `OSError` too: only a write to the entry is retried in a
     scratch directory, so a track fault costs one grouping, not two.
 
-    A ``"memory"`` build reads its arrays back from the entry it wrote,
-    once, because the grouping never held them: it wrote them through a
-    mapping, a block at a time, so the read is the one copy the cache
-    holds rather than a second one.
+    A ``"memory"`` cache is loaded from the files it was grouped into,
+    once, because the grouping never held its arrays: it wrote them
+    through a mapping, a block at a time, so the read is the one copy
+    the cache holds rather than a second one. That is also what lets
+    ``None`` wait for the size: a build is grouped to files whatever
+    it resolves to, and the caches are read and built mapped, which
+    loads nothing, and sized from their recorded counts, which maps
+    nothing, before the rule is applied.
+
+    The start method is weighed first because it decides what memory
+    costs at all: under any other, a cache held in memory is pickled
+    into every worker, as `resolve_residency` explains.
     """
 
-    # All three ahead of the read, which would otherwise answer a factory
-    # that is not one, an unknown residency and a budget that is not
-    # one on a hit, and refuse them only on a miss.
+    # All ahead of the read, which would otherwise answer a factory that
+    # is not one, an unknown residency, and a budget or a world_size that
+    # is not one on a hit, and refuse them only on a miss.
     if not callable(windows_factory):
         raise TypeError(
             "windows_factory is called for the window frames on a build, "
             "so it must be callable; got {}.".format(type(windows_factory).__name__)
         )
-    resolved = resolve_residency(residency)
-    budget = _checked_budget(budget)
+    # Checked here; every cache is read and built mapped, and loaded by
+    # `_held_where` where the residency resolves to memory.
+    resolve_residency(residency)
+    world_size = _checked_world_size(world_size)
+    memory_budget = resolve_memory_budget(memory_budget, world_size)
+    budget = _grouping_budget(memory_budget)
+
+    def held(signal, control, owned):
+        return _held_where(
+            signal, control, residency, memory_budget, world_size, owned, verbose
+        )
+
     if key is not None:
         if cache_dir is None:
             cache_dir = default_cache_dir()
-        entry = read_window_cache(cache_dir, key, residency=resolved)
+        entry = read_window_cache(cache_dir, key, residency="mapped")
         if entry is not None:
-            return entry + (None,)
+            return entry[:2] + held(*entry[2:], owned=False) + (None,)
 
     peak_windows, negative_windows, report = windows_factory()
     joint = joint_windows(peak_windows, negative_windows)
@@ -1476,26 +1558,24 @@ def window_cache(
 
         fills = [(kind, into(kind, frames, columns)) for kind, frames, columns in kinds]
         if _commit_entry(cache_dir, key, peak_windows, negative_windows, fills):
-            entry = read_window_cache(cache_dir, key, residency=resolved)
+            entry = read_window_cache(cache_dir, key, residency="mapped")
             if entry is not None:
                 if verbose:
                     _print_reports(reports)
-                return entry + (report,)
+                return entry[:2] + held(*entry[2:], owned=False) + (report,)
 
     caches = []
     for kind, frames, columns in kinds:
         cache, reports[kind] = _built_cache(
-            joint, frames, columns, resolved, scratch_dir, budget
+            joint, frames, columns, "mapped", scratch_dir, budget
         )
         caches.append(cache)
     if verbose:
         _print_reports(reports)
     return (
-        peak_windows,
-        negative_windows,
-        caches[0],
-        caches[1] if len(caches) > 1 else None,
-        report,
+        (peak_windows, negative_windows)
+        + held(caches[0], caches[1] if len(caches) > 1 else None, owned=True)
+        + (report,)
     )
 
 
@@ -1848,7 +1928,9 @@ def group_track(
         `quadrat._engine.require_integer` takes one.
     :raises ValueError: if there are more channels than ``int16`` can
         index, for a track `quadrat.stores.open_track` refuses or a
-        bigWig figwig cannot read, or if ``budget`` is less than one.
+        bigWig figwig cannot read, if ``budget`` is less than one, or,
+        where ``budget`` is ``None``, where
+        `quadrat.pileup.plan.memory_budget` raises.
     :raises FileNotFoundError: if a track path does not exist, or
         ``scratch_dir`` names a directory that does not, as
         `make_scratch_dir` states.
@@ -1952,14 +2034,19 @@ def group_track(
     tracks = _checked_tracks("group_track", "tracks", tracks)
     require_windows("group_track", windows)
     budget = _checked_budget(budget)
-    arrays, meta, _ = _grouped_in_memory(
-        windows, _open_frames(tracks), bound_columns, budget, scratch_dir
+    cache, _ = _built_cache(
+        windows, _open_frames(tracks), bound_columns, "memory", scratch_dir, budget
     )
-    return (*arrays, meta["n_channels"])
+    return (*cache._arrays(), cache.n_channels)
 
 
 def window_group_sums(
-    windows, tracks, channel_group_sizes, bound_columns=("sig_start", "sig_end")
+    windows,
+    tracks,
+    channel_group_sizes,
+    bound_columns=("sig_start", "sig_end"),
+    *,
+    memory_budget=None,
 ):
     """Return the total signal per window per channel group, without densifying.
 
@@ -1994,10 +2081,10 @@ def window_group_sums(
     Each window's totals are added in a fixed order whatever order the
     reads finish in, so they do not depend on the machine: its bigWig
     channels in channel order, then its other channels in channel
-    order. bigWig
-    channels are read up to `_BIGWIG_CHANNELS_AT_ONCE` at once and no
-    more than the cores this process may use, fitted to no budget, each
-    read holding the buffers `group_track` lists for one; their readers
+    order. bigWig channels are read as many at once as a build by
+    `window_cache` reads over the same tracks for the same resolved
+    budget, each read
+    holding the buffers `group_track` lists for one; their readers
     are made `_BIGWIG_CHANNELS_PER_GROUP` channels at a time, and a
     group's totals over every window are held until its every read is
     in.
@@ -2010,14 +2097,22 @@ def window_group_sums(
         group pools, in group order. Must sum to the channel count.
     :param bound_columns: The window's start and end column names, as
         `group_track` takes them.
+    :param memory_budget: The bytes this process may use, as
+        `resolve_memory_budget` resolves it for one rank; it decides
+        only how many bigWig channels are read at once, never the
+        totals, so a smaller budget reads fewer at once and takes
+        longer.
     :returns: A `torch.Tensor` of shape ``(len(windows),
         len(channel_group_sizes))`` and dtype ``float32``.
     :raises ValueError: if ``channel_group_sizes`` does not sum to
-        the channel count, or for a track `quadrat.stores.open_track`
-        refuses or a bigWig figwig cannot read.
+        the channel count, if ``memory_budget`` is less than one, where
+        it is ``None`` and `quadrat.pileup.plan.memory_budget` raises,
+        or for a track `quadrat.stores.open_track` refuses or a bigWig
+        figwig cannot read.
     :raises TypeError: if ``tracks`` is a single track or an unordered
-        collection of them, or if a track is of no shape a track can
-        take.
+        collection of them, if a track is of no shape a track can
+        take, or if ``memory_budget`` is not an integer as
+        `quadrat._engine.require_integer` takes one.
     :raises FileNotFoundError: if a track path does not exist.
     :raises OSError: for a track `quadrat.stores.open_track` cannot read.
 
@@ -2094,6 +2189,9 @@ def window_group_sums(
             )
         )
 
+    # Ahead of the empty answer, so a budget is refused whether or not
+    # there is a window to total.
+    budget = _grouping_budget(resolve_memory_budget(memory_budget))
     if n_windows == 0:
         return torch.from_numpy(totals.astype(numpy.float32))
 
@@ -2102,6 +2200,9 @@ def window_group_sums(
     # Resolved once per track, before any contig, so a directory is
     # verified complete, and verified once rather than once per contig.
     frames = _open_frames(tracks)
+    channels_at_once = _build_sizes(
+        budget, sum(1 for _, signal, _ in frames if signal == BIGWIG)
+    )[1]
 
     # The bigWig channels first, group by group, and then the tables, in
     # the order the docstring states; within a group, every read is in
@@ -2115,7 +2216,7 @@ def window_group_sums(
                 for channel, reader in group
             ]
             del group
-            with _bigwig_channel_reads(items, _BIGWIG_CHANNELS_AT_ONCE) as read:
+            with _bigwig_channel_reads(items, channels_at_once) as read:
                 del items
                 held = dict(
                     read(
@@ -2147,14 +2248,71 @@ def window_group_sums(
     return torch.from_numpy(totals.astype(numpy.float32))
 
 
+def resolve_memory_budget(memory_budget=None, world_size=None, *, verbose=False):
+    """Return the bytes this process may use, as `window_cache` takes them.
+
+    An explicit ``memory_budget`` is this process's own and is answered
+    as given. ``None`` takes what `quadrat.pileup.plan.memory_budget`
+    answers, which states how it reads ``QUADRAT_MEMORY_BUDGET`` and
+    the machine, or 4 GiB where it answers nothing. That figure is the node's, every process
+    of a job sharing it, so where ``world_size`` is above ``1`` it is
+    divided among the ranks on this node: ``LOCAL_WORLD_SIZE`` as
+    ``torchrun`` sets it, then ``SLURM_NTASKS_PER_NODE``, then the largest
+    count of ``SLURM_TASKS_PER_NODE``, and otherwise ``world_size``
+    itself, as though every rank were on this node; never more than
+    ``world_size``. That fallback cannot over-commit the node; the
+    variables are trusted as stating this node's ranks, so ranks a
+    launcher starts inside one SLURM task should be told their count
+    through ``LOCAL_WORLD_SIZE``. Where the budget is divided, the
+    verbose line names the variable the count came from, or says it was
+    assumed.
+
+    :param memory_budget: A positive integer of bytes, or ``None``.
+    :param world_size: How many ranks train at once, or ``None`` for
+        one.
+    :param verbose: Whether to print the budget and where it came from.
+    :returns: The budget, as an `int`.
+    :raises TypeError: if ``memory_budget`` or ``world_size`` is not an
+        integer as `quadrat._engine.require_integer` takes one.
+    :raises ValueError: if either is less than one, or where
+        ``memory_budget`` is ``None`` and
+        `quadrat.pileup.plan.memory_budget` raises.
+    """
+
+    memory_budget = _checked_budget(
+        memory_budget, "memory_budget", "this process may use"
+    )
+    world_size = _checked_world_size(world_size)
+    if memory_budget is not None:
+        source = "as memory_budget gives it"
+    else:
+        memory_budget, found = memory_budget_and_source()
+        if memory_budget is None:
+            memory_budget, source = _UNKNOWN_BUDGET_BYTES, "assumed, none being read"
+        else:
+            source = "from " + found
+        ranks, counted_by = _ranks_per_node(world_size)
+        if ranks > 1:
+            memory_budget = max(1, memory_budget // ranks)
+            source += ", divided among {} ranks on this node ({})".format(
+                ranks, counted_by
+            )
+    if verbose:
+        print("\nMemory budget: {}, {}".format(_bytes_text(memory_budget), source))
+    return memory_budget
+
+
 def resolve_residency(residency=None):
     """Return where a cache keeps its arrays, resolving ``None`` from the start method.
 
-    `WindowSignalCache.build` states, under ``residency``, the rule
-    ``None`` resolves by.
+    A member of `RESIDENCIES` is answered as given. ``None`` resolves to
+    ``"memory"`` under ``fork`` and to ``"mapped"`` under any other
+    start method, as the notes explain. It weighs neither the cache's
+    size nor the ranks, which `window_cache` weighs after it, as it
+    states.
 
-    :param residency: A member of `RESIDENCIES`, or ``None`` to
-        resolve from the start method.
+    :param residency: A member of `RESIDENCIES`, or ``None`` to resolve
+        from the start method.
     :returns: A member of `RESIDENCIES`.
     :raises ValueError: if ``residency`` is neither and not ``None``.
 
@@ -2198,10 +2356,7 @@ def resolve_residency(residency=None):
     """
 
     if residency is None:
-        method = multiprocessing.get_start_method(allow_none=True)
-        if method is None:
-            method = multiprocessing.get_all_start_methods()[0]
-        return "memory" if method == "fork" else "mapped"
+        return "memory" if _start_method() == "fork" else "mapped"
     if residency not in RESIDENCIES:
         raise ValueError(
             "residency must be one of {} or None, got {!r}.".format(
@@ -2246,10 +2401,11 @@ def _owned_scratch_dir(scratch_dir):
     root = make_scratch_dir("quadrat-cache-", scratch_dir)
     reap = functools.partial(_reap_scratch, root, os.getpid())
     atexit.register(reap)
+    _scratch_reaps[root] = reap
     try:
         yield root
     except BaseException:
-        atexit.unregister(reap)
+        _unregistered(root)
         shutil.rmtree(root, ignore_errors=True)
         raise
 
@@ -2257,49 +2413,20 @@ def _owned_scratch_dir(scratch_dir):
 def _built_cache(windows, frames, bound_columns, residency, scratch_dir, budget):
     """Group opened ``frames`` into a cache held where the resolved ``residency`` says, with its report.
 
-    ``residency`` is a member of `RESIDENCIES`, already resolved. ``"mapped"`` groups
-    straight into a scratch directory `_owned_scratch_dir` makes, so the
-    arrays are never held; ``"memory"`` groups as `group_track` does and
-    holds what it loads, through `WindowSignalCache.from_arrays`.
-    Answers ``(cache, report)``, the report a `_GroupingReport`.
+    ``residency`` is a member of `RESIDENCIES`, already resolved. Either
+    groups straight into a scratch directory `_owned_scratch_dir` makes,
+    so the arrays are never held while they are grouped; ``"memory"``
+    then loads them as `_loaded` loads a scratch cache, removing the
+    directory. Answers ``(cache, report)``, the report a
+    `_GroupingReport`.
     """
 
-    if residency == "memory":
-        arrays, meta, report = _grouped_in_memory(
-            windows, frames, bound_columns, budget, scratch_dir
-        )
-        cache = WindowSignalCache.from_arrays(
-            (*arrays, meta["n_channels"]), residency="memory"
-        )
-        return cache, report
     with _unwrapped_writes(), _owned_scratch_dir(scratch_dir) as root:
         meta, report = _group_into(root, windows, frames, bound_columns, budget)
     cache = WindowSignalCache(mapped_dir=root, n_channels=meta["n_channels"], meta=meta)
+    if residency == "memory":
+        cache = _loaded(cache, owned=True)
     return cache, report
-
-
-def _grouped_in_memory(windows, frames, bound_columns, budget, scratch_dir):
-    """Group opened ``frames`` into a scratch directory, and answer the arrays loaded.
-
-    Answers ``(arrays, meta, report)``: the four arrays, the counts as
-    `array_meta` returns them, and the `_GroupingReport`. Each array is
-    unlinked as soon as it is loaded, so a scratch directory on a tmpfs
-    holds an array twice only while that one is read, and the directory
-    is removed before this returns, whether it returns or raises.
-    """
-
-    root = make_scratch_dir("quadrat-group-", scratch_dir)
-    try:
-        with _unwrapped_writes():
-            meta, report = _group_into(root, windows, frames, bound_columns, budget)
-        arrays = []
-        for name in _ARRAY_NAMES:
-            path = os.path.join(root, name + ".npy")
-            arrays.append(numpy.load(path))
-            os.remove(path)
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
-    return arrays, meta, report
 
 
 def _checked_tracks(caller, label, tracks):
@@ -2322,18 +2449,204 @@ def _checked_tracks(caller, label, tracks):
     return tracks
 
 
-def _checked_budget(budget):
-    """Answer ``budget`` as a plain `int`, or ``None``, refusing what `group_track` refuses."""
+def _checked_budget(budget, name="budget", what="a grouping is sized to"):
+    """Answer ``budget`` as a plain `int`, or ``None``, refusing what `group_track` refuses.
+
+    ``name`` and ``what`` are the parameter's name and what its bytes
+    are, for the refusal.
+    """
 
     if budget is None:
         return None
-    budget = require_integer("budget", budget)
+    budget = require_integer(name, budget)
     if budget < 1:
         raise ValueError(
-            "budget is the bytes a grouping is sized to and must be at "
-            "least 1, got {}.".format(budget)
+            "{} is the bytes {} and must be at least 1, got {}.".format(
+                name, what, budget
+            )
         )
     return budget
+
+
+def _checked_world_size(world_size):
+    """Answer ``world_size`` as a plain `int`, ``None`` as ``1``, refusing one below that."""
+
+    if world_size is None:
+        return 1
+    world_size = require_integer("world_size", world_size)
+    if world_size < 1:
+        raise ValueError(
+            "world_size is how many ranks train at once and must be at least "
+            "1, got {}.".format(world_size)
+        )
+    return world_size
+
+
+def _ranks_per_node(world_size):
+    """Return ``(ranks, counted_by)`` for the ranks sharing this node, as `resolve_memory_budget` reads them.
+
+    ``counted_by`` says, in words for the verbose line, where the count
+    came from.
+    """
+
+    if world_size <= 1:
+        return 1, None
+    for name in ("LOCAL_WORLD_SIZE", "SLURM_NTASKS_PER_NODE"):
+        count = os.environ.get(name, "").strip()
+        if count.isascii() and count.isdigit() and int(count) >= 1:
+            return min(world_size, int(count)), "from " + name
+    # One count per node, in node order and with repeats, e.g., `1,2(x3)`,
+    # and this node's is not marked: the largest can over-divide a node
+    # but never over-commit one.
+    counts = re.findall(
+        r"([0-9]+)(?:\(x[0-9]+\))?(?:,|$)", os.environ.get("SLURM_TASKS_PER_NODE", "")
+    )
+    if counts and max(int(count) for count in counts) >= 1:
+        return min(world_size, max(int(count) for count in counts)), (
+            "from SLURM_TASKS_PER_NODE"
+        )
+    return world_size, "assumed from world_size"
+
+
+def _grouping_budget(memory_budget):
+    """Return the bytes a grouping is sized to out of ``memory_budget``, `_BUILD_SHARE` of it."""
+
+    return max(1, int(memory_budget * _BUILD_SHARE))
+
+
+def _start_method():
+    """Return how workers will start, without choosing it; see `resolve_residency`."""
+
+    method = multiprocessing.get_start_method(allow_none=True)
+    if method is None:
+        method = multiprocessing.get_all_start_methods()[0]
+    return method
+
+
+def _residency_and_reason(residency, nbytes, memory_budget, world_size):
+    """Return ``(residency, reason)`` for caches of ``nbytes``, by the rule `window_cache` states.
+
+    `resolve_residency` first, which answers a named residency and maps
+    under any start method but ``fork``; then ``world_size`` and the
+    share of ``memory_budget``. The reason completes a sentence after a
+    colon, for the verbose line.
+    """
+
+    resolved = resolve_residency(residency)
+    if residency is not None:
+        return resolved, "as residency asks"
+    if resolved == "mapped":
+        return resolved, "workers start by {}".format(_start_method())
+    if world_size > 1:
+        return "mapped", "{} ranks train at once".format(world_size)
+    over = nbytes > memory_budget * _RESIDENT_SHARE
+    return ("mapped" if over else "memory"), "{} is {} {:.0%} of the {} budget".format(
+        _bytes_text(nbytes),
+        "over" if over else "within",
+        _RESIDENT_SHARE,
+        _bytes_text(memory_budget),
+    )
+
+
+def _held_where(signal, control, residency, memory_budget, world_size, owned, verbose):
+    """Return ``(signal, control)`` held where `_residency_and_reason` resolves for them, by the rule `window_cache` states.
+
+    Both arrive mapped and leave loaded where the rule says
+    ``"memory"``, sized by `WindowSignalCache.nbytes` from their
+    ``meta``, so deciding maps nothing.
+    ``owned`` says whether their directories are scratch this process
+    made, removed once loaded, rather than an entry's, which never is.
+    """
+
+    nbytes = sum(cache.nbytes() for cache in (signal, control) if cache is not None)
+    chosen, reason = _residency_and_reason(residency, nbytes, memory_budget, world_size)
+    if chosen == "memory":
+        signal, control = (
+            None if cache is None else _loaded(cache, owned)
+            for cache in (signal, control)
+        )
+    if verbose:
+        print(
+            "\n{} the window caches: {}".format(
+                "Holding in memory" if chosen == "memory" else "Mapping", reason
+            )
+        )
+    return signal, control
+
+
+def _loaded(cache, owned):
+    """Return a mapped ``cache`` loaded into memory, removing its directory where ``owned``.
+
+    An owned directory is removed whether the load returns or raises.
+    ``cache`` must hold no mapping of its own, or an unlinked file would
+    stay resident while it lived: a cache fresh from
+    `WindowSignalCache.adopt` or `_built_cache` holds none, and sizing
+    it by `WindowSignalCache.nbytes` from its ``meta`` keeps it so.
+    """
+
+    try:
+        arrays = _loaded_arrays(cache.mapped_dir, unlink=owned)
+    finally:
+        # Whether the load returns or raises: a failed load on a tmpfs
+        # is the worst moment to hold the rest of a cache until exit.
+        if owned:
+            shutil.rmtree(cache.mapped_dir, ignore_errors=True)
+            _unregistered(cache.mapped_dir)
+    return WindowSignalCache(*arrays, n_channels=cache.n_channels, meta=cache.meta)
+
+
+def _loaded_arrays(directory, unlink):
+    """Load the four arrays in ``directory`` into memory, unlinking each as it is loaded where ``unlink``.
+
+    So a scratch directory on a tmpfs holds an array twice only while
+    that one is read.
+    """
+
+    arrays = []
+    for name in _ARRAY_NAMES:
+        path = os.path.join(directory, name + ".npy")
+        arrays.append(numpy.load(path))
+        if unlink:
+            os.remove(path)
+    return arrays
+
+
+def _array_lengths(meta):
+    """Yield ``(name, width, length)`` for each array, the length fixed by the counts ``meta`` records.
+
+    :raises ValueError: if the counts are absent or are not counts.
+    """
+
+    if not isinstance(meta, dict):
+        raise ValueError(
+            "an entry records no array counts to verify against, got {!r}.".format(meta)
+        )
+    try:
+        windows, sites = int(meta["n_windows"]), int(meta["n_sites"])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError(
+            "an entry's array counts are not counts: {!r}.".format(meta)
+        ) from None
+    for name, width, per_window in _ARRAY_WIDTHS:
+        yield name, width, windows + 1 if per_window else sites
+
+
+def _unregistered(root):
+    """Drop the exit hook `_owned_scratch_dir` registered for ``root``, if it holds one."""
+
+    reap = _scratch_reaps.pop(root, None)
+    if reap is not None:
+        atexit.unregister(reap)
+
+
+def _bytes_text(count):
+    """Return ``count`` bytes in GiB, or in MiB or bytes where smaller than one of those."""
+
+    if count >= 2**30:
+        return "{:.2f} GiB".format(count / 2**30)
+    if count >= 2**20:
+        return "{:.1f} MiB".format(count / 2**20)
+    return "{:,} byte{}".format(count, "" if count == 1 else "s")
 
 
 def _open_frames(tracks):
@@ -2483,20 +2796,15 @@ def _commit_entry(cache_dir, key, peak_windows, negative_windows, fills):
 def _print_reports(reports):
     """Print how each grouping of a build was split, as `window_cache` reports it.
 
-    The budget is printed in GiB, or in MiB or bytes where it is smaller
-    than one of those, so a small budget does not print as zero.
+    The budget is printed as `_bytes_text` prints it, so a small budget
+    does not print as zero.
     """
 
     def counted(count, noun):
         return "{:,} {}{}".format(count, noun, "" if count == 1 else "s")
 
     for kind, report in reports.items():
-        if report.budget >= 2**30:
-            budget = "{:.2f} GiB".format(report.budget / 2**30)
-        elif report.budget >= 2**20:
-            budget = "{:.1f} MiB".format(report.budget / 2**20)
-        else:
-            budget = counted(report.budget, "byte")
+        budget = _bytes_text(report.budget)
         bigwigs = ""
         if report.channels_at_once:
             bigwigs = "bigWig channels read {} at a time in {}, ".format(
@@ -2733,8 +3041,7 @@ def _build_sizes(budget, n_bigwigs):
     """
 
     if budget is None:
-        found = memory_budget()
-        budget = int((_UNKNOWN_BUDGET_BYTES if found is None else found) * _BUILD_SHARE)
+        budget = _grouping_budget(resolve_memory_budget())
     channels_at_once = 0
     if n_bigwigs:
         channels_at_once = max(
@@ -3153,19 +3460,8 @@ def _refuse_wrong_sizes(directory, meta):
     :raises OSError: if an array is missing.
     """
 
-    if not isinstance(meta, dict):
-        raise ValueError(
-            "an entry records no array counts to verify against, got {!r}.".format(meta)
-        )
-    try:
-        windows, sites = int(meta["n_windows"]), int(meta["n_sites"])
-    except (KeyError, TypeError, ValueError):
-        raise ValueError(
-            "an entry's array counts are not counts: {!r}.".format(meta)
-        ) from None
-
-    for name, width, per_window in _ARRAY_WIDTHS:
-        expected = _NPY_HEADER_BYTES + width * (windows + 1 if per_window else sites)
+    for name, width, length in _array_lengths(meta):
+        expected = _NPY_HEADER_BYTES + width * length
         size = os.stat(os.path.join(directory, name + ".npy")).st_size
         if size != expected:
             raise ValueError(
@@ -3186,8 +3482,8 @@ def _adopted(root, kind, manifest, residency=None):
         subdirectory and the record's fields for it.
     :param manifest: The entry's record, as `read_manifest` returns it.
     :param residency: As `WindowSignalCache.build` takes it, and
-        resolved the same way, so a hit is held where a cold build of
-        the same arguments would hold it.
+        resolved the same way, so a hit is held where
+        `WindowSignalCache.build` would hold it for the same arguments.
     :raises ValueError: if the record's channel count for ``kind`` is
         absent or is not a count, if the record carries no array
         counts, or if an array's size disagrees with them.
@@ -3233,16 +3529,8 @@ def _adopted(root, kind, manifest, residency=None):
         # Only the size half is wanted here: a header numpy refuses
         # raises out of the `numpy.load` below by itself.
         _refuse_wrong_sizes(directory, meta)
-        loaded = [
-            numpy.load(os.path.join(directory, name + ".npy")) for name in _ARRAY_NAMES
-        ]
         return WindowSignalCache(
-            offsets=loaded[0],
-            pos=loaded[1],
-            val=loaded[2],
-            chan=loaded[3],
-            n_channels=count,
-            meta=meta,
+            *_loaded_arrays(directory, unlink=False), n_channels=count, meta=meta
         )
 
     return WindowSignalCache.adopt(directory, count, meta=meta)
