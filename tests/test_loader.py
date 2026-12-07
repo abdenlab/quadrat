@@ -29,6 +29,7 @@ fundamental failure.
 import copy
 import hashlib
 import math
+import multiprocessing
 import os
 import shutil
 import sys
@@ -57,6 +58,7 @@ from quadrat import (
     sampling,
     stores,
 )
+from quadrat.pileup import plan
 from quadrat.rules import Exclusion, Jitter
 from tests import (
     CONFIG_IDS,
@@ -2909,6 +2911,146 @@ def test_build_training_loader_should_report_how_it_grouped_a_cold_build_when_ve
     # Assert
     assert "Grouped the signal channels to a budget of" in cold
     assert "Grouped" not in hit
+
+
+def test_build_training_loader_should_size_its_build_to_a_memory_budget_given(
+    corpus, tmp_path, capsys
+):
+    """Test a memory budget given to the loader.
+
+    Given:
+        Loader arguments with ``verbose`` on, an empty cache directory,
+        and a memory budget of 1 GiB.
+    When:
+        The loader is built.
+    Then:
+        It should print the budget as given, and group its signal
+        channels to half of it.
+    """
+
+    # Act
+    loader.build_training_loader(
+        **arguments(corpus, verbose=True, cache_dir=str(tmp_path), memory_budget=2**30)
+    )
+    printed = capsys.readouterr().out
+
+    # Assert
+    assert "Memory budget: 1.00 GiB, as memory_budget gives it" in printed
+    assert "Grouped the signal channels to a budget of 512.0 MiB" in printed
+
+
+@pytest.mark.parametrize(
+    "variables, counted_by",
+    [
+        ({"LOCAL_WORLD_SIZE": "2"}, "from LOCAL_WORLD_SIZE"),
+        ({"SLURM_NTASKS_PER_NODE": "2"}, "from SLURM_NTASKS_PER_NODE"),
+        ({}, "assumed from world_size"),
+    ],
+)
+def test_build_training_loader_should_divide_the_node_budget_among_its_ranks(
+    corpus, tmp_path, capsys, machine, mocker, monkeypatch, variables, counted_by
+):
+    """Test the budget and residency of one of two ranks given no budget.
+
+    Given:
+        An 8 GiB allocation, workers that start by ``fork``, rank 0 of
+        two, no memory budget, and the ranks on this node stated by
+        ``LOCAL_WORLD_SIZE``, by ``SLURM_NTASKS_PER_NODE``, or by
+        neither.
+    When:
+        The loader is built with ``verbose`` on.
+    Then:
+        It should print the node's budget divided between the two
+        ranks and where that count came from, group its signal channels
+        to half of that, and map the caches because two ranks train at
+        once.
+    """
+
+    # Arrange
+    machine(8, 64 * 2**30, cgroup=8 * 2**30)
+    mocker.patch.object(multiprocessing, "get_start_method", return_value="fork")
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    share = plan.memory_budget() // 2
+
+    # Act
+    built = loader.build_training_loader(
+        **arguments(corpus, verbose=True, cache_dir=str(tmp_path), rank=0, world_size=2)
+    )
+    printed = capsys.readouterr().out
+
+    # Assert
+    assert (
+        "Memory budget: {:.2f} GiB, from the allocation, divided among 2 ranks "
+        "on this node ({})".format(share / 2**30, counted_by)
+    ) in printed
+    assert (
+        "Grouped the signal channels to a budget of {:.2f} GiB".format(
+            share // 2 / 2**30
+        )
+    ) in printed
+    assert "Mapping the window caches: 2 ranks train at once" in printed
+    assert built.dataset.signal_cache.mapped_dir is not None
+
+
+def test_build_training_loader_should_keep_a_memory_budget_given_undivided_among_ranks(
+    corpus, tmp_path, capsys, monkeypatch
+):
+    """Test a budget given to one of two ranks on a node.
+
+    Given:
+        Rank 0 of two, both on this node by ``LOCAL_WORLD_SIZE``, and a
+        memory budget of 1 GiB.
+    When:
+        The loader is built with ``verbose`` on.
+    Then:
+        It should print the budget undivided, it being this rank's own,
+        and group to half of it.
+    """
+
+    # Arrange
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
+
+    # Act
+    loader.build_training_loader(
+        **arguments(
+            corpus,
+            verbose=True,
+            cache_dir=str(tmp_path),
+            rank=0,
+            world_size=2,
+            memory_budget=2**30,
+        )
+    )
+    printed = capsys.readouterr().out
+
+    # Assert
+    assert "Memory budget: 1.00 GiB, as memory_budget gives it" in printed
+    assert "Grouped the signal channels to a budget of 512.0 MiB" in printed
+
+
+@pytest.mark.parametrize("memory_budget, error", [(2.5, TypeError), (0, ValueError)])
+def test_build_training_loader_should_refuse_a_memory_budget_before_building(
+    corpus, tmp_path, memory_budget, error
+):
+    """Test the refusal of a memory budget that is not one.
+
+    Given:
+        A memory budget that is not an integer, or is below one, and an
+        empty cache directory.
+    When:
+        The loader is built.
+    Then:
+        It should raise `TypeError` or `ValueError` naming
+        ``memory_budget``, and persist nothing.
+    """
+
+    # Act & assert
+    with pytest.raises(error, match="memory_budget"):
+        loader.build_training_loader(
+            **arguments(corpus, cache_dir=str(tmp_path), memory_budget=memory_budget)
+        )
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_build_training_loader_should_print_nothing_when_not_verbose(corpus, capsys):
