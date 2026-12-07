@@ -148,7 +148,8 @@ def pileup_many(
         warning when no batch count in range brings a job inside the
         memory budget, since the count is honoured either way. Ignored
         by the ``serial`` runner, which runs one at a time by
-        definition.
+        definition. The memory budget is read as
+        `quadrat.pileup_alignments` reads it under ``contig_groups``.
     :param target_partitions: Passed to each pileup, overriding what it
         would choose. ``None`` uses `default_partitions` for a
         concurrent runner and leaves the serial one at its
@@ -161,7 +162,11 @@ def pileup_many(
         ``None``, if a job names no alignments, or if two jobs write
         one table, whether under one ``name`` or under two whose
         channels collide, e.g., a stranded ``"a"`` and an unstranded
-        ``"a.+"``.
+        ``"a.+"``; or, where the budget is read, which every backend
+        but ``serial`` does, if ``QUADRAT_MEMORY_BUDGET`` holds a value
+        `quadrat.pileup_alignments` refuses. Under ``serial`` each job
+        that names no ``contig_groups`` refuses it as that function
+        states.
     :raises TypeError: before any job runs, if a job is not a
         `collections.abc.Mapping`, names a key `pileup_alignments` does
         not take, has a ``name`` that is not a path, or has an
@@ -226,8 +231,8 @@ def pileup_many(
     if bytes_per_job:
         weighted = sum(size * job_weight for size, job_weight in zip(sizes, weights))
         weight = weighted / sum(sizes)
-    # Read once for the same reason. `memory_budget` opens two cgroup
-    # paths, reads the SLURM environment, calls `sysconf` twice and
+    # Read once for the same reason. Where it reads the machine,
+    # `memory_budget` opens two cgroup paths, reads the SLURM environment, calls `sysconf` twice and
     # queries the affinity mask, none of which can change during the
     # planning below.
     budget = memory_budget()

@@ -17,11 +17,11 @@ Verified over 25 configurations -- 4 to 60 workers, 32 to 256 cores,
 worst 1.06x and mean 1.29x. Outside that region this is extrapolation.
 
 This module is a leaf of the subpackage. Nothing here imports the
-engine, the SQL or the runner, which is what lets its three dependents
--- the runner, the single-channel pileup and the subpackage's own
-re-export surface -- depend on it without a cycle; its one import from
-the package is `quadrat._engine.n_cpus`. The alignment reader is not
-among its dependents and never was: it imports only `quadrat._engine`.
+engine, the SQL or the runner, which is what lets the modules that read
+it, inside the subpackage and out, depend on it without a cycle; its
+one import from the package is `quadrat._engine.n_cpus`. The alignment
+reader is not among them and never was: it imports only
+`quadrat._engine`.
 
 PROVENANCE. Every fitted constant below cites a measurement, and the
 measurements were taken in cherimoya -- https://github.com/conradbzura/cherimoya
@@ -52,6 +52,7 @@ __all__ = [
     "CONTIG_GROUP_GAIN",
     "MAX_CONTIG_GROUPS",
     "MAX_GROUP_INPUT_BYTES",
+    "MEMORY_BUDGET_ENV",
     "MEMORY_HEADROOM",
     "PEAK_BYTES_PER_CORE",
     "PEAK_BYTES_PER_INPUT_BYTE",
@@ -62,6 +63,7 @@ __all__ = [
     "default_partitions",
     "group_floor",
     "memory_budget",
+    "memory_budget_and_source",
     "memory_floor",
     "plan_pileup",
     "projected_peak",
@@ -234,6 +236,13 @@ CONTIG_GROUP_GAIN = 1.25
 MAX_GROUP_INPUT_BYTES = 8 * 1024**3
 
 
+#: The environment variable that states the memory budget outright, in
+#: place of what `memory_budget` reads from the machine, which states
+#: what it takes. In `__all__` beside the model's constants because it
+#: is the one variable this module reads that a caller sets.
+MEMORY_BUDGET_ENV = "QUADRAT_MEMORY_BUDGET"
+
+
 #: Where the kernel publishes this process's memory allowance, cgroup
 #: v2 first and v1 second. Module constants rather than literals
 #: because they are the only seam a test has onto this: the files are
@@ -268,6 +277,13 @@ _SLURM_MEM_VARS = ("SLURM_MEM_PER_NODE", "SLURM_MEM_PER_CPU")
 #: allocation, which is the one direction this must not be wrong in.
 _SLURM_MEM_UNITS = types.MappingProxyType(
     {"K": 1 / 1024, "M": 1.0, "G": 1024.0, "T": 1024.0**2}
+)
+
+
+#: Multipliers for the unit suffix `MEMORY_BUDGET_ENV` allows: SLURM's,
+#: binary, but to bytes rather than to SLURM's megabytes.
+_BUDGET_UNITS = types.MappingProxyType(
+    {unit: int(megabytes * 1024**2) for unit, megabytes in _SLURM_MEM_UNITS.items()}
 )
 
 
@@ -373,7 +389,8 @@ def plan_pileup(n_jobs, bytes_per_job=None, budget=None, record_weight=1):
     :param bytes_per_job: Alignment bytes one pileup reads, or ``None``
         when they cannot be sized.
     :param budget: Bytes the workers may share, from `memory_budget`.
-        ``None`` reads it here. The same parameter `memory_floor`
+        ``None`` reads it here, ``QUADRAT_MEMORY_BUDGET`` where that is
+        set. The same parameter `memory_floor`
         takes, and for the same reason: a caller that solves both
         halves of one plan passes the budget it already holds, so the
         worker count and the per-job batch counts are solved against
@@ -386,6 +403,8 @@ def plan_pileup(n_jobs, bytes_per_job=None, budget=None, record_weight=1):
         wants to name or annotate the type reaches it here rather than
         through `quadrat.pileup` -- neither this function nor its
         return type is part of the supported surface.
+    :raises ValueError: where ``budget`` is ``None`` and `memory_budget`
+        raises.
 
     .. rubric:: Implementation notes
 
@@ -477,10 +496,20 @@ def memory_budget():
     follows the cores and not the fan-out -- measured by confining the
     tree with `taskset` and leaving the worker count alone.
 
-    Unprefixed because `quadrat.pileup.run` reads it: a fan-out reads
-    the budget once and hands it to `memory_floor` for every job,
+    Unprefixed because modules outside this one read it, a fan-out
+    reading it once and handing it to `memory_floor` for every job
     rather than having it re-derived per job from OS state that cannot
     change during the loop.
+
+    Where `MEMORY_BUDGET_ENV` is set and not blank, its figure is
+    answered as it stands, in place of everything below: whole bytes,
+    or a figure with a ``K``, ``M``, ``G`` or ``T`` suffix in either
+    case, each 1,024 times the last. It is the budget, not an
+    allocation to take headroom from, so a host that publishes none,
+    such as macOS, or a job sharing its allocation with others, can be
+    given what it may use. Like the figure it replaces, it is the
+    node's, shared by every process of a job, as
+    `quadrat.cache.resolve_memory_budget` states.
 
     The total is the smaller of the host's physical memory and
     whatever allowance `_allocation_bytes` finds, so the two axes
@@ -508,18 +537,41 @@ def memory_budget():
     memory-capped but not CPU-capped container does not charge itself
     for the whole host. That is a change to the model and this is not
     it.
+
+    :raises ValueError: if `MEMORY_BUDGET_ENV` is set and not blank, and
+        is not ASCII digits of at least 1 followed by at most one ``K``,
+        ``M``, ``G`` or ``T`` in either case: no sign, fraction or
+        padding inside it, and no other suffix.
     """
 
+    return memory_budget_and_source()[0]
+
+
+def memory_budget_and_source():
+    """Return ``(memory_budget(), source)``, both from one read of the machine.
+
+    ``source`` names where the figure came from, in words a report can
+    print after "from": `MEMORY_BUDGET_ENV`, ``"the allocation"`` where
+    a cgroup or SLURM allocation is smaller than the host's memory, or
+    ``"the host's memory"``; and is ``None`` where the figure is.
+
+    :raises ValueError: where `memory_budget` raises.
+    """
+
+    stated = _stated_budget()
+    if stated is not None:
+        return stated, MEMORY_BUDGET_ENV
     try:
         total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     except (ValueError, OSError, AttributeError):
-        return None
+        return None, None
+    source = "the host's memory"
     allocation = _allocation_bytes()
-    if allocation is not None:
-        total = min(total, allocation)
+    if allocation is not None and allocation < total:
+        total, source = allocation, "the allocation"
     headroom = int(total * MEMORY_HEADROOM)
     machine_cost = min(n_cpus() * PEAK_BYTES_PER_CORE, headroom // 2)
-    return max(1, headroom - machine_cost)
+    return max(1, headroom - machine_cost), source
 
 
 def memory_floor(input_bytes, workers, budget=None, record_weight=1):
@@ -548,6 +600,8 @@ def memory_floor(input_bytes, workers, budget=None, record_weight=1):
         when nothing fits, and silently being over budget is how a
         fan-out gets OOM-killed, so the result says which of the two it
         is rather than leaving a caller to ask a second function.
+    :raises ValueError: where ``budget`` is ``None`` and `memory_budget`
+        raises.
 
     .. rubric:: Implementation notes
 
@@ -729,3 +783,26 @@ def _allocation_bytes():
     # "unlimited" as a number near 2**63, which the min takes care of.
     limits = [limit for limit in limits if limit > 0]
     return min(limits) if limits else None
+
+
+def _stated_budget():
+    """Return the bytes `MEMORY_BUDGET_ENV` states, or None where it is unset or blank.
+
+    :raises ValueError: if it is set to anything but a positive whole
+        figure, optionally with a `_BUDGET_UNITS` suffix.
+    """
+
+    raw = os.environ.get(MEMORY_BUDGET_ENV, "").strip()
+    if not raw:
+        return None
+    figure, unit = raw, 1
+    if raw[-1:].upper() in _BUDGET_UNITS:
+        figure, unit = raw[:-1], _BUDGET_UNITS[raw[-1:].upper()]
+    # ASCII digits rather than `int` alone, which would take a sign, an
+    # underscore, padding or another script's digits as part of it.
+    if not (figure.isascii() and figure.isdigit()) or int(figure) < 1:
+        raise ValueError(
+            "{} must be a positive whole number of bytes, optionally with a "
+            "K, M, G or T suffix, got {!r}.".format(MEMORY_BUDGET_ENV, raw)
+        )
+    return int(figure) * unit
