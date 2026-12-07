@@ -2882,6 +2882,35 @@ def test_build_training_loader_should_report_what_it_kept_when_verbose(corpus, c
     assert "Training Negatives: {}".format(len(NEGATIVES)) in reported
 
 
+def test_build_training_loader_should_report_how_it_grouped_a_cold_build_when_verbose(
+    corpus, tmp_path, capsys
+):
+    """Test the report of how a build of the window cache was split.
+
+    Given:
+        Loader arguments with ``verbose`` on and an empty cache
+        directory.
+    When:
+        The loader is built cold, and then again from the entry.
+    Then:
+        The cold build should print how its signal channels were
+        grouped, and the build from the entry should not.
+    """
+
+    # Arrange
+    given = arguments(corpus, verbose=True, cache_dir=str(tmp_path))
+
+    # Act
+    loader.build_training_loader(**given)
+    cold = capsys.readouterr().out
+    loader.build_training_loader(**given)
+    hit = capsys.readouterr().out
+
+    # Assert
+    assert "Grouped the signal channels to a budget of" in cold
+    assert "Grouped" not in hit
+
+
 def test_build_training_loader_should_print_nothing_when_not_verbose(corpus, capsys):
     """Test the silence of a cold build.
 

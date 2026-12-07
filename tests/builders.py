@@ -593,6 +593,22 @@ def zero_bigwig_block(path):
     return path
 
 
+def write_bigwigs_with_an_unreadable_block(root, chrom_sizes, count):
+    """Write ``count`` one-base bigWigs ``t<n>.bw`` under ``root``, the second's block zeroed, and return them.
+
+    ``count`` must be at least 2, so there is a second. Each holds a
+    value at base 7 of ``chr1``; `zero_bigwig_block` leaves the second,
+    ``t1.bw``, opening as it did and failing on the first read of that
+    block.
+    """
+
+    bigwigs = write_bigwigs(
+        root, chrom_sizes, [[("chr1", 7, 1.0)] for _ in range(count)]
+    )
+    zero_bigwig_block(bigwigs[1])
+    return bigwigs
+
+
 def move_bigwig_block_past_end(path):
     """Point the first leaf item of a bigWig's data index past the end of the file.
 
