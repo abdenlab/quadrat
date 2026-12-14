@@ -2098,6 +2098,63 @@ def test_group_track_should_leave_the_multiprocessing_start_method_unchosen():
     assert result.stdout.strip() == "None"
 
 
+@settings(deadline=None, max_examples=100)
+@given(
+    positions=st.lists(st.integers(0, 500), max_size=60, unique=True),
+    windows=st.lists(
+        st.tuples(st.integers(0, 500), st.integers(0, 200)), min_size=1, max_size=20
+    ),
+    limit=st.integers(1, 40),
+    data=st.data(),
+)
+def test_rows_window_totals_should_total_counts_alike_whatever_rows_a_chunk_holds(
+    positions, windows, limit, data
+):
+    """Test that a count total does not depend on how the windows are chunked.
+
+    Given:
+        Rows of fractional counts and overlapping windows over them.
+    When:
+        The windows are totalled with a chunk of every row at once and
+        with a chunk of a handful of rows.
+    Then:
+        The totals should be equal to the bit, and each the sum of the
+        window's own rows in position order.
+    """
+
+    # Arrange
+    positions = numpy.array(sorted(positions), dtype=numpy.int64)
+    values = numpy.array(
+        data.draw(
+            st.lists(
+                st.floats(-1e6, 1e6, allow_nan=False),
+                min_size=len(positions),
+                max_size=len(positions),
+            )
+        ),
+        dtype=numpy.float64,
+    )
+    starts = numpy.array([start for start, _ in windows], dtype=numpy.int64)
+    ends = starts + numpy.array([width for _, width in windows], dtype=numpy.int64)
+    expected = numpy.zeros(len(starts), dtype=numpy.float64)
+    for window, (lo, hi) in enumerate(zip(starts, ends)):
+        # One addition after another, as `sum` no longer adds floats.
+        for value in values[(positions >= lo) & (positions < hi)]:
+            expected[window] += value
+
+    # Act
+    whole = cache.rows_window_totals(
+        (positions, values), cache.COUNTS, 1.0, starts, ends
+    )
+    chunked = cache.rows_window_totals(
+        (positions, values), cache.COUNTS, 1.0, starts, ends, chunk_rows=limit
+    )
+
+    # Assert
+    assert whole.tobytes() == chunked.tobytes()
+    assert whole.tobytes() == expected.tobytes()
+
+
 def test_window_group_sums_should_total_each_group_over_its_channels(tracks):
     """Test the per-group totals against the rows they come from.
 
@@ -2230,7 +2287,7 @@ def test_window_group_sums_should_agree_with_the_grouped_runs_it_totals(tmp_path
         Each window's run is summed by hand and compared with its
         total.
     Then:
-        They should agree, because the sparse runs and the prefix-sum
+        They should agree, because the sparse runs and the per-window
         totals are two readings of one signal, and their agreement is a
         check neither gets from hand-written numbers alone.
     """
@@ -2619,10 +2676,9 @@ def test_window_group_sums_should_total_any_bigwig_as_its_values_sum(
         Each total should be the window's dense values, as written,
         summed in ``float64`` and rounded to ``float32``.
 
-    The oracle is the values rather than the track of them: a track's
-    totals are differences of prefix sums, which cancel a value far
-    smaller than one before it (2.0 then 2.2e-16 totals 0.0 over the
-    second base alone), and the bigWig's totals do not.
+    The oracle is the values rather than a track of them, so the
+    bigWig's totals are held against what was written and not against
+    another reader's totals.
     """
 
     # Arrange
@@ -5547,6 +5603,60 @@ class TestWindowSignalCache:
         # Act & assert
         with pytest.raises(TypeError, match="index must be an integer"):
             built.window(index, 0, 8)
+
+    @pytest.mark.parametrize(
+        "jitter, length",
+        [(1.5, 4), (True, 4), (0, 4.0)],
+    )
+    def test_window_should_raise_for_a_jitter_or_length_that_is_not_an_integer(
+        self, jitter, length
+    ):
+        """Test that a draw's jitter and length are refused rather than truncated.
+
+        Given:
+            A cache of one window.
+        When:
+            A window is drawn with a float or bool jitter, or a float length.
+        Then:
+            It should raise `TypeError`.
+        """
+
+        # Arrange
+        reader = cache.WindowSignalCache.from_arrays(
+            (
+                numpy.array([0, 1], dtype=numpy.int64),
+                numpy.array([1], dtype=numpy.int32),
+                numpy.array([1.0], dtype=numpy.float32),
+                numpy.array([0], dtype=numpy.int16),
+                1,
+            ),
+            residency="memory",
+        )
+
+        # Act & assert
+        with pytest.raises(TypeError):
+            reader.window(0, jitter, length)
+
+    def test_windows_should_raise_when_its_draw_arguments_differ_in_count(self):
+        """Test that a fetch's draws must match in count.
+
+        Given:
+            A cache over three windows.
+        When:
+            ``windows`` is asked for two windows with one jitter.
+        Then:
+            It should raise `ValueError` naming the counts, rather than
+            answer one draw.
+        """
+
+        # Arrange
+        made = cache.WindowSignalCache.from_arrays(
+            builders.empty_grouped(3), residency="memory"
+        )
+
+        # Act & assert
+        with pytest.raises(ValueError, match="2 indices, 1 jitters"):
+            made.windows([0, 1], [0], 4, [False, False])
 
     @pytest.mark.parametrize("index", [numpy.int64(1), numpy.uint8(1)], ids=repr)
     def test_window_should_read_a_numpy_integer_index(self, tracks, index):

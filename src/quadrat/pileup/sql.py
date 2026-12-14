@@ -24,6 +24,10 @@ from quadrat.tables import COVERAGE_DELTAS
 #: at its grouping, as `pileup_sql`'s notes state.
 SKIPPED_REFERENCE_POS = -1
 
+#: A record's flags and template length, as every query reads them.
+_FLAGS = "CAST(b.flags AS BIGINT)"
+_TLEN = "CAST(b.template_length AS BIGINT)"
+
 #: The CIGAR operations that consume reference, the ones a record's
 #: reference offset advances by.
 _REFERENCE_OPS = "('M', 'D', 'N', '=', 'X')"
@@ -51,7 +55,7 @@ _SPAN_POS = "LEAST(CASE WHEN e.delta = 1 THEN {s} ELSE {e} END, z.length)"
 _EVENTS = "(VALUES (1), (-1)) AS e(delta) CROSS JOIN {} AS z JOIN ".format(SIZES_TABLE)
 
 
-def pileup_sql(bam_tables, aggregate, contigs=None):
+def pileup_sql(bam_tables, aggregate, contigs=None, regions=None):
     """Build the track grouping over one or more registered BAM tables.
 
     ``aggregate`` is an `Aggregate`, which states which records
@@ -69,6 +73,19 @@ def pileup_sql(bam_tables, aggregate, contigs=None):
     for a region absent from its header raises rather than returning
     nothing -- and when no table has anything, the whole query is
     ``None``.
+
+    ``regions`` restricts each table to the records whose ``start`` lies
+    in one of its regions, as ``{table: [(chrom, lo, hi), ...]}``. Each
+    region's contig must be one the table's header names, which the
+    caller ensures, as it does for ``contigs``: the provider raises for
+    any other. Regions that overlap on a contig are refused with
+    `ValueError`, since a record would be read once for each; disjoint ones read each record at most once. Every position a
+    record so read contributes to holds what the unrestricted query
+    holds there wherever every record contributing to it was read, so a
+    window whose region reaches every record that can count in it is
+    piled up exactly; `quadrat.dynamic.AlignmentWindows` states the
+    reach. Each region is read through the index, as `_regional_scan`
+    states. A table with no region is dropped, as for ``contigs``.
 
     Under coverage deltas the records `Aggregate`'s ``"span"`` entry
     refuses without ``spliced`` are what that field decides. With it,
@@ -194,9 +211,7 @@ def pileup_sql(bam_tables, aggregate, contigs=None):
     scale those copies are the memory bound rather than an overhead.
     """
 
-    flags = "CAST(b.flags AS BIGINT)"
-    forward = "({} & 16) = 0".format(flags)
-    tlen = "CAST(b.template_length AS BIGINT)"
+    forward = "({} & 16) = 0".format(_FLAGS)
     strand = "CASE WHEN {} THEN '+' ELSE '-' END AS strand".format(forward)
     start = "(CAST(b.start AS BIGINT) + {} + ({}))".format(
         BAM_START_OFFSET, aggregate.start_shift
@@ -216,7 +231,7 @@ def pileup_sql(bam_tables, aggregate, contigs=None):
         "three_prime": "CASE WHEN {f} THEN {e} - 1 ELSE {s} END",
         "midpoint": "CASE WHEN {f} THEN {s} ELSE {e} - {t} END + ({t} - 1) / 2",
         "span": _SPAN_POS,
-    }[aggregate.position].format(f=forward, s=start, e=end, t=tlen)
+    }[aggregate.position].format(f=forward, s=start, e=end, t=_TLEN)
     deltas = aggregate.signal == COVERAGE_DELTAS
     if not deltas:
         pos += " AS pos"
@@ -233,28 +248,22 @@ def pileup_sql(bam_tables, aggregate, contigs=None):
                 "CASE WHEN {k} THEN 1 ELSE e.delta END AS delta"
             ).format(k=_SKIPS.format(start=start), z=SKIPPED_REFERENCE_POS, p=pos)
 
-    # The record filter, per `Aggregate`. An unmapped record is skipped
-    # whatever the mask says: a placed one carries its mate's
-    # coordinates, not an alignment of its own.
-    filters = ["({} & 4) = 0".format(flags)]
-    if aggregate.exclude_flags:
-        filters.append("({} & {}) = 0".format(flags, aggregate.exclude_flags))
-    if aggregate.require_flags:
-        filters.append("({} & {r}) = {r}".format(flags, r=aggregate.require_flags))
-    if aggregate.min_mapq:
-        filters.append(
-            "CAST(b.mapping_quality AS BIGINT) >= {}".format(aggregate.min_mapq)
-        )
-    if aggregate.min_template_length:
-        filters.append("abs({}) >= {}".format(tlen, aggregate.min_template_length))
-    if aggregate.max_template_length is not None:
-        filters.append("abs({}) <= {}".format(tlen, aggregate.max_template_length))
-    if aggregate.position == "midpoint":
-        filters.append("{} > 0".format(tlen))
+    filters = record_filters(aggregate)
+    if regions is not None:
+        for table, spans in regions.items():
+            _require_disjoint(table, spans)
 
     branches = []
     for table in bam_tables:
         where = " AND ".join(filters)
+        relation = table
+        if regions is not None:
+            spans = regions.get(table, ())
+            if not spans:
+                # Nothing to read from this table, as for a contig
+                # group above.
+                continue
+            relation = _regional_scan(table, spans)
         if contigs is not None:
             names = list(contigs.get(table, ()))
             if not names:
@@ -266,16 +275,16 @@ def pileup_sql(bam_tables, aggregate, contigs=None):
             where += " AND b.chrom IN ({})".format(
                 ", ".join(sql_string(name) for name in names)
             )
-        source = "{} AS b".format(table)
+        source = "{} AS b".format(relation)
         if deltas:
-            source = _SCAN.format(table) + " ON z.chrom = b.chrom"
+            source = _SCAN.format(relation) + " ON z.chrom = b.chrom"
         branches.append(
             "SELECT b.chrom, {pos}, {strand} FROM {events}{source} WHERE {where}".format(
                 pos=pos, strand=strand, events=events, source=source, where=where
             )
         )
         if aggregate.spliced:
-            branches.append(_skipped_runs(table, where, start, strand))
+            branches.append(_skipped_runs(relation, where, start, strand))
 
     if not branches:
         return None
@@ -318,6 +327,76 @@ def pileup_sql(bam_tables, aggregate, contigs=None):
         select=select,
         order=order,
         sizes=SIZES_TABLE,
+    )
+
+
+def record_filters(aggregate):
+    """Return the clauses that decide which records an aggregate counts, as SQL.
+
+    Over a BAM table aliased ``b``, one clause per condition
+    `quadrat.pileup.Aggregate` states, to be joined with ``AND``: an
+    unmapped record is skipped whatever the masks say, as a placed one
+    carries its mate's coordinates rather than an alignment of its own,
+    and under ``"midpoint"`` only a record with a positive template
+    length counts. `pileup_sql` filters every branch by them, and a
+    reader that has to know which records can count, as
+    `quadrat.dynamic.AlignmentWindows` does, filters by the same ones.
+
+    :param aggregate: The `quadrat.pileup.Aggregate`.
+    :returns: A `list` of SQL boolean expressions, as `str`.
+    """
+
+    filters = ["({} & 4) = 0".format(_FLAGS)]
+    if aggregate.exclude_flags:
+        filters.append("({} & {}) = 0".format(_FLAGS, aggregate.exclude_flags))
+    if aggregate.require_flags:
+        filters.append("({} & {r}) = {r}".format(_FLAGS, r=aggregate.require_flags))
+    if aggregate.min_mapq:
+        filters.append(
+            "CAST(b.mapping_quality AS BIGINT) >= {}".format(aggregate.min_mapq)
+        )
+    if aggregate.min_template_length:
+        filters.append("abs({}) >= {}".format(_TLEN, aggregate.min_template_length))
+    if aggregate.max_template_length is not None:
+        filters.append("abs({}) <= {}".format(_TLEN, aggregate.max_template_length))
+    if aggregate.position == "midpoint":
+        filters.append("{} > 0".format(_TLEN))
+    return filters
+
+
+def _require_disjoint(table, spans):
+    """Refuse regions of one table that overlap on a contig, which would count a record twice."""
+
+    last = {}
+    for chrom, lo, hi in sorted(spans):
+        if chrom in last and lo < last[chrom]:
+            raise ValueError(
+                "pileup_sql reads each region of {} as its own branch, so regions "
+                "that overlap would count a record twice; {} has two that overlap "
+                "before {}. Merge them first.".format(table, chrom, lo)
+            )
+        last[chrom] = max(hi, last.get(chrom, hi))
+
+
+def _regional_scan(table, spans):
+    """Build a relation of a table's records whose start lies in any of ``spans``.
+
+    ``spans`` are ``(chrom, lo, hi)`` triples, disjoint on each contig,
+    and a record is read where its ``start`` is in ``[lo, hi)``. One
+    ``SELECT`` per span, joined by ``UNION ALL``, because a literal
+    contig and two literal bounds on ``start`` are what polars-bio hands
+    the BAM index as a region query; an ``OR`` of ranges in one
+    ``WHERE``, or a join against a table of them, reads the contig
+    whole. Disjoint spans read each record at most once.
+    """
+
+    return "({})".format(
+        " UNION ALL ".join(
+            "SELECT * FROM {} WHERE chrom = {} AND start >= {} AND start < {}".format(
+                table, sql_string(chrom), int(lo), int(hi)
+            )
+            for chrom, lo, hi in spans
+        )
     )
 
 

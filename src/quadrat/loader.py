@@ -1,7 +1,8 @@
 """The training loader: locus files and tracks in, batches out.
 
 Provides `build_training_loader`, which assembles a window cache, a
-sampler and a dataset behind a `torch.utils.data.DataLoader`;
+sampler and a dataset behind a `torch.utils.data.DataLoader`, and
+`ALIGNMENT_MODES`, the ways it can read a channel of alignments;
 `outlier_mask`, the peak filter it applies; and `auto_fetch_size`,
 `sample_nbytes` and `RechunkedLoader`, which move samples between
 processes in larger units than a training step consumes.
@@ -11,13 +12,18 @@ marker and none is re-exported from `quadrat`. Importing this module
 imports ``torch``, which `import quadrat` does not.
 """
 
+import contextlib
+import multiprocessing
 import os
 
+import numpy
 import torch
 
 from quadrat._engine import require_integer
 from quadrat.cache import (
     default_cache_dir,
+    joint_windows,
+    owned_scratch_dir,
     resolve_memory_budget,
     resolve_residency,
     window_cache,
@@ -25,12 +31,34 @@ from quadrat.cache import (
     window_group_sums,
 )
 from quadrat.dataset import LocusDataset
+from quadrat.dynamic import (
+    AlignmentWindows,
+    FilledWindows,
+    group_totals,
+    require_alignment_channels,
+)
 from quadrat.groups import normalize_signal_groups
 from quadrat.loci import readable_windows, require_track_contigs, within_counts
-from quadrat.managed import managed_track_dir_factory, resolve_alignments
+from quadrat.managed import (
+    alignment_groups,
+    managed_track_dir_factory,
+    resolve_alignments,
+)
 from quadrat.rules import as_jitter
 from quadrat.sampling import PeakNegativeMixSampler, ShardedEpochSampler
 from quadrat.stores import SequenceStore
+
+#: How `build_training_loader` reads a channel given as a
+#: `quadrat.managed.Alignments`, provisional until issue #40 replaces the
+#: modes with signal sources, in the order its docstring states them:
+#: piled up genome-wide ahead of the first batch, the default; counted
+#: per window at its first read and kept; or counted per window at every
+#: draw.
+ALIGNMENT_MODES = ("pileup", "dynamic_cached", "dynamic")
+
+#: How many windows a dynamic loader's totals read at once, which bounds
+#: the sites a read holds.
+_TOTALS_CHUNK = 1024
 
 #: How many fetches an epoch leaves each prefetch slot, as
 #: `auto_fetch_size` states. Fewer, larger fetches amortise the
@@ -200,13 +228,16 @@ def build_training_loader(
     scratch_dir=None,
     timeout=0,
     memory_budget=None,
+    alignment_mode="pileup",
 ):
     """Build the loader that turns locus files and tracks into training batches.
 
     Nothing is read densely. The loci become windows, the positions
     the tracks hold inside those windows are collected into a
-    `quadrat.cache.WindowSignalCache`, and each sample's tensors are
-    assembled when its batch is drawn.
+    `quadrat.cache.WindowSignalCache`, or in a dynamic mode read from
+    the alignments per window, as **Alignments read per window**
+    states, and each sample's tensors are assembled when its batch is
+    drawn.
 
     **Which loci are drawn.** A peak is kept when all of these hold,
     tested in this order, and a negative when the first three do:
@@ -229,8 +260,8 @@ def build_training_loader(
     `quadrat.loci.require_track_contigs` is applied to the signals and
     to the controls over the contigs of the loci still standing.
 
-    **The persisted entry.** The kept windows and both caches are
-    read from an entry under ``cache_dir`` where one matches these
+    **The persisted entry.** In the ``"pileup"`` mode, the kept
+    windows and both caches are read from an entry under ``cache_dir`` where one matches these
     arguments, as `quadrat.cache.window_cache` reads it, and built and
     written there otherwise. A hit runs none of the tests above and
     answers the batches the build it was written by answers.
@@ -239,7 +270,8 @@ def build_training_loader(
     reclaims one.
 
     **Tracks piled up here.** A channel can be given as a
-    `quadrat.managed.Alignments` instead of a track. Each is piled up
+    `quadrat.managed.Alignments` instead of a track. In the ``"pileup"``
+    mode, the default, each is piled up
     with `quadrat.pileup_alignments` into an entry under ``track_dir``,
     as `quadrat.managed.managed_tracks` states, or found there from an
     earlier call, before anything above runs, and is then read as the
@@ -251,6 +283,75 @@ def build_training_loader(
     anything is read, and what `quadrat.pileup_alignments` raises for
     it is raised unchanged.
 
+    **Alignments read per window.** ``alignment_mode`` chooses how a
+    `quadrat.managed.Alignments` is read. Given the same arguments and
+    seed, the three keep the same loci and draw the same batches, byte
+    for byte, wherever each builds and draws without a refusal: a
+    dynamic mode totals each window as `quadrat.cache.window_group_sums`
+    totals the tracks, to the bit, as `quadrat.cache.rows_window_totals`
+    states.
+
+    ``"pileup"``
+        As above: every alignment is piled up genome-wide before the
+        first batch, and the window cache is built from its tracks.
+    ``"dynamic_cached"``
+        Nothing is piled up ahead of the draws. A window's signal is
+        piled up from its alignments the first time it is read, by the
+        totals below or at its first draw, over
+        its whole width and over that region alone, as
+        `quadrat.dynamic.AlignmentWindows` reads it, every window of a
+        fetch in one read, and its sites are kept in a store, as
+        `quadrat.dynamic.FilledWindows` keeps them; every later draw of
+        the window, at any jitter and either orientation, is read from
+        the store. One store holds the signals and one the controls,
+        under ``cache_dir`` or `quadrat.cache.default_cache_dir` where
+        it is ``None``, keyed as `quadrat.dynamic.AlignmentWindows.key`
+        states, and found and filled further by a later call over the
+        same windows, shared as `quadrat.dynamic.FilledWindows` states;
+        ranks on several nodes should each name a ``cache_dir`` of their
+        own host's. With ``cache_dir=False`` the stores are made in a scratch directory under
+        ``scratch_dir``, removed when this process exits.
+    ``"dynamic"``
+        Nothing is piled up ahead of the draws and nothing is kept:
+        every fetch is piled up from the alignments over its windows'
+        regions, as `quadrat.dynamic.AlignmentWindows` reads them, and
+        nothing is written, but for the faidx index a reference with
+        none has built beside it in every mode, as
+        `quadrat.stores.SequenceStore` states.
+
+    In both dynamic modes every channel, signal and control, is an
+    `quadrat.managed.Alignments`, a stranded one a group of its own;
+    every alignment is indexed; and a midpoint aggregate has a
+    ``max_template_length``; all of which are checked before anything
+    is read. How far a window's region reaches is read from the
+    alignments as `quadrat.dynamic.AlignmentWindows` states, once a
+    process at its first read; in ``"dynamic"``, where every draw reads,
+    the controls' is read before the first batch too, so loader workers
+    inherit it rather than each reading it again. The loci are kept by
+    the tests above but the track check, the third and fourth weighing
+    totals read from the signal alignments over every peak window, and
+    over every negative window too where a count band is given, each
+    window once, before the first batch; in the cached mode that read
+    fills those windows' signal stores. A record an unspliced
+    ``"span"`` refuses is refused at the read that reaches it, which
+    for a window the totals do not read is its first draw, in a loader
+    worker where there are workers, where ``"pileup"`` refuses it before
+    the first batch. Nothing is reused from a window cache entry, and
+    loci held in memory are accepted whatever ``cache_dir`` is, a store
+    being keyed by its windows rather than by its files. An argument a
+    dynamic mode has no use for is ignored, as ``track_dir`` is where
+    no channel is an `quadrat.managed.Alignments`: ``track_dir``,
+    ``cache_residency`` and ``memory_budget`` in both, and
+    ``cache_dir`` and ``scratch_dir`` in ``"dynamic"``.
+    ``cache_residency`` and ``memory_budget`` are still checked, as in
+    every mode, before the mode is acted on; the others are not looked
+    at where they are ignored. Loader workers
+    are started with ``forkserver``, or ``spawn`` where there is none,
+    as the notes say, so a script that builds a dynamic loader with
+    workers must import without side effects, its work under ``if
+    __name__ == "__main__":``, as either start method requires. Both
+    dynamic modes need the ``pileup`` extra.
+
     **The batches.** Each is the default collation of what
     `quadrat.dataset.LocusDataset` reads, in the order
     `quadrat.sampling.PeakNegativeMixSampler` plans. Given a
@@ -258,8 +359,10 @@ def build_training_loader(
     arguments and the epoch alone: it is the same for any
     ``num_workers`` and any ``fetch_size``, and the same again from a
     loader over the returned ``dataset`` and ``sampler`` whose workers
-    do not persist. Unsharded, each pass over the loader is the
-    next epoch.
+    do not persist, in a dynamic mode one whose workers are started by
+    ``forkserver`` or ``spawn``, as this loader starts its own: a forked
+    worker's first read waits forever, as the notes say. Unsharded,
+    each pass over the loader is the next epoch.
 
     **Fetching in bulk.** Workers hand samples over ``fetch_size`` at
     a time, and a `RechunkedLoader` cuts each fetch back into batches,
@@ -283,8 +386,8 @@ def build_training_loader(
     Reading an entry needs neither.
 
     :param peaks: The peak loci, as `quadrat.loci.load_windows` takes
-        them. A frame can be given only with ``cache_dir=False``, an
-        entry being keyed by its files.
+        them. In the ``"pileup"`` mode a frame can be given only with
+        ``cache_dir=False``, an entry being keyed by its files.
     :param negatives: The negative loci, likewise, or ``None`` for
         none, which needs a ``negative_ratio`` of ``0``.
     :param sequences: The reference, as a `str`, `bytes` or
@@ -300,7 +403,8 @@ def build_training_loader(
         `quadrat.groups.normalize_signal_groups` takes them, each track
         of any shape `quadrat.stores.open_track` accepts, a bigWig
         among them, an in-memory one only with ``cache_dir=False``, or
-        a `quadrat.managed.Alignments`, piled up as stated above. A
+        a `quadrat.managed.Alignments`, piled up or read per window as
+        ``alignment_mode`` chooses, as stated above. A
         bigWig is read as `quadrat.cache.group_track` states and keyed
         as `quadrat.cache.window_cache_key` states.
     :param controls: The control tracks, in the same form, or ``None``
@@ -324,8 +428,8 @@ def build_training_loader(
         `quadrat.loci.load_windows` takes it. Negatives never are.
     :param exclusion_lists: The exclusions, as
         `quadrat.loci.exclusion_mask` takes them, or ``None`` to
-        exclude nothing. Their regions are files only, unless
-        ``cache_dir=False``.
+        exclude nothing. In the ``"pileup"`` mode their regions are
+        files only, unless ``cache_dir=False``.
     :param random_state: The sampler's seed, or ``None`` to draw one.
     :param pin_memory: Whether the loader pins the batches it yields.
     :param num_workers: How many worker processes read samples; ``0``
@@ -340,12 +444,14 @@ def build_training_loader(
         window caches are held and why, and how a build of them split
         its work, as `quadrat.cache.window_cache` takes ``verbose``; and
         the progress of any pileup, as `quadrat.pileup_alignments`
-        takes ``verbose``.
+        takes ``verbose``; and in the cached dynamic mode, where each
+        store is kept.
     :param cache_residency: Where the caches keep their arrays,
         ``"memory"`` or ``"mapped"``, or ``None`` to choose by the rule
         `quadrat.cache.window_cache` states, which weighs the caches'
         size against ``memory_budget``.
-    :param cache_dir: The directory holding entries, ``None`` for
+    :param cache_dir: The directory holding entries, and in the cached
+        dynamic mode its stores, as above; ``None`` for
         `quadrat.cache.default_cache_dir`, or ``False`` to neither
         read nor write one. A build that persists nothing, whether for
         ``False`` or because its entry could not be committed, keeps
@@ -376,7 +482,9 @@ def build_training_loader(
         scratch directory, as `quadrat.cache.WindowSignalCache.build`
         takes it, and where tracks piled up into a scratch directory, as
         ``track_dir`` states, are kept, as
-        `quadrat.managed.managed_track_dir_factory` takes it.
+        `quadrat.managed.managed_track_dir_factory` takes it; and where
+        the cached dynamic mode with ``cache_dir=False`` makes its
+        stores, as above.
     :param timeout: How long to wait for a fetch from a worker, in
         seconds, as `torch.utils.data.DataLoader` takes it; ``0`` waits
         for as long as it takes.
@@ -386,7 +494,14 @@ def build_training_loader(
         resolves them. The window cache is built, totalled and held to
         it, as `quadrat.cache.window_cache` takes it. A pileup the
         loader runs is planned against the node's budget, as
-        `quadrat.pileup_alignments` states.
+        `quadrat.pileup_alignments` states. The dynamic modes ignore it,
+        as above.
+    :param alignment_mode: How a `quadrat.managed.Alignments` channel is
+        read, one of `ALIGNMENT_MODES`, as above: ``"pileup"``,
+        ``"dynamic_cached"`` or ``"dynamic"``. Provisional: issue #40
+        replaces it with a signal source per channel and one choice of
+        whether to cache, so nothing should depend on it outside this
+        package.
     :returns: A `RechunkedLoader` whose ``dataset`` is the
         `quadrat.dataset.LocusDataset`, whose ``sampler`` is the
         sampler it draws through, whose ``batch_size`` is the batch it
@@ -419,8 +534,19 @@ def build_training_loader(
         `quadrat.loci.require_track_contigs` refuses by value. Each of
         these refusals but the last three is made before anything is
         read or keyed, and the last three before anything is grouped or
-        a window entry is persisted, though after every
-        `quadrat.managed.Alignments` has been piled up into its entry.
+        a window entry is persisted, though in the ``"pileup"`` mode
+        after every `quadrat.managed.Alignments` has been piled up into
+        its entry.
+        An ``alignment_mode`` outside `ALIGNMENT_MODES` is refused before
+        anything is read. In a dynamic mode no track is checked, and
+        also refused, before anything is read, is a midpoint aggregate
+        with no ``max_template_length``, or an alignment whose header
+        cannot be read as a BAM's; the refusals of no peak or no negative
+        kept are made once the windows the filters weigh are read and,
+        in the cached mode, kept in its stores; and a read of a window
+        refuses a record a ``"span"`` aggregate without ``spliced``
+        refuses; and a store found under its key that records another,
+        as `quadrat.dynamic.FilledWindows.open` refuses it.
         A pileup also refuses a ``QUADRAT_MEMORY_BUDGET`` that
         `quadrat.pileup_alignments` refuses where ``memory_budget`` is
         given, raised as that function raises it, after the pileup's
@@ -428,7 +554,7 @@ def build_training_loader(
     :raises TypeError: if ``signals`` or ``controls`` is anything but
         ``None``, a `list` or a `tuple`; if a locus set, an exclusion
         list or a track is held in memory while ``cache_dir`` is not
-        ``False``; for a ``max_jitter``
+        ``False``, in the ``"pileup"`` mode; for a ``max_jitter``
         `quadrat.sampling.PeakNegativeMixSampler.validate_arguments`
         refuses by type; for a ``batch_size``, ``rank`` or
         ``world_size``
@@ -438,7 +564,10 @@ def build_training_loader(
         not an integer as
         `quadrat._engine.require_integer` takes one; if ``fetch_size``
         or ``random_state`` is given and is not one; if ``track_dir``
-        is neither ``None`` nor a path; or for anything
+        is neither ``None`` nor a path, in the ``"pileup"`` mode; in a
+        dynamic mode, if a channel is not a
+        `quadrat.managed.Alignments`, before anything is read; or for
+        anything
         `quadrat.loci.load_windows` refuses by type. Each is made before
         anything is read or keyed, except the second, which is made as
         the cache is keyed, and the last.
@@ -447,9 +576,12 @@ def build_training_loader(
         at, or a track `quadrat.loci.require_track_contigs` finds
         nothing at, whether or not ``cache_dir`` is ``False``; for an
         alignment of a `quadrat.managed.Alignments` that does not exist;
+        in a dynamic mode, for an alignment with no index, before
+        anything is read;
         or for a ``scratch_dir`` that does not exist, where a build that
-        persists nothing, or a pileup into a scratch directory, makes
-        its scratch directory there.
+        persists nothing, a pileup into a scratch directory, or a
+        cached dynamic mode with ``cache_dir=False``, makes its scratch
+        directory there.
     :raises OSError: for a reference `quadrat.cache.window_cache_key`
         refuses, where ``cache_dir`` is not ``False``, one
         `quadrat.managed.alignments_key` refuses, whatever ``cache_dir``
@@ -458,7 +590,9 @@ def build_training_loader(
         `quadrat.stores.open_track` cannot read; for an entry
         `quadrat.managed.managed_tracks` cannot write; or where a build
         that persists nothing, in either residency, cannot make or
-        write its scratch directory.
+        write its scratch directory; and where the cached dynamic mode
+        cannot make its stores, as `quadrat.dynamic.FilledWindows.open`
+        raises.
     :raises ImportError: if a pileup is needed, or a build needs the
         ``pileup`` extra as stated above, and it is not installed.
 
@@ -483,6 +617,12 @@ def build_training_loader(
     Workers persist for the cost of starting one rather than for
     correctness, the epoch being the sampler's and the sampler the
     calling process's.
+
+    A dynamic mode's workers are not forked from the calling process,
+    because the calling process has run the engine by then, to total
+    the peaks, and a forked child inherits the engine's runtime without
+    the threads that run it: its first query waits forever. A worker
+    started by ``forkserver`` or ``spawn`` starts its own.
 
     Sharded, the dataset still holds the
     `quadrat.sampling.PeakNegativeMixSampler`, and resolves each
@@ -532,6 +672,13 @@ def build_training_loader(
                 "a batch holds here, got {!r}".format(step, fetch_size)
             )
     resolve_residency(cache_residency)
+    if alignment_mode not in ALIGNMENT_MODES:
+        raise ValueError(
+            "alignment_mode is one of {}, got {!r}.".format(
+                ", ".join(repr(mode) for mode in ALIGNMENT_MODES), alignment_mode
+            )
+        )
+    dynamic = alignment_mode != "pileup"
     memory_budget = resolve_memory_budget(memory_budget, world_size, verbose=verbose)
     # A loader over nothing, for the refusals `torch.utils.data.DataLoader`
     # makes of these two, so they come before the build and not after.
@@ -542,6 +689,12 @@ def build_training_loader(
         raise ValueError("signals is required; there is nothing to predict")
     if not control_tracks:
         control_tracks, control_groups = None, None
+    if dynamic:
+        signal_groups = _alignment_group_sizes("signals", signal_tracks, signal_groups)
+        if control_tracks is not None:
+            control_groups = _alignment_group_sizes(
+                "controls", control_tracks, control_groups
+            )
     if negatives is None:
         negatives = []
     # Walked more than once below, by the key and by each locus set.
@@ -561,13 +714,26 @@ def build_training_loader(
         )
         return windows.filter(keep)
 
-    def counted(windows):
-        if min_counts is None and max_counts is None:
-            return windows
-        totals = window_group_sums(
-            windows, signal_tracks[:1], [1], memory_budget=memory_budget
-        )[:, 0]
-        return windows.filter(within_counts(totals.numpy(), min_counts, max_counts))
+    def kept(peak_windows, negative_windows, count_totals, pooled_totals):
+        if min_counts is not None or max_counts is not None:
+            peak_windows, negative_windows = (
+                windows.filter(
+                    within_counts(count_totals(windows), min_counts, max_counts)
+                )
+                for windows in (peak_windows, negative_windows)
+            )
+        outliers = outlier_mask(pooled_totals(peak_windows))
+        peak_windows = peak_windows.filter(~outliers.numpy())
+        # Refused here, ahead of the grouping and the commit, so a
+        # configuration that keeps nothing persists no entry.
+        if len(peak_windows) == 0:
+            raise ValueError(
+                "no peak is kept by the filters; there is nothing to draw from"
+            )
+        PeakNegativeMixSampler.validate_arguments(
+            negative_ratio, jitter, len(negative_windows)
+        )
+        return peak_windows, negative_windows, int(outliers.sum())
 
     def kept_windows():
         peak_windows = readable(peaks, jitter, summits)
@@ -581,74 +747,92 @@ def build_training_loader(
         if control_tracks is not None:
             require_track_contigs(on, control_tracks, "controls")
 
-        peak_windows = counted(peak_windows)
-        negative_windows = counted(negative_windows)
+        return kept(
+            peak_windows,
+            negative_windows,
+            lambda windows: window_group_sums(
+                windows, signal_tracks[:1], [1], memory_budget=memory_budget
+            )[:, 0].numpy(),
+            lambda windows: window_group_sums(
+                windows, signal_tracks, signal_groups, memory_budget=memory_budget
+            ),
+        )
 
-        outliers = outlier_mask(
-            window_group_sums(
-                peak_windows, signal_tracks, signal_groups, memory_budget=memory_budget
+    key = None
+    if dynamic:
+        # A scratch store is removed at once if the build fails, and
+        # otherwise kept until the process exits, as `owned_scratch_dir`
+        # states.
+        with contextlib.ExitStack() as stack:
+            store_dir = None
+            if alignment_mode == "dynamic_cached":
+                if cache_dir is False:
+                    store_dir = stack.enter_context(owned_scratch_dir(scratch_dir))
+                elif cache_dir is None:
+                    store_dir = default_cache_dir()
+                else:
+                    store_dir = os.fspath(cache_dir)
+            peak_windows, negative_windows, signal_cache, control_cache, n_outliers = (
+                _dynamic_windows(
+                    readable(peaks, jitter, summits),
+                    readable(negatives, 0, False),
+                    kept,
+                    signal_tracks,
+                    signal_groups,
+                    control_tracks,
+                    sequences,
+                    store_dir,
+                    verbose,
+                )
             )
-        )
-        peak_windows = peak_windows.filter(~outliers.numpy())
-        # Refused here, ahead of the grouping and the commit, so a
-        # configuration that keeps nothing persists no entry.
-        if len(peak_windows) == 0:
-            raise ValueError(
-                "no peak is kept by the filters; there is nothing to draw from"
+    else:
+        # The default the docstring states: scratch, i.e., `None` to the
+        # block below, only where nothing persists.
+        if track_dir is None and cache_dir is not False:
+            track_dir = default_cache_dir("tracks")
+        # Every track is read by the end of the block, so tracks piled up
+        # into a scratch directory are not needed past it.
+        with managed_track_dir_factory(track_dir, scratch_dir) as track_dir_factory:
+            (signal_tracks, signal_groups), (control_tracks, control_groups) = (
+                resolve_alignments(
+                    [(signal_tracks, signal_groups), (control_tracks, control_groups)],
+                    sequences,
+                    track_dir_factory,
+                    verbose=verbose,
+                )
             )
-        PeakNegativeMixSampler.validate_arguments(
-            negative_ratio, jitter, len(negative_windows)
-        )
-        return peak_windows, negative_windows, int(outliers.sum())
-
-    # The default the docstring states: scratch, i.e., `None` to the
-    # block below, only where nothing persists.
-    if track_dir is None and cache_dir is not False:
-        track_dir = default_cache_dir("tracks")
-    # Every track is read by the end of the block, so tracks piled up
-    # into a scratch directory are not needed past it.
-    with managed_track_dir_factory(track_dir, scratch_dir) as track_dir_factory:
-        (signal_tracks, signal_groups), (control_tracks, control_groups) = (
-            resolve_alignments(
-                [(signal_tracks, signal_groups), (control_tracks, control_groups)],
-                sequences,
-                track_dir_factory,
-                verbose=verbose,
+            if cache_dir is not False:
+                key = window_cache_key(
+                    signal_tracks,
+                    sequences,
+                    peaks,
+                    negatives,
+                    chroms=chroms,
+                    in_window=in_window,
+                    out_window=out_window,
+                    max_jitter=jitter,
+                    summits=summits,
+                    exclusion_lists=exclusion_lists,
+                    min_counts=min_counts,
+                    max_counts=max_counts,
+                    signal_groups=signal_groups,
+                    controls=control_tracks,
+                    control_groups=control_groups,
+                )
+            peak_windows, negative_windows, signal_cache, control_cache, n_outliers = (
+                window_cache(
+                    key,
+                    kept_windows,
+                    signal_tracks,
+                    control_tracks,
+                    cache_dir=None if cache_dir is False else cache_dir,
+                    residency=cache_residency,
+                    scratch_dir=scratch_dir,
+                    verbose=verbose,
+                    memory_budget=memory_budget,
+                    world_size=world_size,
+                )
             )
-        )
-        key = None
-        if cache_dir is not False:
-            key = window_cache_key(
-                signal_tracks,
-                sequences,
-                peaks,
-                negatives,
-                chroms=chroms,
-                in_window=in_window,
-                out_window=out_window,
-                max_jitter=jitter,
-                summits=summits,
-                exclusion_lists=exclusion_lists,
-                min_counts=min_counts,
-                max_counts=max_counts,
-                signal_groups=signal_groups,
-                controls=control_tracks,
-                control_groups=control_groups,
-            )
-        peak_windows, negative_windows, signal_cache, control_cache, n_outliers = (
-            window_cache(
-                key,
-                kept_windows,
-                signal_tracks,
-                control_tracks,
-                cache_dir=None if cache_dir is False else cache_dir,
-                residency=cache_residency,
-                scratch_dir=scratch_dir,
-                verbose=verbose,
-                memory_budget=memory_budget,
-                world_size=world_size,
-            )
-        )
 
     if verbose and n_outliers is not None:
         print(
@@ -708,6 +892,10 @@ def build_training_loader(
         pin_memory=pin_memory,
         persistent_workers=num_workers > 0,
         timeout=timeout,
+        # Workers that never inherit the engine; the notes say why.
+        multiprocessing_context=(
+            _engine_free_context() if dynamic and num_workers > 0 else None
+        ),
     )
     return RechunkedLoader(loader, step)
 
@@ -827,4 +1015,118 @@ def sample_nbytes(dataset):
         4 * dataset.in_window * torch.int8.itemsize
         + floats * torch.float32.itemsize
         + torch.int64.itemsize
+    )
+
+
+def _alignment_group_sizes(label, tracks, group_sizes):
+    """The channel group sizes a specification read per window reads as.
+
+    Every track must be a `quadrat.managed.Alignments` that
+    `quadrat.dynamic.require_alignment_channels` accepts, and a stranded
+    one is a group of its own, as `quadrat.managed.alignment_groups`
+    refuses it otherwise; each group is as wide as the channels its
+    alignments make. Nothing is read.
+    """
+
+    require_alignment_channels(tracks, label)
+    return [
+        sum(track.n_channels for track in group)
+        for group in alignment_groups(tracks, group_sizes)
+    ]
+
+
+def _engine_free_context():
+    """A start method whose workers inherit no engine runtime: ``forkserver`` where there is one."""
+
+    methods = multiprocessing.get_all_start_methods()
+    return multiprocessing.get_context(
+        "forkserver" if "forkserver" in methods else "spawn"
+    )
+
+
+def _dynamic_windows(
+    peak_windows,
+    negative_windows,
+    kept,
+    signals,
+    signal_groups,
+    controls,
+    sequences,
+    store_dir,
+    verbose,
+):
+    """The kept windows and their readers, for a loader reading alignments per window.
+
+    ``kept`` is `build_training_loader`'s filter over the readable
+    windows, given their totals as the readers' ``read`` answers them,
+    each window read once however many filters weigh it, `_TOTALS_CHUNK`
+    windows at a time. ``store_dir`` is where the readers keep their stores, or
+    ``None`` to keep nothing and read every draw from the alignments.
+
+    :returns: ``(peak_windows, negative_windows, signal_reader,
+        control_reader, n_outliers)``, the fourth ``None`` without
+        controls.
+    """
+
+    # Each window's row of the readers below, carried through the
+    # filters; negatives follow the peaks, as `joint_windows` lays
+    # them out.
+    peak_windows = peak_windows.with_row_index("_row")
+    negative_windows = negative_windows.with_row_index("_row", offset=len(peak_windows))
+    joint = joint_windows(peak_windows, negative_windows)
+
+    def reader(channels, bound_columns, kind):
+        windows = AlignmentWindows(
+            channels,
+            sequences,
+            joint["chrom"].to_list(),
+            joint[bound_columns[0]].to_numpy(),
+            joint[bound_columns[1]].to_numpy(),
+        )
+        if store_dir is None:
+            return windows
+        store = FilledWindows.open(windows, store_dir)
+        if verbose:
+            print("Keeping each window's {} sites at {}".format(kind, store.root))
+        return store
+
+    signal_reader = reader(signals, ("sig_start", "sig_end"), "signal")
+    control_reader = (
+        None if controls is None else reader(controls, ("in_start", "in_end"), "control")
+    )
+    if store_dir is None and control_reader is not None:
+        # Read here, where every draw needs it, so the workers' copies
+        # inherit it; the signals' is read by the totals below.
+        control_reader.reaches()
+
+    # Each window's per-channel totals, read once and shared by the
+    # count band and the outlier mask.
+    read = numpy.zeros((len(joint), signal_reader.n_channels), dtype=numpy.float64)
+    filled = numpy.zeros(len(joint), dtype=bool)
+
+    def totals(windows):
+        rows = windows["_row"].to_numpy().astype(numpy.int64)
+        missing = rows[~filled[rows]]
+        for first in range(0, len(missing), _TOTALS_CHUNK):
+            chunk = missing[first : first + _TOTALS_CHUNK]
+            for row, (_, row_totals) in zip(chunk, signal_reader.read(chunk)):
+                read[row] = row_totals
+            filled[chunk] = True
+        return read[rows]
+
+    peak_windows, negative_windows, n_outliers = kept(
+        peak_windows,
+        negative_windows,
+        lambda windows: totals(windows)[:, 0].astype(numpy.float32),
+        lambda windows: group_totals(totals(windows), signal_groups),
+    )
+    picked = numpy.concatenate(
+        [peak_windows["_row"].to_numpy(), negative_windows["_row"].to_numpy()]
+    )
+    return (
+        peak_windows.drop("_row"),
+        negative_windows.drop("_row"),
+        signal_reader.subset(picked),
+        None if control_reader is None else control_reader.subset(picked),
+        n_outliers,
     )

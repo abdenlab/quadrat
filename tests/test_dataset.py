@@ -18,6 +18,7 @@ fundamental failure.
 """
 
 import pickle
+import types
 from types import MappingProxyType
 
 import numpy
@@ -597,6 +598,44 @@ class TestLocusDataset:
         with pytest.raises(ValueError, match="through signal_cache, and none was given"):
             dataset.LocusDataset(
                 peak_windows, negative_windows, None, None, IN_WINDOW, OUT_WINDOW
+            )
+
+    @pytest.mark.parametrize("label", ["signal_cache", "control_cache"])
+    def test___init___should_refuse_a_reader_with_no_windows(self, corpus, label):
+        """Test that a reader the dataset cannot read a fetch through is refused.
+
+        Given:
+            A dataset's arguments with one reader replaced by an object
+            answering the counts and ``window`` but not ``windows``.
+        When:
+            The dataset is constructed.
+        Then:
+            It should raise `TypeError` naming the reader.
+        """
+
+        # Arrange
+        built = build_dataset(corpus, signal_groups=[1], control_groups=[1])
+        real = getattr(built, label)
+        stub = types.SimpleNamespace(
+            n_channels=real.n_channels, n_windows=real.n_windows, window=real.window
+        )
+        readers = {
+            "signal_cache": built.signal_cache,
+            "control_cache": built.control_cache,
+            label: stub,
+        }
+        peak_windows, negative_windows = kept_windows(corpus)
+
+        # Act & assert
+        with pytest.raises(TypeError, match=label):
+            dataset.LocusDataset(
+                peak_windows,
+                negative_windows,
+                stores.SequenceStore(corpus.fasta),
+                readers["signal_cache"],
+                corpus.in_window,
+                corpus.out_window,
+                control_cache=readers["control_cache"],
             )
 
     def test___init___should_accept_an_empty_negative_set(self, corpus):
@@ -1494,6 +1533,84 @@ class TestLocusDataset:
             plan = sampler.plan(epoch)
             first = torch.stack([reader[plan[slot]][0] for slot in range(batch_size)])
             assert torch.equal(expected[0][0], first)
+
+    def test___getitems___should_answer_what_indexing_answers_draw_by_draw(self, corpus):
+        """Test that reading draws together answers what reading each answers.
+
+        Given:
+            A dataset with grouped signal and control channels and a
+            sampler mirroring about half its draws.
+        When:
+            The first sixteen slots of an epoch's plan are fetched
+            together, as a loader fetches a batch.
+        Then:
+            Each sample should equal, tensor for tensor, what indexing
+            by its slot answers.
+        """
+
+        # Arrange
+        reader = build_dataset(corpus, signal_groups=[1, 2], control_groups=[2])
+        reader.sampler = sampling.PeakNegativeMixSampler(
+            reader.n_peaks,
+            reader.n_negatives,
+            negative_ratio=0.5,
+            max_jitter=MAX_JITTER,
+            reverse_complement=True,
+            random_state=3,
+        )
+        draws = [(0, slot) for slot in range(16)]
+
+        fetches = torch.utils.data.DataLoader(
+            reader, batch_sampler=[draws], collate_fn=lambda samples: samples
+        )
+
+        # Act
+        (together,) = list(fetches)
+
+        # Assert
+        for draw, sample in zip(draws, together):
+            alone = reader[draw]
+            assert len(sample) == len(alone) == 4
+            for left, right in zip(sample[:3], alone[:3]):
+                assert torch.equal(left, right)
+            assert sample[3] == alone[3]
+
+    def test___getitems___should_read_every_draws_signal_in_one_call(
+        self, corpus, mocker
+    ):
+        """Test that a fetch's signal is asked of its reader once.
+
+        Given:
+            A dataset with a sampler, its signal reader's ``windows``
+            spied on.
+        When:
+            Eight slots are fetched together, as a loader fetches a batch.
+        Then:
+            ``windows`` should be called once, with all eight rows.
+        """
+
+        # Arrange
+        reader = build_dataset(corpus, signal_groups=[1, 2])
+        reader.sampler = sampling.PeakNegativeMixSampler(
+            reader.n_peaks,
+            reader.n_negatives,
+            negative_ratio=0.5,
+            max_jitter=MAX_JITTER,
+            random_state=4,
+        )
+        spy = mocker.spy(reader.signal_cache, "windows")
+        fetches = torch.utils.data.DataLoader(
+            reader,
+            batch_sampler=[[(0, slot) for slot in range(8)]],
+            collate_fn=lambda samples: samples,
+        )
+
+        # Act
+        list(fetches)
+
+        # Assert
+        assert spy.call_count == 1
+        assert len(spy.call_args.args[0]) == 8
 
     @pytest.mark.workers
     def test___getitem___should_answer_the_same_batches_from_one_worker_and_many(

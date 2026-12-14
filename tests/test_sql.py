@@ -306,3 +306,120 @@ def test_pileup_sql_should_not_read_the_cigar_under_a_counts_rule(position):
 
     # Assert
     assert "cigar" not in query
+
+
+def test_pileup_sql_should_drop_a_table_with_no_region():
+    """Test the tables a query restricted to regions reads.
+
+    Given:
+        Two tables, and regions for the first alone.
+    When:
+        The query is built with those regions.
+    Then:
+        The first should be read and the second not.
+    """
+
+    # Act
+    actual = sql.pileup_sql(
+        ["first", "second"], Aggregate(), regions={"first": [("chr1", 0, 10)]}
+    )
+
+    # Assert
+    assert "FROM first" in actual and "FROM second" not in actual
+
+
+def test_pileup_sql_should_return_none_for_regions_on_no_table():
+    """Test a query restricted to regions no table has.
+
+    Given:
+        Two tables, and no region for either.
+    When:
+        The query is built with those regions.
+    Then:
+        There should be no query.
+    """
+
+    # Act
+    actual = sql.pileup_sql(["first", "second"], Aggregate(), regions={})
+
+    # Assert
+    assert actual is None
+
+
+@pytest.mark.parametrize("position", ["five_prime", "span"])
+def test_pileup_sql_should_read_each_region_by_literal_bounds_on_start(position):
+    """Test the shape of a region's read, which is what reaches the index.
+
+    Given:
+        Two regions on two contigs, under a counts rule and under the
+        coverage rule.
+    When:
+        The query is built with them.
+    Then:
+        Each should be read by its own branch, a literal contig and two
+        literal bounds on ``start``, joined by ``UNION ALL``.
+    """
+
+    # Act
+    query = sql.pileup_sql(
+        ["t"],
+        Aggregate(position=position),
+        regions={"t": [("chr1", 5, 50), ("chr2", 0, 7)]},
+    )
+
+    # Assert
+    for chrom, lo, hi in (("chr1", 5, 50), ("chr2", 0, 7)):
+        assert (
+            "SELECT * FROM t WHERE chrom = '{}' AND start >= {} AND start < {}".format(
+                chrom, lo, hi
+            )
+            in query
+        )
+    assert re.search(r"start < 50 UNION ALL SELECT \* FROM t", query)
+
+
+def test_pileup_sql_should_refuse_regions_that_overlap_on_a_contig():
+    """Test that regions which would read a record twice are refused.
+
+    Given:
+        Two regions of one table that overlap on a contig.
+    When:
+        The query is built with them.
+    Then:
+        It should raise `ValueError` naming the table and the contig.
+    """
+
+    # Act & assert
+    with pytest.raises(ValueError, match="t.*chr1"):
+        sql.pileup_sql(
+            ["t"], Aggregate(), regions={"t": [("chr1", 0, 50), ("chr1", 40, 90)]}
+        )
+
+
+def test_record_filters_should_be_the_filter_every_branch_applies():
+    """Test that the record filter is the one a pileup's branches apply.
+
+    Given:
+        An aggregate with every filter clause set.
+    When:
+        Its record filter is built, and its pileup query over two tables.
+    Then:
+        The filter should be in each table's branch.
+    """
+
+    # Arrange
+    aggregate = Aggregate(
+        exclude_flags=0x400,
+        require_flags=0x40,
+        min_mapq=5,
+        min_template_length=10,
+        max_template_length=500,
+        position="midpoint",
+    )
+
+    # Act
+    clauses = sql.record_filters(aggregate)
+    query = sql.pileup_sql(["t", "u"], aggregate)
+
+    # Assert
+    assert query.count(" AND ".join(clauses)) == 2

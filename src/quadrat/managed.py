@@ -1,7 +1,9 @@
 """Tracks the training loader piles up itself, from the alignments it is given.
 
 Provides `Alignments`, a channel stated as the alignments it is piled
-up from rather than as a track; `managed_tracks`, which piles one up
+up from rather than as a track; `alignment_groups`, which splits a track
+specification into its groups and refuses a stranded `Alignments`
+grouped with anything else; `managed_tracks`, which piles one up
 into an entry keyed by what decides its contents, or finds the entry
 already there; `alignments_key`, that key; `resolve_alignments`,
 which replaces every `Alignments` in a track specification by the
@@ -100,6 +102,12 @@ class Alignments:
                 "Aggregate; got {}.".format(type(self.aggregate).__name__)
             )
         object.__setattr__(self, "paths", tuple(paths))
+
+    @property
+    def n_channels(self):
+        """Return how many channels the alignments make: ``1`` unstranded, ``2`` stranded."""
+
+        return 1 if self.aggregate.unstranded else 2
 
 
 def alignments_key(alignments, sequences):
@@ -306,24 +314,10 @@ def resolve_alignments(specifications, sequences, track_dir_factory, verbose=Fal
         unchanged, with nothing piled up for a later `Alignments`.
     """
 
-    grouped = []
-    for tracks, group_sizes in specifications:
-        groups = []
-        position = 0
-        for size in group_sizes if tracks is not None else ():
-            group = tracks[position : position + size]
-            position += size
-            if size > 1 and any(
-                isinstance(track, Alignments) and not track.aggregate.unstranded
-                for track in group
-            ):
-                raise ValueError(
-                    "a stranded Alignments is a signal group of its own, its + and "
-                    "- channels: give it as an entry by itself rather than inside "
-                    "a group of {}.".format(size)
-                )
-            groups.append(group)
-        grouped.append((tracks, group_sizes, groups))
+    grouped = [
+        (tracks, group_sizes, alignment_groups(tracks, group_sizes))
+        for tracks, group_sizes in specifications
+    ]
 
     resolved = []
     for tracks, group_sizes, groups in grouped:
@@ -347,6 +341,37 @@ def resolve_alignments(specifications, sequences, track_dir_factory, verbose=Fal
             sizes.append(len(expanded))
         resolved.append((expanded_tracks, sizes))
     return resolved
+
+
+def alignment_groups(tracks, group_sizes):
+    """Return a track specification's groups, refusing a stranded `Alignments` in one of more.
+
+    :param tracks: The tracks, as `quadrat.groups.normalize_signal_groups`
+        answers them, or ``None``.
+    :param group_sizes: The size of each group, likewise.
+    :returns: A `list` of groups, each a `list` of the tracks it holds,
+        in order; empty for ``None``.
+    :raises ValueError: if a stranded `Alignments` shares its group
+        with any other track, which would make its two channels part
+        of a larger group that a mirrored draw reverses as a whole.
+    """
+
+    groups = []
+    position = 0
+    for size in group_sizes if tracks is not None else ():
+        group = list(tracks[position : position + size])
+        position += size
+        if size > 1 and any(
+            isinstance(track, Alignments) and not track.aggregate.unstranded
+            for track in group
+        ):
+            raise ValueError(
+                "a stranded Alignments is a signal group of its own, its + and "
+                "- channels: give it as an entry by itself rather than inside "
+                "a group of {}.".format(size)
+            )
+        groups.append(group)
+    return groups
 
 
 def _is_complete(root, key, paths):

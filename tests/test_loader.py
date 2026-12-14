@@ -28,6 +28,7 @@ fundamental failure.
 
 import copy
 import hashlib
+import json
 import math
 import multiprocessing
 import os
@@ -50,6 +51,7 @@ from quadrat import (
     Aggregate,
     cache,
     dataset,
+    dynamic,
     groups,
     loader,
     loci,
@@ -492,6 +494,37 @@ def direct_dataset(corpus, signals, controls=None):
                 bound_columns=("in_start", "in_end"),
                 residency="memory",
             )
+        ),
+    )
+
+
+def stream_bytes(batches):
+    """Return every tensor of a drained stream as bytes, in order."""
+
+    return [
+        tensor.contiguous().numpy().tobytes() for batch in batches for tensor in batch
+    ]
+
+
+def alignment_arguments(corpus, **overrides):
+    """Return loader arguments reading a corpus's alignments, with ``overrides`` applied.
+
+    The signal is the alignments stranded, a group of its own, and the
+    control the same alignments pooled; a count floor of one drops the
+    loci holding nothing.
+    """
+
+    return arguments(
+        corpus,
+        **dict(
+            {
+                "signals": [managed.Alignments(corpus.bams)],
+                "controls": [
+                    managed.Alignments(corpus.bams, Aggregate(unstranded=True))
+                ],
+                "min_counts": 1,
+            },
+            **overrides,
         ),
     )
 
@@ -3667,3 +3700,516 @@ def test_build_training_loader_should_refuse_a_control_group_before_piling_up_si
     with pytest.raises(ValueError, match="a signal group of its own"):
         loader.build_training_loader(**given)
     assert not os.path.exists(os.path.dirname(cache.default_cache_dir("tracks")))
+
+
+@pytest.mark.parametrize("scale", [1.0, 1 / 3], ids=["whole", "third"])
+@pytest.mark.parametrize("mode", ["dynamic_cached", "dynamic"])
+def test_build_training_loader_should_yield_the_pileup_stream_in_every_alignment_mode(
+    alignment_corpus, tmp_path, mode, scale
+):
+    """Test that the three ways of reading alignments draw the same batches.
+
+    Given:
+        Alignments as a stranded signal and a pooled control at a whole
+        or a fractional scale, a count floor, and one seed.
+    When:
+        A loader is built with ``alignment_mode`` ``"pileup"`` and with
+        each dynamic mode, and two epochs are drawn from each.
+    Then:
+        The two streams should hold the same bytes, tensor for tensor,
+        and the loaders should keep the same loci.
+    """
+
+    # Arrange
+    given = alignment_arguments(
+        alignment_corpus,
+        cache_dir=str(tmp_path / "cache"),
+        signals=[
+            managed.Alignments(alignment_corpus.bams, Aggregate(scale_factor=scale))
+        ],
+        controls=[
+            managed.Alignments(
+                alignment_corpus.bams,
+                Aggregate(position="span", unstranded=True, scale_factor=scale),
+            )
+        ],
+    )
+    piled = loader.build_training_loader(**given)
+
+    # Act
+    read = loader.build_training_loader(**dict(given, alignment_mode=mode))
+
+    # Assert
+    assert read.dataset.n_peaks == piled.dataset.n_peaks
+    assert read.dataset.n_negatives == piled.dataset.n_negatives
+    assert read.dataset.signal_groups == piled.dataset.signal_groups == (2,)
+    assert stream_bytes(drain(read)) == stream_bytes(drain(piled))
+
+
+@pytest.mark.workers
+def test_build_training_loader_should_yield_the_pileup_stream_from_workers_sharing_one_store(
+    alignment_corpus, tmp_path
+):
+    """Test the cached mode under workers.
+
+    Given:
+        Alignments as a stranded signal and a pooled control, and one
+        seed.
+    When:
+        A loader is built with ``"dynamic_cached"`` and two workers,
+        and two epochs are drawn, beside a ``"pileup"`` loader drawn in
+        process.
+    Then:
+        The two streams should hold the same bytes; there should be two
+        stores, the control's (its one pooled channel) empty when the
+        loader is built, the totals reading only the signal's, and
+        filled by the workers; and each store should hold one record
+        per window it filled, end to end, in the layout
+        `quadrat.dynamic.FilledWindows` states.
+    """
+
+    # Arrange
+    root = tmp_path / "cache"
+    given = alignment_arguments(alignment_corpus, cache_dir=str(root))
+    piled = loader.build_training_loader(**given)
+    read = loader.build_training_loader(
+        **dict(
+            given, alignment_mode="dynamic_cached", num_workers=2, timeout=WORKER_TIMEOUT
+        )
+    )
+    stores = [
+        root / name for name in os.listdir(root) if (root / name / "store.json").exists()
+    ]
+    (control,) = [
+        store
+        for store in stores
+        if json.loads((store / "store.json").read_text())["n_channels"] == 1
+    ]
+    built = numpy.load(control / "index.npy").copy()
+
+    # Act
+    batches = drain(read)
+
+    # Assert
+    assert stream_bytes(batches) == stream_bytes(drain(piled))
+    assert len(stores) == 2
+    assert not built.any()
+    for store in stores:
+        index = numpy.load(store / "index.npy")
+        assert (index > 0).any()
+        starts = numpy.sort(index[index > 0] - 1)
+        with open(store / "sites.bin", "rb") as handle:
+            data = handle.read()
+        # Walk the records end to end: one per filled window, no gaps.
+        n_channels = json.loads((store / "store.json").read_text())["n_channels"]
+        at, walked = 0, []
+        while at < len(data):
+            walked.append(at)
+            n = int(numpy.frombuffer(data, dtype="<i8", count=2, offset=at)[1])
+            at += 16 + 8 * n_channels + 10 * n
+        assert walked == starts.tolist()
+
+
+@pytest.mark.workers
+def test_build_training_loader_should_yield_the_pileup_stream_from_workers_reading_every_draw(
+    alignment_corpus, tmp_path
+):
+    """Test the uncached mode under workers.
+
+    Given:
+        Alignments as a stranded signal and a pooled control, and one
+        seed.
+    When:
+        A loader is built with ``"dynamic"`` and two workers, and two
+        epochs are drawn, beside a ``"pileup"`` loader drawn in process.
+    Then:
+        The two streams should hold the same bytes.
+    """
+
+    # Arrange
+    given = alignment_arguments(alignment_corpus, cache_dir=False)
+    piled = loader.build_training_loader(**given)
+    read = loader.build_training_loader(
+        **dict(given, alignment_mode="dynamic", num_workers=2, timeout=WORKER_TIMEOUT)
+    )
+
+    # Act
+    batches = drain(read)
+
+    # Assert
+    assert stream_bytes(batches) == stream_bytes(drain(piled))
+
+
+def test_build_training_loader_should_write_nothing_when_reading_every_draw(
+    alignment_corpus, tmp_path
+):
+    """Test that the uncached dynamic mode writes no file.
+
+    Given:
+        Alignments as signal and control, a named ``cache_dir``,
+        ``track_dir`` and ``scratch_dir``.
+    When:
+        A loader is built with ``alignment_mode="dynamic"`` and drawn
+        from.
+    Then:
+        None of the three directories nor the cache root should exist.
+    """
+
+    # Arrange
+    named = {name: tmp_path / name for name in ("cache_dir", "track_dir", "scratch_dir")}
+
+    # Act
+    built = loader.build_training_loader(
+        **alignment_arguments(
+            alignment_corpus,
+            alignment_mode="dynamic",
+            **{name: str(path) for name, path in named.items()},
+        )
+    )
+    drain(built, n_epochs=1)
+
+    # Assert
+    for path in named.values():
+        assert not path.exists()
+    assert not os.path.exists(os.path.dirname(cache.default_cache_dir("tracks")))
+
+
+def test_build_training_loader_should_keep_window_stores_and_no_track_when_cached(
+    alignment_corpus, tmp_path
+):
+    """Test what the cached dynamic mode writes.
+
+    Given:
+        Alignments as signal and control, and a named ``cache_dir`` and
+        ``track_dir``.
+    When:
+        A loader is built with ``alignment_mode="dynamic_cached"`` and
+        drawn from.
+    Then:
+        ``cache_dir`` should hold one store for the signal and one for
+        the control, and ``track_dir`` should not exist.
+    """
+
+    # Arrange
+    root, tracks = tmp_path / "cache", tmp_path / "tracks"
+
+    # Act
+    built = loader.build_training_loader(
+        **alignment_arguments(
+            alignment_corpus,
+            alignment_mode="dynamic_cached",
+            cache_dir=str(root),
+            track_dir=str(tracks),
+        )
+    )
+    drain(built, n_epochs=1)
+
+    # Assert
+    stores = [name for name in os.listdir(root) if (root / name / "store.json").exists()]
+    assert len(stores) == 2
+    assert not tracks.exists()
+
+
+def test_build_training_loader_should_resume_its_stores_on_a_second_build(
+    alignment_corpus, tmp_path, mocker
+):
+    """Test that a second cached build reads the stores the first filled.
+
+    Given:
+        A cached dynamic loader built and drawn from for two epochs.
+    When:
+        A second is built with the same arguments and drawn from for
+        the same two epochs.
+    Then:
+        Its stream should equal the first's; the stores should be the
+        same, each the same file, grown by nothing; and no alignment
+        should be registered with the engine, every window being read
+        from a store.
+    """
+
+    # Arrange
+    root = tmp_path / "cache"
+    given = alignment_arguments(
+        alignment_corpus, alignment_mode="dynamic_cached", cache_dir=str(root)
+    )
+    first = drain(loader.build_training_loader(**given))
+    files = {
+        name: (stat.st_ino, stat.st_size)
+        for name in os.listdir(root)
+        for stat in [os.stat(root / name / "sites.bin")]
+    }
+    registered = mocker.spy(dynamic, "register_alignments")
+
+    # Act
+    second = drain(loader.build_training_loader(**given))
+
+    # Assert
+    assert stream_bytes(second) == stream_bytes(first)
+    assert sorted(os.listdir(root)) == sorted(files)
+    assert registered.call_count == 0
+    assert {
+        name: (stat.st_ino, stat.st_size)
+        for name in files
+        for stat in [os.stat(root / name / "sites.bin")]
+    } == files
+
+
+def test_build_training_loader_should_keep_a_cached_store_in_scratch_when_nothing_persists(
+    alignment_corpus, tmp_path
+):
+    """Test the cached dynamic mode with ``cache_dir=False``.
+
+    Given:
+        Alignments as signal and control, ``cache_dir=False`` and a
+        named ``scratch_dir``.
+    When:
+        A loader is built with ``alignment_mode="dynamic_cached"`` and
+        drawn from.
+    Then:
+        Its stores should be in one directory under ``scratch_dir``,
+        and nothing should exist under the cache root.
+    """
+
+    # Arrange
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    # Act
+    built = loader.build_training_loader(
+        **alignment_arguments(
+            alignment_corpus,
+            alignment_mode="dynamic_cached",
+            cache_dir=False,
+            scratch_dir=str(scratch),
+        )
+    )
+    drain(built, n_epochs=1)
+
+    # Assert
+    (made,) = scratch.iterdir()
+    assert len([name for name in made.iterdir() if (name / "store.json").exists()]) == 2
+    assert not os.path.exists(os.path.dirname(cache.default_cache_dir("tracks")))
+
+
+def test_build_training_loader_should_remove_its_scratch_store_when_the_build_fails(
+    alignment_corpus, tmp_path
+):
+    """Test that a failed cached build with ``cache_dir=False`` keeps nothing.
+
+    Given:
+        Alignments as signal and control, ``cache_dir=False``, a named
+        ``scratch_dir`` and a count floor no window meets.
+    When:
+        A loader is built with ``alignment_mode="dynamic_cached"``.
+    Then:
+        It should raise `ValueError`, and ``scratch_dir`` should be
+        empty.
+    """
+
+    # Arrange
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    # Act & assert
+    with pytest.raises(ValueError, match="no peak is kept"):
+        loader.build_training_loader(
+            **alignment_arguments(
+                alignment_corpus,
+                alignment_mode="dynamic_cached",
+                cache_dir=False,
+                scratch_dir=str(scratch),
+                min_counts=10**9,
+            )
+        )
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error", "match"),
+    [
+        ({"alignment_mode": "lazy"}, ValueError, "alignment_mode is one of"),
+        (
+            {"alignment_mode": "dynamic", "controls": ["t0.track.parquet"]},
+            TypeError,
+            "controls holds",
+        ),
+        (
+            {
+                "alignment_mode": "dynamic_cached",
+                "signals": [["t0.track.parquet", "t1.track.parquet"]],
+            },
+            TypeError,
+            "signals holds",
+        ),
+    ],
+    ids=["unknown-mode", "track-control", "track-signal"],
+)
+def test_build_training_loader_should_refuse_what_a_dynamic_mode_cannot_read(
+    alignment_corpus, overrides, error, match
+):
+    """Test the refusals the alignment modes add.
+
+    Given:
+        An unknown ``alignment_mode``, or a dynamic mode with a channel
+        that is not an `quadrat.managed.Alignments`.
+    When:
+        The loader is built.
+    Then:
+        It should raise `ValueError` for the mode, or `TypeError` for
+        the channel, naming what is refused.
+    """
+
+    # Arrange
+    given = alignment_arguments(alignment_corpus, **overrides)
+
+    # Act & assert
+    with pytest.raises(error, match=match):
+        loader.build_training_loader(**given)
+
+
+def test_build_training_loader_should_refuse_a_stranded_alignments_grouped_in_a_dynamic_mode(
+    alignment_corpus,
+):
+    """Test the group rule in a dynamic mode.
+
+    Given:
+        A stranded `quadrat.managed.Alignments` inside a group of two.
+    When:
+        The loader is built with ``alignment_mode="dynamic"``.
+    Then:
+        It should raise `ValueError` naming the group, as the pileup
+        mode does.
+    """
+
+    # Arrange
+    channel = managed.Alignments(alignment_corpus.bams)
+    given = alignment_arguments(
+        alignment_corpus, alignment_mode="dynamic", signals=[[channel, channel]]
+    )
+
+    # Act & assert
+    with pytest.raises(ValueError, match="group of its own"):
+        loader.build_training_loader(**given)
+
+
+def test_build_training_loader_should_keep_a_cached_store_under_the_default_directory(
+    alignment_corpus,
+):
+    """Test the cached dynamic mode with ``cache_dir`` left at its default.
+
+    Given:
+        Alignments as signal and control, and no ``cache_dir``.
+    When:
+        A loader is built with ``alignment_mode="dynamic_cached"`` and
+        drawn from.
+    Then:
+        `quadrat.cache.default_cache_dir` should hold a store for the
+        signal and one for the control, and no track should be written.
+    """
+
+    # Act
+    built = loader.build_training_loader(
+        **alignment_arguments(alignment_corpus, alignment_mode="dynamic_cached")
+    )
+    drain(built, n_epochs=1)
+
+    # Assert
+    root = cache.default_cache_dir()
+    stores = [
+        name
+        for name in os.listdir(root)
+        if os.path.exists(os.path.join(root, name, "store.json"))
+    ]
+    assert len(stores) == 2
+    assert not os.path.exists(cache.default_cache_dir("tracks"))
+
+
+@pytest.mark.parametrize("mode", ["dynamic_cached", "dynamic"])
+def test_build_training_loader_should_refuse_a_control_before_reading_any_alignment(
+    alignment_corpus, tmp_path, mocker, mode
+):
+    """Test that every channel is checked before a dynamic mode reads anything.
+
+    Given:
+        A valid signal, and a control counting midpoints with no
+        template-length ceiling.
+    When:
+        The loader is built in a dynamic mode with a named ``cache_dir``.
+    Then:
+        It should raise `ValueError` naming ``max_template_length``,
+        having registered no alignment and made no store.
+    """
+
+    # Arrange
+    registered = mocker.spy(dynamic, "register_alignments")
+    root = tmp_path / "cache"
+    given = alignment_arguments(
+        alignment_corpus,
+        alignment_mode=mode,
+        cache_dir=str(root),
+        controls=[
+            managed.Alignments(alignment_corpus.bams, Aggregate(position="midpoint"))
+        ],
+    )
+
+    # Act & assert
+    with pytest.raises(ValueError, match="max_template_length"):
+        loader.build_training_loader(**given)
+    assert registered.call_count == 0
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("mode", ["dynamic_cached", "dynamic"])
+def test_build_training_loader_should_start_dynamic_workers_without_forking_the_engine(
+    alignment_corpus, tmp_path, mode
+):
+    """Test how a dynamic loader's workers are started.
+
+    Given:
+        Alignments as signal and control, and two workers.
+    When:
+        The loader is built in a dynamic mode.
+    Then:
+        Its workers should start by ``forkserver`` or ``spawn``.
+    """
+
+    # Act
+    built = loader.build_training_loader(
+        **alignment_arguments(
+            alignment_corpus,
+            alignment_mode=mode,
+            cache_dir=str(tmp_path / "cache"),
+            num_workers=2,
+        )
+    )
+
+    # Assert
+    assert built.loader.multiprocessing_context.get_start_method() in (
+        "forkserver",
+        "spawn",
+    )
+
+
+def test_build_training_loader_should_keep_the_default_start_method_when_piling_up(
+    alignment_corpus, tmp_path
+):
+    """Test how a pileup loader's workers are started.
+
+    Given:
+        Alignments as signal and control, and two workers.
+    When:
+        The loader is built in the ``"pileup"`` mode.
+    Then:
+        It should name no start method, so its workers start by the
+        default.
+    """
+
+    # Act
+    built = loader.build_training_loader(
+        **alignment_arguments(
+            alignment_corpus, cache_dir=str(tmp_path / "cache"), num_workers=2
+        )
+    )
+
+    # Assert
+    assert built.loader.multiprocessing_context is None
