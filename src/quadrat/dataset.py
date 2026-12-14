@@ -84,9 +84,10 @@ class LocusDataset(torch.utils.data.Dataset):
         answering ``window(chrom, start, end)`` as
         `quadrat.stores.SequenceStore` does.
     :param signal_cache: The signal reader, i.e., anything answering
-        ``n_channels``, ``n_windows`` and ``window(index, jitter, length,
-        reverse_complement, perm)`` as `quadrat.cache.WindowSignalCache`
-        does, built over the `quadrat.cache.joint_windows` of the two
+        ``n_channels``, ``n_windows`` and ``windows(indices, jitters,
+        length, reverse_complements, perm)`` as
+        `quadrat.cache.SiteReader.windows` states the contract. A `quadrat.cache.WindowSignalCache` is
+        one, built over the `quadrat.cache.joint_windows` of the two
         frames between their ``sig_start`` and ``sig_end``. Kept as the
         read-only attribute of the same name.
     :param in_window: The input window's width, in bases, kept as the
@@ -114,7 +115,8 @@ class LocusDataset(torch.utils.data.Dataset):
         `polars.DataFrame`; if ``in_window`` or ``out_window`` is not an
         integer as `quadrat._engine.require_integer` takes one; if
         ``sampler`` is neither ``None`` nor a
-        `quadrat.sampling.PeakNegativeMixSampler`; or for a grouping
+        `quadrat.sampling.PeakNegativeMixSampler`; if a reader has no
+        callable ``windows``; or for a grouping
         `quadrat.groups.validate_signal_groups` refuses by type.
     :raises ValueError: if ``peak_windows`` is empty; if
         ``control_groups`` is given without ``control_cache``; if
@@ -141,9 +143,10 @@ class LocusDataset(torch.utils.data.Dataset):
     The readers mirror while they scatter, so they want the scatter
     form of each permutation, i.e., where an input channel goes. A
     permutation from groups is its own inverse, so that is the
-    permutation itself. It is handed over only for a mirrored draw and
-    not at all where it is the identity, because a reader checks a
-    permutation on every read it is given one for.
+    permutation itself. It is handed over once per fetch, beside each
+    draw's orientation, and not at all where it is the identity,
+    because a reader checks a permutation on every call it is given one
+    for.
 
     The window bounds are unpacked into plain arrays once, because a
     row lookup on a frame costs more than the read it prepares, and
@@ -158,7 +161,9 @@ class LocusDataset(torch.utils.data.Dataset):
     cache over another number of windows is refused here for the same
     reason: one over more windows answers whatever window its row names
     there, which need not be this dataset's, and one over fewer can
-    misread before it fails at the first read past its end.
+    misread before it fails at the first read past its end. A reader
+    with no ``windows`` is refused here for the same reason: it would
+    fail at the first fetch, inside a worker.
     """
 
     def __init__(
@@ -185,6 +190,18 @@ class LocusDataset(torch.utils.data.Dataset):
                 "LocusDataset reads signal through signal_cache, and none was "
                 "given; build one over joint_windows of the two frames."
             )
+        # Refused here for the reason in the notes.
+        for label, reader in (
+            ("signal_cache", signal_cache),
+            ("control_cache", control_cache),
+        ):
+            if reader is not None and not callable(getattr(reader, "windows", None)):
+                raise TypeError(
+                    "LocusDataset reads a fetch through its readers' windows, and "
+                    "its {} is a {} with no windows method.".format(
+                        label, type(reader).__name__
+                    )
+                )
 
         self.sequence_store = sequence_store
         self._signal_cache = signal_cache
@@ -233,71 +250,49 @@ class LocusDataset(torch.utils.data.Dataset):
         return self._n_peaks + self._n_negatives
 
     def __getitem__(self, draw):
-        if isinstance(draw, tuple) and len(draw) == 2:
-            if self.sampler is None:
-                raise TypeError(
-                    "LocusDataset was given an (epoch, index) pair but has "
-                    "no sampler to resolve it against; give it one, or "
-                    "index it with a LocusDraw."
-                )
-            epoch, slot = draw
-            plan = self.sampler.plan(
-                require_integer("(epoch, index) pair's epoch", epoch)
-            )
-            slot = require_index(
-                "(epoch, index) pair's index",
-                slot,
-                len(plan),
-                "the slots of epoch {}'s plan".format(plan.epoch),
-            )
-            draw = plan[slot]
-        elif isinstance(draw, (int, numpy.integer)):
-            raise TypeError(
-                "LocusDataset is indexed by a LocusDraw or an (epoch, "
-                "index) pair, not a bare integer: an integer does not say "
-                "which locus set to read from, nor which epoch's plan."
-            )
-        elif not isinstance(draw, LocusDraw):
-            raise TypeError(
-                "LocusDataset is indexed by a LocusDraw or an (epoch, "
-                "index) pair, got a {}.".format(type(draw).__name__)
-            )
+        return self.__getitems__([draw])[0]
 
-        # Before the offset below; the notes say why.
-        index = require_index(
-            "LocusDraw index",
-            draw.index,
-            self._n_peaks if draw.is_peak else self._n_negatives,
-            "the {} this dataset holds".format("peaks" if draw.is_peak else "negatives"),
-        )
-        # Negatives follow the peaks, as `joint_windows` lays them out.
-        row = index if draw.is_peak else self._n_peaks + index
-        start = int(self._in_starts[row]) + draw.jitter
-        mirrored = draw.reverse_complement
+    def __getitems__(self, draws):
+        """Return the samples of several draws, their signal read together.
 
-        sequence = self.sequence_store.window(
-            self._chrom_names[self._chrom_codes[row]], start, start + self.in_window
-        )
-        if mirrored:
-            sequence = torch.flip(sequence, [0, 1])
-        signal = self.signal_cache.window(
-            row,
-            draw.jitter,
-            self.out_window,
-            reverse_complement=mirrored,
-            perm=self._signal_scatter if mirrored else None,
+        What `torch.utils.data.DataLoader` reads a fetch through, given
+        every draw of the fetch. Each sample is what indexing by its
+        draw answers, and the draws are refused as indexing refuses
+        them, every draw before anything is read. The sequences are
+        read draw by draw, then the signal of every draw in one call to
+        the reader's ``windows``, and the control likewise, so a reader
+        that reads several windows for the cost of one is read once a
+        fetch.
+
+        :param draws: The draws, each as indexing takes one.
+        :returns: A `list` of samples, one per draw, in order.
+        :raises ValueError: if a reader answers another number of draws
+            than it was asked for.
+        """
+
+        resolved = [self._resolve(draw) for draw in draws]
+        sequences = []
+        for row, draw in resolved:
+            start = int(self._in_starts[row]) + draw.jitter
+            sequence = self.sequence_store.window(
+                self._chrom_names[self._chrom_codes[row]], start, start + self.in_window
+            )
+            if draw.reverse_complement:
+                sequence = torch.flip(sequence, [0, 1])
+            sequences.append(sequence)
+        rows = [row for row, _ in resolved]
+        jitters = [draw.jitter for _, draw in resolved]
+        mirrored = [draw.reverse_complement for _, draw in resolved]
+        labels = [int(draw.is_peak) for _, draw in resolved]
+        signals = self.signal_cache.windows(
+            rows, jitters, self.out_window, mirrored, self._signal_scatter
         )
         if self.control_cache is None:
-            return sequence, signal, int(draw.is_peak)
-
-        control = self.control_cache.window(
-            row,
-            draw.jitter,
-            self.in_window,
-            reverse_complement=mirrored,
-            perm=self._control_scatter if mirrored else None,
+            return list(zip(sequences, signals, labels, strict=True))
+        controls = self.control_cache.windows(
+            rows, jitters, self.in_window, mirrored, self._control_scatter
         )
-        return sequence, control, signal, int(draw.is_peak)
+        return list(zip(sequences, controls, signals, labels, strict=True))
 
     @property
     def n_peaks(self):
@@ -366,6 +361,49 @@ class LocusDataset(torch.utils.data.Dataset):
                     )
                 )
         self._sampler = sampler
+
+    def _resolve(self, draw):
+        """A draw or a pair as ``(row, draw)``, refused as the class states."""
+
+        if isinstance(draw, tuple) and len(draw) == 2:
+            if self.sampler is None:
+                raise TypeError(
+                    "LocusDataset was given an (epoch, index) pair but has "
+                    "no sampler to resolve it against; give it one, or "
+                    "index it with a LocusDraw."
+                )
+            epoch, slot = draw
+            plan = self.sampler.plan(
+                require_integer("(epoch, index) pair's epoch", epoch)
+            )
+            slot = require_index(
+                "(epoch, index) pair's index",
+                slot,
+                len(plan),
+                "the slots of epoch {}'s plan".format(plan.epoch),
+            )
+            draw = plan[slot]
+        elif isinstance(draw, (int, numpy.integer)):
+            raise TypeError(
+                "LocusDataset is indexed by a LocusDraw or an (epoch, "
+                "index) pair, not a bare integer: an integer does not say "
+                "which locus set to read from, nor which epoch's plan."
+            )
+        elif not isinstance(draw, LocusDraw):
+            raise TypeError(
+                "LocusDataset is indexed by a LocusDraw or an (epoch, "
+                "index) pair, got a {}.".format(type(draw).__name__)
+            )
+
+        # Before the offset below; the notes say why.
+        index = require_index(
+            "LocusDraw index",
+            draw.index,
+            self._n_peaks if draw.is_peak else self._n_negatives,
+            "the {} this dataset holds".format("peaks" if draw.is_peak else "negatives"),
+        )
+        # Negatives follow the peaks, as `joint_windows` lays them out.
+        return (index if draw.is_peak else self._n_peaks + index), draw
 
 
 def _grouping(label, groups, reader):

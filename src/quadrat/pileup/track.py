@@ -176,7 +176,8 @@ def pileup_alignments(
         is a ``.track.parquet`` *directory* of per-contig files, not a
         Parquet file -- see the track format in the reference for what
         a reader may rely on.
-    :raises RuntimeError: If a pileup is already running in this
+    :raises RuntimeError: If a pileup, or a per-window read of
+        alignments by the training loader, is already running in this
         process. One call at a time per process is a precondition
         rather than a preference: the polars-bio session is
         process-global and every pileup registers its alignments under
@@ -320,27 +321,13 @@ def pileup_alignments(
     name = path
 
     with exclusive_pileup(), reporting(verbose), contextlib.ExitStack() as stack:
-        polars = import_on_first_use("polars")
-
         pb = engine()
         lengths = chrom_lengths(sequences)
         tables = register_alignments(alignments)
         stack.callback(deregister_alignments, tables)
 
         # Bound to no local, so a refusal's traceback holds no frame.
-        stack.enter_context(
-            registered_frames(
-                {
-                    SIZES_TABLE: polars.DataFrame(
-                        {
-                            "chrom": list(lengths.keys()),
-                            "length": list(lengths.values()),
-                        },
-                        schema={"chrom": polars.Utf8, "length": polars.Int64},
-                    )
-                }
-            )
-        )
+        stack.enter_context(registered_frames({SIZES_TABLE: chrom_sizes_frame(lengths)}))
 
         if target_partitions is None:
             # The cores this process may use, not the machine's, so a
@@ -454,21 +441,72 @@ def pileup_alignments(
                 # Raised here, after the group's frame is released and
                 # inside the writers' stack, so nothing is committed.
                 if skipped is not None:
-                    records, chroms = skipped
-                    raise ValueError(
-                        "At least {:.0f} record(s) this span aggregate keeps "
-                        "skip reference (a CIGAR N, e.g., an RNA-seq read "
-                        "across an intron) on {}. A span from start to end "
-                        "would cover each skipped run, so no table was "
-                        "written. Pass Aggregate(position='span', "
-                        "spliced=True, ...) to cover those records with "
-                        "their skipped runs left out.".format(records, ", ".join(chroms))
-                    )
+                    raise skipped_reference_error(*skipped, "no table was written")
 
             for path, writer in zip(paths, writers):
                 log.info("GIQL engine: wrote %s positions to %s", writer.rows, path)
 
         return paths
+
+
+def chrom_sizes_frame(lengths):
+    """Return a reference's contig lengths as the frame `pileup_sql` joins as its sizes.
+
+    :param lengths: ``{chrom: length}``, as `quadrat.chrom_lengths`
+        answers it.
+    :returns: A `polars.DataFrame` of ``chrom`` (``Utf8``) and
+        ``length`` (``Int64``), registered under
+        `quadrat._engine.SIZES_TABLE` for a query.
+    """
+
+    polars = import_on_first_use("polars")
+    return polars.DataFrame(
+        {"chrom": list(lengths.keys()), "length": list(lengths.values())},
+        schema={"chrom": polars.Utf8, "length": polars.Int64},
+    )
+
+
+def skipped_records(frame):
+    """Return how many records a pileup's result refuses, and on which contigs, or ``None``.
+
+    The records `pileup_sql` puts at `SKIPPED_REFERENCE_POS`, which
+    under every aggregate no other row shares: each such record leaves
+    two rows' worth of value there.
+
+    :param frame: A result of `pileup_sql`.
+    :returns: ``(records, chroms)``, the count and the sorted contigs,
+        or ``None`` where the result holds none.
+    """
+
+    polars = import_on_first_use("polars")
+    skipped = frame.filter(polars.col("pos") == SKIPPED_REFERENCE_POS)
+    if not skipped.height:
+        return None
+    return skipped["value"].sum() / 2, sorted(set(skipped["chrom"].to_list()))
+
+
+def skipped_reference_error(records, chroms, consequence):
+    """Return the refusal of records an unspliced ``"span"`` cannot cover, as `ValueError`.
+
+    One message for every reader that refuses them, a pileup of a whole
+    alignment and a read of its regions alike.
+
+    :param records: How many records, as `skipped_records` counts them.
+    :param chroms: The contigs they are on.
+    :param consequence: What the refusal leaves undone, e.g., ``"no
+        table was written"``.
+    :returns: The `ValueError`, for the caller to raise.
+    """
+
+    return ValueError(
+        "At least {:.0f} record(s) this span aggregate keeps skip reference "
+        "(a CIGAR N, e.g., an RNA-seq read across an intron) on {}. A span "
+        "from start to end would cover each skipped run, so {}. Pass "
+        "Aggregate(position='span', spliced=True, ...) to cover those records "
+        "with their skipped runs left out.".format(
+            records, ", ".join(chroms), consequence
+        )
+    )
 
 
 def _pileup_group(pb, writers, tables, batch, aggregate):
@@ -502,14 +540,9 @@ def _pileup_group(pb, writers, tables, batch, aggregate):
 
     frame = pb.sql(sql).collect()
 
-    # Under every aggregate: no other row sits at that position; see
-    # `SKIPPED_REFERENCE_POS`.
-    skipped = frame.filter(polars.col("pos") == SKIPPED_REFERENCE_POS)
-    if skipped.height:
-        return (
-            skipped["value"].sum() / 2,
-            sorted(set(skipped["chrom"].to_list())),
-        )
+    skipped = skipped_records(frame)
+    if skipped is not None:
+        return skipped
 
     # The SQL casts pos to BIGINT and the count to DOUBLE, so this is a
     # no-op on every path that goes through pileup_sql. It stays as a

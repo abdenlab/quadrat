@@ -9,10 +9,14 @@ negatives out as one window set, `resolve_memory_budget` that resolves
 the bytes a process may use, `resolve_residency` that resolves where a
 cache whose size nothing weighs keeps its arrays, `default_cache_dir` and `make_scratch_dir`
 that decide where entries and scratch directories go, `hash_reference`
-and `file_stamp` that a key folds a reference and a file in with, and
-`require_windows`, `require_index`, `track_list` and `window_columns`,
-the argument checks and the window decomposition this package's readers
-of window sets share.
+and `file_stamp` that a key folds a reference and a file in with,
+`owned_scratch_dir` that makes a scratch directory reaped at exit,
+`SiteReader`, the reader interface every reader of a window's sites
+answers through, and `require_windows`, `require_index`,
+`require_perm`, `channel_groups`, `track_list`, `window_columns`, `coverage_sites`,
+`count_sites`, `rows_window_totals` and `scatter_sites`, the argument checks, the
+window decomposition, the counts, coverage and totals a window holds, and
+the draw this package's readers of window sets share.
 
 Everything here is package-internal: no name carries a ``# public``
 marker and none is re-exported from `quadrat`.
@@ -188,7 +192,12 @@ _UNKNOWN_BUDGET_BYTES = 4 << 30
 #: what its build held.
 _RESIDENT_SHARE = _BUILD_SHARE
 
-#: The exit hook `_owned_scratch_dir` registered for each scratch
+#: The most rows `rows_window_totals` gathers at once for a channel of
+#: counts, over the windows it totals together: 32 MiB of ``float64``
+#: weights and about twice that of ``int64`` indices.
+_TOTALS_ROWS = 1 << 22
+
+#: The exit hook `owned_scratch_dir` registered for each scratch
 #: directory this process owns, by path, so a directory removed early
 #: drops its hook rather than leaving it registered until exit. A live
 #: registry, not a constant: an entry for a cache left mapped lasts as
@@ -226,7 +235,135 @@ class _CacheWriteError(OSError):
     """
 
 
-class WindowSignalCache(ProcessLocalHandles):
+# Defined ahead of the readers that derive from it, against the
+# public-first ordering, because a base class has to exist before its
+# subclasses do.
+class SiteReader(ProcessLocalHandles):
+    """Answer draws of a fixed set of windows from each window's sites.
+
+    The one place a draw is made of a window's sites, for every reader
+    that holds or reads them as ``(pos, val, chan)``: each position
+    holding anything, as its offset from the window's start, its value
+    and its channel, over the window's whole width. A subclass answers
+    ``n_channels``, ``n_windows`` and ``read_sites(indices)``, a `list`
+    of those triples, one per index, in order, refusing an index as
+    `require_index` refuses it, which `window`'s refusals rest on; this
+    answers `windows` and `window` from them, the reader interface
+    `quadrat.dataset.LocusDataset` reads signal through.
+    `WindowSignalCache` slices its arrays, and `quadrat.dynamic`'s
+    readers pile up or keep their windows' sites.
+
+    Handles a subclass opens are kept per process, as
+    `quadrat.stores.ProcessLocalHandles` keeps them.
+    """
+
+    def windows(self, indices, jitters, length, reverse_complements, perm=None):
+        """Return the dense signal of several draws, read in one ``read_sites``.
+
+        The form `quadrat.dataset.LocusDataset` reads a fetch through:
+        every draw's window is read in one call to ``read_sites``, so a
+        reader that reads several windows for the cost of one, as
+        `quadrat.dynamic.AlignmentWindows` does, is read once a fetch.
+        ``perm`` is checked once for the call and applied to the
+        mirrored draws alone, each draw read as `window` states.
+
+        :param indices: Each draw's window, as `window` takes one.
+        :param jitters: Each draw's jitter, likewise.
+        :param length: The span every draw answers, in bases.
+        :param reverse_complements: Whether each draw is mirrored.
+        :param perm: The channel permutation a mirrored draw applies, in
+            scatter form, as `window` takes it.
+        :returns: A `list` of what `window` returns, one per draw, in
+            order.
+        :raises ValueError: if ``indices``, ``jitters`` and
+            ``reverse_complements`` differ in length; and what `window`
+            raises for any draw.
+        """
+
+        torch = import_on_first_use("torch")
+        # Checked once for the call rather than once per draw.
+        perm = require_perm(perm, self.n_channels)
+        length = require_integer("length", length)
+        indices, jitters, reverse_complements = (
+            list(indices),
+            list(jitters),
+            list(reverse_complements),
+        )
+        if not len(indices) == len(jitters) == len(reverse_complements):
+            raise ValueError(
+                "windows takes one jitter and one orientation per index; got {} "
+                "indices, {} jitters and {} orientations.".format(
+                    len(indices), len(jitters), len(reverse_complements)
+                )
+            )
+        return [
+            torch.from_numpy(
+                scatter_sites(
+                    pos,
+                    val,
+                    chan,
+                    self.n_channels,
+                    require_integer("jitter", jitter),
+                    length,
+                    flip,
+                    perm,
+                )
+            )
+            for (pos, val, chan), jitter, flip in zip(
+                self.read_sites(indices), jitters, reverse_complements, strict=True
+            )
+        ]
+
+    def window(self, index, jitter, length, reverse_complement=False, perm=None):
+        """Return the dense signal for window ``index`` at ``jitter``, every channel.
+
+        :param index: The window, as its row in the set the reader was
+            built for, counting from ``0``, as `require_index` takes
+            one.
+        :param jitter: The draw's offset into its window, as
+            `quadrat.sampling.LocusDraw` carries it. A position shifted
+            outside ``[0, length)`` is dropped, which is what makes a
+            window near a contig edge read as zeros there rather than
+            raise.
+        :param length: The span to answer, in bases.
+        :param reverse_complement: Whether to mirror the draw.
+        :param perm: The channel permutation a mirrored draw applies,
+            or ``None`` to leave channels alone. A stranded pair swaps
+            under reverse-complement; an unstranded channel does not.
+            It must be a permutation of ``range(n_channels)``.
+        :returns: A `torch.Tensor` of shape ``(n_channels, length)``
+            and dtype ``float32``. Two rows landing on one position --
+            which a mirrored draw can also produce from a malformed
+            track -- are added, as every other reader of a track adds
+            them.
+        :raises TypeError: if ``index`` is not an integer as
+            `require_index` takes one, or ``jitter`` or ``length`` is not
+            one as `quadrat._engine.require_integer` takes one.
+        :raises ValueError: if ``perm`` is given and is not a
+            permutation of ``range(n_channels)``, whether or not the
+            draw is mirrored.
+        :raises IndexError: if ``index`` is negative or past the last
+            window.
+        :raises: also what the reader's ``read_sites`` raises.
+
+        .. rubric:: Implementation notes
+
+        ``perm`` is checked rather than trusted because a mirrored draw
+        would otherwise answer for almost every wrong permutation: a
+        negative entry indexes from the end, a repeated entry sums two
+        channels into one row and leaves another empty, and a long one
+        has its extra entries ignored. Only an entry past the last
+        channel, or a permutation too short for a channel the window
+        holds, can raise, and then from numpy, naming nothing.
+
+        The scatter and the mirror are `scatter_sites`', whose notes say
+        why they are made as they are.
+        """
+
+        return self.windows([index], [jitter], length, [reverse_complement], perm)[0]
+
+
+class WindowSignalCache(SiteReader):
     """Hold signal for one fixed set of windows, read by draw rather than by place.
 
     A read is a slice and a scatter. The sampler has already chosen the
@@ -448,7 +585,7 @@ class WindowSignalCache(ProcessLocalHandles):
             )
 
         meta = array_meta(arrays)
-        with _owned_scratch_dir(scratch_dir) as root:
+        with owned_scratch_dir(scratch_dir) as root:
             write_cache_arrays(root, offsets, pos, val, chan)
         return cls(mapped_dir=root, n_channels=n_channels, meta=meta)
 
@@ -507,34 +644,16 @@ class WindowSignalCache(ProcessLocalHandles):
             return int(sum(array.nbytes for array in self._arrays()))
         return sum(width * length for _, width, length in _array_lengths(self.meta))
 
-    def window(self, index, jitter, length, reverse_complement=False, perm=None):
-        """Return the dense signal for window ``index`` at ``jitter``, every channel.
+    def read_sites(self, indices):
+        """Return each window's rows, as `SiteReader` reads a draw from them.
 
-        :param index: The window, as its row in the set this cache was
-            built for, counting from ``0``, as `require_index` takes
-            one.
-        :param jitter: The draw's offset into its window, as
-            `quadrat.sampling.LocusDraw` carries it. A position shifted
-            outside ``[0, length)`` is dropped, which is what makes a
-            window near a contig edge read as zeros there rather than
-            raise.
-        :param length: The span to answer, in bases.
-        :param reverse_complement: Whether to mirror the draw.
-        :param perm: The channel permutation a mirrored draw applies,
-            or ``None`` to leave channels alone. A stranded pair swaps
-            under reverse-complement; an unstranded channel does not.
-            It must be a permutation of ``range(n_channels)``.
-        :returns: A `torch.Tensor` of shape ``(n_channels, length)``
-            and dtype ``float32``. Two rows landing on one position --
-            which a mirrored draw can also produce from a malformed
-            track -- are added, as every other reader of a track adds
-            them.
-        :raises TypeError: if ``index`` is not an integer as
+        :param indices: The windows, as rows of the set this cache was
+            built for, each as `require_index` takes one.
+        :returns: A `list` of ``(pos, val, chan)`` slices of the arrays,
+            one per window in the order given.
+        :raises TypeError: if an index is not an integer as
             `require_index` takes one.
-        :raises ValueError: if ``perm`` is given and is not a
-            permutation of ``range(n_channels)``, whether or not the
-            draw is mirrored.
-        :raises IndexError: if ``index`` is negative or past the last
+        :raises IndexError: if an index is negative or past the last
             window.
 
         .. rubric:: Implementation notes
@@ -543,76 +662,18 @@ class WindowSignalCache(ProcessLocalHandles):
         row with no reading from the end: the two offset lookups wrap
         independently, so an unchecked ``-1`` would pair the last offset
         with the first and answer an empty slice.
-
-        ``perm`` is checked rather than trusted because a mirrored draw
-        would otherwise answer for almost every wrong permutation: a
-        negative entry indexes from the end, a repeated entry sums two
-        channels into one row and leaves another empty, and a long one
-        has its extra entries ignored. Only an entry past the last
-        channel, or a permutation too short for a channel the window
-        holds, can raise, and then from numpy, naming nothing.
-
-        Every channel scatters in one vectorised write, which the layout
-        exists to allow; `group_track`'s notes give the cost of the
-        alternative.
-
-        The reverse-complement is applied here, by writing each row to
-        its mirrored offset and permuted channel, rather than afterwards
-        by flipping the dense result. Afterwards means two passes over
-        ``(channels, length)`` floats for the sake of the hundred or so
-        rows per channel of counts that are not zero.
         """
 
-        torch = import_on_first_use("torch")
-        if perm is not None:
-            perm = numpy.asarray(perm)
-            # Checked rather than trusted; the notes say why.
-            if perm.shape != (self.n_channels,) or not numpy.array_equal(
-                numpy.sort(perm), numpy.arange(self.n_channels)
-            ):
-                raise ValueError(
-                    "perm must be a permutation of range({}), got {!r}.".format(
-                        self.n_channels, numpy.asarray(perm).tolist()
-                    )
-                )
-
         offsets, pos, val, chan = self._arrays()
-        # Refused rather than read from the end; the notes say why.
-        index = require_index(
-            "index", index, len(offsets) - 1, "the windows this cache was built for"
-        )
-        out = numpy.zeros((self.n_channels, length), dtype=numpy.float32)
-
-        first = int(offsets[index])
-        last = int(offsets[index + 1])
-        if last > first:
-            offset = numpy.asarray(pos[first:last]) - jitter
-            keep = (offset >= 0) & (offset < length)
-            offset = offset[keep]
-            channels = numpy.asarray(chan[first:last])[keep]
-            if reverse_complement:
-                offset = (length - 1) - offset
-                if perm is not None:
-                    channels = perm[channels]
-            # `add.at` rather than an assignment, so two rows on one
-            # position sum instead of one of them winning. Unbuffered,
-            # and proportional to the rows in the slice rather than to
-            # the span, which is what keeps the single vectorised write
-            # above worth having.
-            #
-            # Over a flat view with one computed index rather than over
-            # `out` with a `(channels, offset)` pair. The two write the
-            # same cells, sum duplicates alike and refuse the same
-            # out-of-range channel; the pair makes numpy build a
-            # multi-dimensional iterator per call, which measured about
-            # four times the cost at 68 channels.
-            numpy.add.at(
-                out.reshape(-1),
-                channels.astype(numpy.intp) * length + offset,
-                numpy.asarray(val[first:last])[keep],
+        sites = []
+        for index in indices:
+            # Refused rather than read from the end; the notes say why.
+            index = require_index(
+                "index", index, len(offsets) - 1, "the windows this cache was built for"
             )
-
-        return torch.from_numpy(out)
+            first, last = int(offsets[index]), int(offsets[index + 1])
+            sites.append((pos[first:last], val[first:last], chan[first:last]))
+        return sites
 
     def _arrays(self):
         """The four arrays, memory-mapped per process when on disk."""
@@ -928,6 +989,10 @@ def default_cache_dir(kind="windows"):
     reference, which grow with the positions its alignments cover. The
     key holds the package's version, so each release piles every
     specification up again and leaves the earlier entries in place.
+    The stores a cached dynamic loader keeps, as
+    `quadrat.dynamic.FilledWindows` keeps them, sit beside the window
+    entries, one per key `quadrat.dynamic.AlignmentWindows.key` states,
+    and grow with the windows drawn; their key holds the version too.
     There is no eviction, no age limit and no size cap, deliberately:
     a retention policy for someone else's disk is the caller's to set,
     and a sweep that deletes gigabytes should not be something a
@@ -941,8 +1006,9 @@ def default_cache_dir(kind="windows"):
     files, which no such window entry's key names. Delete those window
     entries with it.
 
-    :param kind: ``"windows"`` for window cache entries or
-        ``"tracks"`` for managed track entries.
+    :param kind: ``"windows"`` for window cache entries, and the
+        cached dynamic loader's stores, or ``"tracks"`` for managed
+        track entries.
     :returns: The directory, as a `str`. It is not created.
     :raises ValueError: if ``kind`` is neither.
     """
@@ -981,6 +1047,56 @@ def make_scratch_dir(prefix, scratch_dir=None):
     if scratch_dir is None:
         scratch_dir = os.environ.get(_SCRATCH_DIR_ENV) or None
     return tempfile.mkdtemp(prefix=prefix, dir=scratch_dir)
+
+
+@contextlib.contextmanager
+def owned_scratch_dir(scratch_dir=None):
+    """Make a scratch directory this process owns, and yield it.
+
+    The directory `WindowSignalCache.from_arrays` makes for a mapped
+    cache, for any reader that keeps files only for this process's
+    life. It is removed when the process that made it exits, by that
+    process and no other, as `_reap_scratch` states, or at once where
+    the block raises, whose exception then propagates.
+
+    :param scratch_dir: Where to make it, as `make_scratch_dir` takes it.
+    :returns: A context manager yielding the directory, as a `str`.
+    :raises: what `make_scratch_dir` raises.
+
+    .. rubric:: Implementation notes
+
+    The hook is registered before the block runs, not after a cache
+    over the directory exists, so that every exit path from here on is
+    covered: the block failing, or the process ending normally with
+    the cache still alive. A `weakref.finalize` cannot stand here,
+    having nothing yet to watch.
+
+    The pid makes ownership this process's; see `_reap_scratch`.
+
+    A `functools.partial` and not ``atexit.register(_reap_scratch,
+    root, pid)``, because the handler has to be removable on its own:
+    `atexit.unregister` matches on the function and ignores the
+    arguments, so unregistering the bare function would drop the
+    handler of every *other* scratch directory this process still owns.
+    Partials compare by identity, so one per call is precisely
+    removable.
+
+    A failed block is swept now rather than left to the hook, which
+    would also do it but not until the process ended. A full disk is
+    the realistic way to get there, and that is the worst moment to
+    hold gigabytes until exit.
+    """
+
+    root = make_scratch_dir("quadrat-cache-", scratch_dir)
+    reap = functools.partial(_reap_scratch, root, os.getpid())
+    atexit.register(reap)
+    _scratch_reaps[root] = reap
+    try:
+        yield root
+    except BaseException:
+        _unregistered(root)
+        shutil.rmtree(root, ignore_errors=True)
+        raise
 
 
 def window_cache_key(
@@ -1666,6 +1782,288 @@ def require_index(label, index, size, of=None):
     return index
 
 
+def require_perm(perm, n_channels):
+    """Return a channel permutation as a numpy array, refusing one that is not.
+
+    :param perm: The permutation, as anything `numpy.asarray` takes, or
+        ``None``.
+    :param n_channels: How many channels it permutes.
+    :returns: ``perm`` as a numpy array, or ``None`` for ``None``.
+    :raises ValueError: if ``perm`` is not a permutation of
+        ``range(n_channels)``.
+    """
+
+    if perm is None:
+        return None
+    perm = numpy.asarray(perm)
+    if perm.shape != (n_channels,) or not numpy.array_equal(
+        numpy.sort(perm), numpy.arange(n_channels)
+    ):
+        raise ValueError(
+            "perm must be a permutation of range({}), got {!r}.".format(
+                n_channels, perm.tolist()
+            )
+        )
+    return perm
+
+
+def scatter_sites(pos, val, chan, n_channels, jitter, length, reverse_complement, perm):
+    """Return one window's sites as the dense signal a draw of it reads.
+
+    The read `SiteReader.window` makes of a window's slice of
+    the arrays, for any reader holding a window's sites in that layout:
+    each site at ``pos - jitter`` that falls inside ``[0, length)``,
+    mirrored to ``length - 1`` less that offset and moved to channel
+    ``perm[chan]`` for a mirrored draw, and two sites on one cell
+    added.
+
+    :param pos: The sites' offsets from the window's start.
+    :param val: Their values.
+    :param chan: Their channels.
+    :param n_channels: How many channels the answer holds.
+    :param jitter: The draw's offset into the window.
+    :param length: The span to answer, in bases.
+    :param reverse_complement: Whether to mirror the draw.
+    :param perm: The scatter-form channel permutation a mirrored draw
+        applies, already checked by `require_perm`, or ``None``.
+    :returns: A ``float32`` numpy array of shape ``(n_channels,
+        length)``.
+
+    .. rubric:: Implementation notes
+
+    Every channel scatters in one vectorised write, which the layout
+    of `WindowSignalCache` exists to allow; `group_track`'s notes give
+    the cost of the alternative.
+
+    The reverse-complement is applied here, by writing each row to its
+    mirrored offset and permuted channel, rather than afterwards by
+    flipping the dense result. Afterwards means two passes over
+    ``(channels, length)`` floats for the sake of the hundred or so rows
+    per channel of counts that are not zero.
+    """
+
+    out = numpy.zeros((n_channels, length), dtype=numpy.float32)
+    if len(pos) == 0:
+        return out
+    offset = numpy.asarray(pos) - jitter
+    keep = (offset >= 0) & (offset < length)
+    offset = offset[keep]
+    channels = numpy.asarray(chan)[keep]
+    if reverse_complement:
+        offset = (length - 1) - offset
+        if perm is not None:
+            channels = perm[channels]
+    # `add.at` rather than an assignment, so two rows on one position
+    # sum instead of one of them winning. Unbuffered, and proportional
+    # to the rows in the slice rather than to the span, which is what
+    # keeps the single vectorised write worth having.
+    #
+    # Over a flat view with one computed index rather than over `out`
+    # with a `(channels, offset)` pair. The two write the same cells,
+    # sum duplicates alike and refuse the same out-of-range channel;
+    # the pair makes numpy build a multi-dimensional iterator per call,
+    # which measured about four times the cost at 68 channels.
+    numpy.add.at(
+        out.reshape(-1),
+        channels.astype(numpy.intp) * length + offset,
+        numpy.asarray(val)[keep],
+    )
+    return out
+
+
+def coverage_sites(read, scale, rows, starts, ends, channel):
+    """Return a contig's coverage at every base of its windows where it is not zero.
+
+    ``read`` is the contig's deltas as `quadrat.stores.chrom_track`
+    answers them, or any part of them that holds every record reaching
+    the windows, as `quadrat.dynamic` reads it, which sums to the same
+    coverage there; ``scale`` the track's, ``rows`` the windows on the
+    contig, indexing ``starts`` and ``ends``, and ``channel`` the
+    channel they are. Answers ``(index, offset, value, chan)`` at
+    `_SITE_DTYPES`, one entry per site: the window's row, the base's
+    offset from the window's start, the coverage there, and
+    ``channel``. Needs nothing the ``pileup`` extra installs.
+
+    .. rubric:: Implementation notes
+
+    The offsets are built by a running sum in ``int32`` rather than as
+    ``int64`` ramps less each run's start: every site steps one past
+    the last, and a run's first site steps from the previous run's last
+    offset to its own, so the sum at every site is that site's offset,
+    which a window's width bounds. One four-byte array a site replaces
+    three eight-byte ones.
+    """
+
+    positions, deltas = read
+    lo_bound = starts[rows]
+    window, left, right, level = coverage_runs(
+        positions, coverage_levels(deltas, scale), lo_bound, ends[rows]
+    )
+    # Only the covered runs become bases, which is what bounds the
+    # transient by the result rather than by every base of every window.
+    covered = level != 0
+    window, left, right, level = (
+        window[covered],
+        left[covered],
+        right[covered],
+        level[covered],
+    )
+    width = right - left
+    first = left - lo_bound[window]
+    offset = numpy.ones(int(width.sum()), dtype=numpy.int32)
+    if len(width):
+        heads = numpy.cumsum(width) - width
+        offset[heads] = first - numpy.concatenate(([0], first[:-1] + width[:-1] - 1))
+        numpy.cumsum(offset, dtype=numpy.int32, out=offset)
+    index_dtype, _, value_dtype, chan_dtype = _SITE_DTYPES
+    return (
+        numpy.repeat(rows[window].astype(index_dtype, copy=False), width),
+        offset,
+        numpy.repeat(level.astype(value_dtype), width),
+        numpy.full(len(offset), channel, dtype=chan_dtype),
+    )
+
+
+def count_sites(read, rows, starts, ends, channel):
+    """Return the counts a contig's rows put in each of its windows, as sites.
+
+    ``read`` is the contig's rows as `quadrat.stores.chrom_track`
+    answers them, or any part of them that holds every row inside the
+    windows, as `quadrat.dynamic` reads it; ``rows`` the windows on the
+    contig, indexing ``starts`` and ``ends``, and ``channel`` the
+    channel they are. Answers ``(index, offset, value, chan)`` at
+    `_SITE_DTYPES`, as `coverage_sites` does: every row inside a
+    window, at its offset from the window's start, its value cast to
+    ``float32`` as `group_track` holds a count. Needs nothing the
+    ``pileup`` extra installs.
+
+    .. rubric:: Implementation notes
+
+    `group_track` places a track's counts in their windows with an
+    interval join over a whole contig's rows, spilled to fit a memory
+    budget: machinery sized for a build, which costs a query plan a
+    call. A read places a fetch's windows' rows, already in memory and
+    ascending, so two searches a window do it, the ones
+    `rows_window_totals` makes, and the sites are the ones the join
+    answers, as the parity tests against the cache pin.
+    """
+
+    positions, values = read
+    lo, widths = _rows_inside(positions, starts[rows], ends[rows])
+    take = _taken(lo, widths)
+    index_dtype, offset_dtype, value_dtype, chan_dtype = _SITE_DTYPES
+    return (
+        numpy.repeat(rows.astype(index_dtype, copy=False), widths),
+        (positions[take] - numpy.repeat(starts[rows], widths)).astype(offset_dtype),
+        values[take].astype(value_dtype),
+        numpy.full(len(take), channel, dtype=chan_dtype),
+    )
+
+
+def rows_window_totals(read, signal, scale, starts, ends, chunk_rows=_TOTALS_ROWS):
+    """Return one channel's total over each of a contig's windows ``[starts, ends)``.
+
+    ``read`` is the contig's rows as `quadrat.stores.chrom_track`
+    answers them, or any part of them that holds every row inside the
+    windows and, for coverage, every record reaching them, as
+    `quadrat.dynamic` reads it: either answers the same totals, to the
+    bit. For counts, the sums run over the same rows in the same order.
+    For coverage, the level a window starts at is the same: the deltas
+    are whole numbers summed exactly before they are scaled, as
+    `quadrat.stores.coverage_levels` states, so those of records ending
+    before the window cancel to nothing and the rest are the same. A
+    channel of counts is totalled as the values of its rows inside each
+    window, added in position order; one of coverage as each run's
+    level times its width, the runs `quadrat.stores.coverage_runs` cuts.
+    Both in ``float64``. Needs nothing the ``pileup`` extra installs.
+
+    :param read: ``(positions, values)``, positions ascending.
+    :param signal: The track's signal, `quadrat.tables.COUNTS` or
+        `quadrat.tables.COVERAGE_DELTAS`.
+    :param scale: The track's ``scale``, applied to coverage.
+    :param starts: Each window's first base, as an ``int64`` array.
+    :param ends: Each window's end, likewise.
+    :param chunk_rows: The most rows of counts gathered at once, over
+        the windows totalled together, where no one window holds more;
+        the totals are the same whatever it is.
+    :returns: A ``float64`` array as long as ``starts``.
+    :raises ValueError: for any other signal.
+
+    .. rubric:: Implementation notes
+
+    A count total is a sum over the window's own rows rather than a
+    difference of prefix sums over the contig, so a reader of part of a
+    contig totals a window exactly as a reader of all of it does; a
+    difference of prefix sums depends on every row before the window,
+    and with fractional values its last bit does too. `numpy.bincount`
+    adds each bin's weights one after another in input order. The
+    windows are totalled a run of them at a time, holding at most
+    ``chunk_rows`` rows between them where no one window holds more,
+    so overlapping windows that hold a row many times over cost memory
+    in proportion to the chunk and not to the contig; each window's sum
+    is the same whatever chunk it falls in.
+    """
+
+    positions, values = read
+    if signal == COVERAGE_DELTAS:
+        window, left, right, level = coverage_runs(
+            positions, coverage_levels(values, scale), starts, ends
+        )
+        return numpy.bincount(
+            window, weights=level * (right - left), minlength=len(starts)
+        )
+    if signal != COUNTS:
+        raise ValueError("A channel read as {!r} has no rows to total.".format(signal))
+    values = numpy.asarray(values, dtype=numpy.float64)
+    lo, widths = _rows_inside(positions, starts, ends)
+    totals = numpy.zeros(len(starts), dtype=numpy.float64)
+    ahead = numpy.cumsum(widths)
+    first = 0
+    while first < len(starts):
+        # At least one window a chunk, however many rows it holds.
+        last = max(
+            first + 1,
+            int(
+                numpy.searchsorted(
+                    ahead, ahead[first] - widths[first] + chunk_rows, side="right"
+                )
+            ),
+        )
+        part = widths[first:last]
+        totals[first:last] = numpy.bincount(
+            numpy.repeat(numpy.arange(last - first), part),
+            weights=values[_taken(lo[first:last], part)],
+            minlength=last - first,
+        )
+        first = last
+    return totals
+
+
+def channel_groups(channel_group_sizes, n_channels, label="channels"):
+    """Return the group each channel pools into, refusing sizes that do not cover the channels.
+
+    :param channel_group_sizes: How many consecutive channels each
+        group pools, in group order.
+    :param n_channels: How many channels there are.
+    :param label: What the channels are, for the message.
+    :returns: A `list`, one group number per channel, in channel order.
+    :raises ValueError: if ``channel_group_sizes`` does not sum to
+        ``n_channels``.
+    """
+
+    group_of = []
+    for group, size in enumerate(channel_group_sizes):
+        group_of.extend([group] * size)
+    if len(group_of) != n_channels:
+        raise ValueError(
+            "channel_group_sizes sums to {} and there are {} {}; "
+            "every channel belongs to exactly one group.".format(
+                len(group_of), n_channels, label
+            )
+        )
+    return group_of
+
+
 def track_list(caller, label, tracks):
     """Return a one-track-per-channel argument as a list, refusing a single track.
 
@@ -1816,7 +2214,7 @@ def group_track(
     recorded. That is more than a dense ``float32`` array of the same
     coverage would hold. Size a window set with coverage channels by
     that bound rather than by the rows its tracks hold; a
-    `WindowSignalCache.window` draw scatters every row of its window, so
+    `SiteReader.window` draw scatters every row of its window, so
     it slows in the same proportion.
 
     A bigWig channel holds a row per base inside a window whose
@@ -2140,29 +2538,29 @@ def window_group_sums(
     channel is of counts, which is the distinct reason this exists and
     the exemption from the rule its sibling's notes state.
 
-    The per-contig sort is not incidental. The prefix sums below need
+    The per-contig sort is not incidental. The searches below need
     positions ascending, and a track read whole rather than per contig
     arrives in whatever order its files are globbed in; `chrom_track`
     sorts what arrives out of order.
 
-    Each contig's running sum is built once per channel and every
-    window is answered from it. Counts take a prefix sum of the values,
-    searched at both of a window's bounds. Coverage takes the levels
-    `coverage_levels` sums, and each window is cut into runs of
-    constant coverage by `quadrat.stores.coverage_runs` and totalled as
-    each run's level times its width. Nothing per base is built, so a
-    coverage channel costs about what a channel of counts with the same
-    rows does.
+    Each contig's rows are read once per channel and every window is
+    answered from them, by `rows_window_totals`: counts as the values of
+    the window's own rows, found by a search at both of its bounds, and
+    coverage from the levels `coverage_levels` sums, each window cut
+    into runs of constant coverage by `quadrat.stores.coverage_runs` and
+    totalled as each run's level times its width. Nothing per base is
+    built, so a coverage channel costs about what a channel of counts
+    with the same rows does. What a reader of only the windows' regions
+    must hold to total them to the same bit, `rows_window_totals`
+    states.
 
     A bigWig channel is the exception: it has no rows to sum, so it is
     totalled by reading every base of every window through
     `quadrat.stores.bigwig_windows` and summing each window's row. That
     costs a read of the windows, as grouping them does, rather than the
-    prefix sums a track takes, and it is a sum per window rather than a
-    difference of sums, so a value outside the window cannot cancel one
-    inside it, though values inside one window still cancel as
-    ``float64`` sums do. The windows are decoded again for each total asked
-    of them and to group them, where a track's totals are prefix sums;
+    searches a track takes, and values inside one window cancel as
+    ``float64`` sums do. The windows are decoded again for each total
+    asked of them and to group them, where a track's totals are searched;
     measured, a total is a small part of a grouping -- 0.07 s against
     3.86 s for 8 channels over 8,000 windows -- so the reads are not
     shared. What each read costs is as `quadrat.stores.bigwig_windows`
@@ -2178,16 +2576,7 @@ def window_group_sums(
     # Checked above the empty-window return: an inconsistent grouping
     # is the caller's mistake whether or not there is a window to apply
     # it to, and refusing it only sometimes is worse than either answer.
-    group_of = []
-    for group, size in enumerate(channel_group_sizes):
-        group_of.extend([group] * size)
-    if len(group_of) != len(tracks):
-        raise ValueError(
-            "channel_group_sizes sums to {} and there are {} tracks; "
-            "every channel belongs to exactly one group.".format(
-                len(group_of), len(tracks)
-            )
-        )
+    group_of = channel_groups(channel_group_sizes, len(tracks), "tracks")
 
     # Ahead of the empty answer, so a budget is refused whether or not
     # there is a window to total.
@@ -2241,7 +2630,7 @@ def window_group_sums(
             read = chrom_track(frame.filter(polars.col("chrom") == str(chrom)))
             if read is None:
                 continue
-            totals[rows, group_of[channel]] += _window_totals(
+            totals[rows, group_of[channel]] += rows_window_totals(
                 read, signal, scale, lo, hi
             )
 
@@ -2366,62 +2755,37 @@ def resolve_residency(residency=None):
     return residency
 
 
-@contextlib.contextmanager
-def _owned_scratch_dir(scratch_dir):
-    """Make a scratch directory this process owns, and yield it.
+def _rows_inside(positions, starts, ends):
+    """Where each window's rows begin in ascending ``positions``, and how many it holds.
 
-    The directory is removed when the process that made it exits, as
-    `WindowSignalCache.from_arrays` states, or at once where the block
-    raises, whose exception then propagates.
-
-    .. rubric:: Implementation notes
-
-    The hook is registered before the block runs, not after a cache
-    over the directory exists, so that every exit path from here on is
-    covered: the block failing, or the process ending normally with
-    the cache still alive. A `weakref.finalize` cannot stand here,
-    having nothing yet to watch.
-
-    The pid makes ownership this process's; see `_reap_scratch`.
-
-    A `functools.partial` and not ``atexit.register(_reap_scratch,
-    root, pid)``, because the handler has to be removable on its own:
-    `atexit.unregister` matches on the function and ignores the
-    arguments, so unregistering the bare function would drop the
-    handler of every *other* scratch directory this process still owns.
-    Partials compare by identity, so one per call is precisely
-    removable.
-
-    A failed block is swept now rather than left to the hook, which
-    would also do it but not until the process ended. A full disk is
-    the realistic way to get there, and that is the worst moment to
-    hold gigabytes until exit.
+    Answers ``(lo, widths)``, one each per window ``[starts, ends)``.
     """
 
-    root = make_scratch_dir("quadrat-cache-", scratch_dir)
-    reap = functools.partial(_reap_scratch, root, os.getpid())
-    atexit.register(reap)
-    _scratch_reaps[root] = reap
-    try:
-        yield root
-    except BaseException:
-        _unregistered(root)
-        shutil.rmtree(root, ignore_errors=True)
-        raise
+    lo = numpy.searchsorted(positions, starts, side="left")
+    hi = numpy.searchsorted(positions, ends, side="left")
+    return lo, numpy.maximum(hi - lo, 0)
+
+
+def _taken(lo, widths):
+    """The indices of every row `_rows_inside` places, window by window, each window's ascending."""
+
+    return numpy.arange(int(widths.sum()), dtype=numpy.int64) + numpy.repeat(
+        lo - (numpy.cumsum(widths) - widths), widths
+    )
 
 
 def _built_cache(windows, frames, bound_columns, residency, scratch_dir, budget):
     """Group opened ``frames`` into a cache held where the resolved ``residency`` says, with its report.
 
     ``residency`` is a member of `RESIDENCIES`, already resolved. Either
-    groups straight into a scratch directory `_owned_scratch_dir` makes,
+    groups straight into a scratch directory `owned_scratch_dir` makes,
     so the arrays are never held while they are grouped; ``"memory"``
     then loads them as `_loaded` loads a scratch cache, removing the
     directory. Answers ``(cache, report)``, the report a
     `_GroupingReport`.
     """
 
-    with _unwrapped_writes(), _owned_scratch_dir(scratch_dir) as root:
+    with _unwrapped_writes(), owned_scratch_dir(scratch_dir) as root:
         meta, report = _group_into(root, windows, frames, bound_columns, budget)
     cache = WindowSignalCache(mapped_dir=root, n_channels=meta["n_channels"], meta=meta)
     if residency == "memory":
@@ -2632,7 +2996,7 @@ def _array_lengths(meta):
 
 
 def _unregistered(root):
-    """Drop the exit hook `_owned_scratch_dir` registered for ``root``, if it holds one."""
+    """Drop the exit hook `owned_scratch_dir` registered for ``root``, if it holds one."""
 
     reap = _scratch_reaps.pop(root, None)
     if reap is not None:
@@ -3120,7 +3484,7 @@ def _spill_tracks(spill, frames, groups, starts, ends):
                     spill.add(
                         chrom,
                         rows,
-                        [_coverage_sites(read, scale, rows, starts, ends, channel)],
+                        [coverage_sites(read, scale, rows, starts, ends, channel)],
                     )
                 continue
             rowset = on_contig.select(
@@ -3220,61 +3584,10 @@ def _open_array(path, dtype, length):
     return array
 
 
-def _coverage_sites(read, scale, rows, starts, ends, channel):
-    """Return a contig's coverage at every base of its windows where it is not zero.
-
-    ``read`` is the contig's deltas as `quadrat.stores.chrom_track`
-    answers them, ``scale`` the track's, ``rows`` the windows on the
-    contig, indexing ``starts`` and ``ends``, and ``channel`` the
-    channel they are. Answers ``(index, offset, value, chan)`` at
-    `_SITE_DTYPES`, one entry per site: the window's row, the base's
-    offset from the window's start, the coverage there, and
-    ``channel``. Needs nothing the ``pileup`` extra installs.
-
-    .. rubric:: Implementation notes
-
-    The offsets are built by a running sum in ``int32`` rather than as
-    ``int64`` ramps less each run's start: every site steps one past
-    the last, and a run's first site steps from the previous run's last
-    offset to its own, so the sum at every site is that site's offset,
-    which a window's width bounds. One four-byte array a site replaces
-    three eight-byte ones.
-    """
-
-    positions, deltas = read
-    lo_bound = starts[rows]
-    window, left, right, level = coverage_runs(
-        positions, coverage_levels(deltas, scale), lo_bound, ends[rows]
-    )
-    # Only the covered runs become bases, which is what bounds the
-    # transient by the result rather than by every base of every window.
-    covered = level != 0
-    window, left, right, level = (
-        window[covered],
-        left[covered],
-        right[covered],
-        level[covered],
-    )
-    width = right - left
-    first = left - lo_bound[window]
-    offset = numpy.ones(int(width.sum()), dtype=numpy.int32)
-    if len(width):
-        heads = numpy.cumsum(width) - width
-        offset[heads] = first - numpy.concatenate(([0], first[:-1] + width[:-1] - 1))
-        numpy.cumsum(offset, dtype=numpy.int32, out=offset)
-    index_dtype, _, value_dtype, chan_dtype = _SITE_DTYPES
-    return (
-        numpy.repeat(rows[window].astype(index_dtype, copy=False), width),
-        offset,
-        numpy.repeat(level.astype(value_dtype), width),
-        numpy.full(len(offset), channel, dtype=chan_dtype),
-    )
-
-
 def _bigwig_sites(reader, chrom, rows, starts, ends, channel, threads):
     """Return a contig's bigWig values at every base of its windows that is a site.
 
-    The bigWig counterpart of `_coverage_sites`: a list of ``(index,
+    The bigWig counterpart of `coverage_sites`: a list of ``(index,
     offset, value, chan)`` at `_SITE_DTYPES`, one tuple per chunk
     `quadrat.stores.bigwig_windows` reads, each holding one entry per
     site, and empty where no window on the contig holds one. A site is
@@ -3325,31 +3638,6 @@ def _bigwig_totals(reader, chrom, rows, starts, ends, threads):
         totals.append((chunk, values.sum(axis=1, dtype=numpy.float64)))
         del values
     return totals
-
-
-def _window_totals(read, signal, scale, starts, ends):
-    """Return one channel's total over each of a contig's windows ``[starts, ends)``.
-
-    ``read`` is the contig's rows as `quadrat.stores.chrom_track`
-    answers them, totalled as `window_group_sums` states. Needs nothing
-    the ``pileup`` extra installs.
-    """
-
-    positions, values = read
-    if signal == COVERAGE_DELTAS:
-        window, left, right, level = coverage_runs(
-            positions, coverage_levels(values, scale), starts, ends
-        )
-        return numpy.bincount(
-            window, weights=level * (right - left), minlength=len(starts)
-        )
-    if signal != COUNTS:
-        raise ValueError("A channel read as {!r} has no rows to total.".format(signal))
-    cumulative = numpy.concatenate(([0.0], numpy.cumsum(values, dtype=numpy.float64)))
-    return (
-        cumulative[numpy.searchsorted(positions, ends, side="left")]
-        - cumulative[numpy.searchsorted(positions, starts, side="left")]
-    )
 
 
 def _key_paths(label, items):

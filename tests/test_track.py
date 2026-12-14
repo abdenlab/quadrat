@@ -22,7 +22,6 @@ import gc
 import logging
 import os
 import pathlib
-import random
 import tempfile
 import threading
 import warnings
@@ -182,35 +181,6 @@ def flagged(tmp_path_factory, bam_header):
     return builders.write_bam(str(root / "flagged.bam"), reads, h)
 
 
-def mate_pair(header, name, chrom, left, length, positive, flags=(0, 0), mapq=(30, 30)):
-    """Return the two records of one pair spanning ``length`` bases from ``left``.
-
-    The forward mate's 5' end is ``left`` and the reverse mate's is the
-    fragment's last base, each record 20 bases long, so the template
-    length is the distance between the two 5' ends, inclusive.
-    ``positive`` names the mate carrying the positive template length,
-    ``"forward"`` or ``"reverse"``, whatever their order by position.
-    """
-
-    right = left + length - 1
-    forward = builders.aligned_read(
-        header, name, chrom, left, "20M", 0x1 | 0x40 | flags[0], mapq=mapq[0]
-    )
-    reverse = builders.aligned_read(
-        header,
-        name,
-        chrom,
-        right - 19,
-        "20M",
-        0x1 | 0x80 | 0x10 | flags[1],
-        mapq=mapq[1],
-    )
-    sign = 1 if positive == "forward" else -1
-    forward.template_length = sign * length
-    reverse.template_length = -sign * length
-    return [forward, reverse]
-
-
 @pytest.fixture(scope="module")
 def mixed_pairs(tmp_path_factory):
     """Pairs and unpaired records of every shape the filter and the rules judge.
@@ -223,36 +193,9 @@ def mixed_pairs(tmp_path_factory):
     bases it aligns.
     """
 
-    rng = random.Random(11)
-    header = builders.alignment_header(TWO_CONTIGS)
-    extras = [0, 0, 0, 0, 0x100, 0x200, 0x400, 0x800]
-    reads = []
-    for index in range(60):
-        chrom = "chr1" if index % 3 else "chr2"
-        length = rng.randrange(20, 200)
-        reads += mate_pair(
-            header,
-            "pair{}".format(index),
-            chrom,
-            rng.randrange(0, TWO_CONTIGS[chrom] - length + 1),
-            length,
-            rng.choice(["forward", "reverse"]),
-            flags=(rng.choice(extras), rng.choice(extras)),
-            mapq=(rng.choice([0, 5, 20, 60]), rng.choice([0, 5, 20, 60])),
-        )
-    for index in range(10):
-        reads.append(
-            builders.aligned_read(
-                header,
-                "single{}".format(index),
-                "chr1",
-                rng.randrange(0, 980),
-                "20M",
-                rng.choice([0, 0x10]),
-            )
-        )
-    root = tmp_path_factory.mktemp("track-mixed")
-    return builders.write_bam(str(root / "mixed.bam"), reads, header)
+    return builders.write_mixed_pairs(
+        str(tmp_path_factory.mktemp("track-mixed") / "mixed.bam"), TWO_CONTIGS
+    )
 
 
 @pytest.fixture(scope="module")
@@ -762,7 +705,7 @@ def test_pileup_alignments_should_count_a_fragments_midpoint_whichever_mate_carr
     header = builders.alignment_header({"chr1": 2000})
     bam = builders.write_bam(
         str(tmp_path / "pair.bam"),
-        mate_pair(header, "p", "chr1", 1000, 300, positive),
+        builders.mate_pair(header, "p", "chr1", 1000, 300, positive),
         header,
     )
 

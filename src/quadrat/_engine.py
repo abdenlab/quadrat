@@ -16,8 +16,10 @@ guard. Concurrency is still available through
 `pileup_many`'s ``process`` backend, where each
 worker is a process with a session of its own.
 
-Outside a pileup, nothing that registers a table under one of the
-fixed names below takes that guard. Two such registrations of one name
+Outside a pileup and a per-window read of alignments by
+`quadrat.dynamic`, which waits for the guard rather than refuse, as
+`exclusive_pileup` states, nothing that registers a table under one of
+the fixed names below takes that guard. Two such registrations of one name
 running at once in one process would bind and drop each other's
 tables, so concurrent calls of anything that makes them are
 unsupported for the same reason.
@@ -82,9 +84,12 @@ BAM_TABLE_PREFIX = "quadrat_bam"
 _PILEUP_EXTRA = ("giql", "polars_bio")
 
 
-#: Held for the duration of one pileup. Not a queue: a second pileup in
-#: the same process is a bug in the caller rather than work to be
-#: scheduled, and blocking would turn a contract violation into a hang.
+#: Held for the duration of one pileup, or of one read of an
+#: alignment's regions by `quadrat.dynamic`. Not a queue for pileups: a second
+#: pileup in the same process is a bug in the caller rather than work to
+#: be scheduled, and blocking would turn a contract violation into a
+#: hang. A read is ordinary work beside a pileup or another read, so a
+#: read waits for the slot, as `exclusive_pileup` states.
 _pileup_lock = threading.Lock()
 
 
@@ -315,8 +320,8 @@ def registered_frames(frames):
 
 
 @contextlib.contextmanager
-def exclusive_pileup():
-    """Hold this process's one pileup slot, or refuse to start.
+def exclusive_pileup(blocking=False):
+    """Hold this process's one pileup slot, refusing to start, or waiting, while another holds it.
 
     The precondition is stated in the module docstring above and on
     both public entry points. It is enforced here rather than
@@ -324,12 +329,22 @@ def exclusive_pileup():
     overlap produce two complete-looking tables, each carrying some of
     the other's reads, and nothing downstream can tell.
 
-    Non-blocking deliberately. See `_pileup_lock`.
+    A pileup refuses rather than waits. See `_pileup_lock`.
+
+    :param blocking: Wait for the slot rather than refuse, as
+        `threading.Lock.acquire` takes it. A read of alignments' regions
+        by `quadrat.dynamic` waits, for as long as the holder keeps the
+        slot: a read of windows' regions holds it for its queries, the
+        scan of every alignment a reader reads for its reach, and a
+        pileup of a whole alignment for the pileup. The slot is not
+        reentrant, so a thread that holds it and asks again waits
+        forever where it would otherwise refuse.
     """
 
-    if not _pileup_lock.acquire(blocking=False):
+    if not _pileup_lock.acquire(blocking=blocking):
         raise RuntimeError(
-            "a pileup is already running in this process. polars-bio "
+            "a pileup is already running in this process, or a per-window "
+            "read of alignments is. polars-bio "
             "holds one process-global session and every pileup registers "
             "its alignments under the same table names, so two at once "
             "would read each other's reads and both tables would still "
