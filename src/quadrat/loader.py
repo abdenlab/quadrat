@@ -487,7 +487,11 @@ def build_training_loader(
         `quadrat.dataset.LocusDataset`, whose ``sampler`` is the
         sampler it draws through, whose ``batch_size`` is the batch it
         yields, this rank's under sharding, and whose length is the
-        batches it yields per pass.
+        batches it yields per pass. A loader of the caller's own over
+        that dataset must start its workers as this one does, by its
+        ``loader.multiprocessing_context``: any of its workers may read
+        a source, and a worker started by ``fork``, the default on
+        Linux before Python 3.14, can hang there.
     :raises ValueError: if ``signals`` is ``None`` or empty; for a
         group in ``signals`` or ``controls``
         `quadrat.groups.normalize_signal_groups` refuses; if only one of
