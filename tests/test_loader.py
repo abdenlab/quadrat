@@ -84,6 +84,7 @@ from tests import (
     one_hot,
     parse_fasta,
     pile_up_spans,
+    run_child,
     same_batches,
 )
 
@@ -4424,6 +4425,110 @@ def test_build_training_loader_should_start_workers_that_read_sources_without_fo
         "forkserver",
         "spawn",
     )
+
+
+def test_build_training_loader_should_start_workers_that_read_sources_by_spawn_on_macos(
+    alignment_corpus, tmp_path, monkeypatch
+):
+    """Test how workers that read the sources are started on macOS.
+
+    Given:
+        A signal and a control as tracks, two workers, and a platform
+        reported as macOS.
+    When:
+        The loader is built with ``cache=False``.
+    Then:
+        Its workers should start by ``spawn``, not ``forkserver``.
+    """
+
+    # Arrange
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    # Act
+    built = loader.build_training_loader(
+        **source_arguments(
+            alignment_corpus,
+            "tracks",
+            cache=False,
+            cache_dir=str(tmp_path / "cache"),
+            num_workers=2,
+        )
+    )
+
+    # Assert
+    assert built.loader.multiprocessing_context.get_start_method() == "spawn"
+
+
+# A program run as a script, importing quadrat at the top as a caller's
+# training script does, polars among them. The crash this guards happens
+# only then: workers started by `forkserver` are forked from a server that
+# has imported the script, so what the script imports at the top (polars,
+# which quadrat itself imports only on first use) has initialised there
+# first, and macOS refuses such a fork. Under pytest the script is pytest's
+# own, which imports neither.
+WORKER_SCRIPT = """\
+import json
+import sys
+
+import polars  # noqa: F401
+from quadrat.loader import build_training_loader
+
+
+def main():
+    with open(sys.argv[1]) as handle:
+        arguments = json.load(handle)
+    built = build_training_loader(**arguments)
+    next(iter(built.loader))
+    print("drew a batch")
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_build_training_loader_should_draw_from_workers_in_a_script_that_imports_quadrat(
+    alignment_corpus, tmp_path
+):
+    """Test drawing from workers that read the sources, in a caller's own script.
+
+    Given:
+        A script that imports quadrat at the top and builds a loader
+        over tracks with ``cache=False`` and two workers.
+    When:
+        The script is run as a program and draws a batch.
+    Then:
+        It should exit cleanly having drawn the batch, on every
+        platform: on macOS a worker forked from a process that has
+        imported the script crashes.
+    """
+
+    # Arrange
+    script = tmp_path / "train.py"
+    script.write_text(WORKER_SCRIPT)
+    arguments = tmp_path / "arguments.json"
+    arguments.write_text(
+        json.dumps(
+            source_arguments(
+                alignment_corpus,
+                "tracks",
+                cache=False,
+                cache_dir=False,
+                num_workers=2,
+            ),
+            default=str,
+        )
+    )
+
+    # Act
+    result = run_child(
+        [sys.executable, str(script), str(arguments)],
+        "the script drawing from workers failed",
+        cwd=tmp_path,
+    )
+
+    # Assert
+    assert "drew a batch" in result.stdout
 
 
 @pytest.mark.parametrize(

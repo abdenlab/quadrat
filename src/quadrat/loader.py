@@ -16,6 +16,7 @@ imports ``torch``, which `import quadrat` does not.
 import contextlib
 import multiprocessing
 import os
+import sys
 
 import numpy
 import torch
@@ -300,11 +301,11 @@ def build_training_loader(
     ``False``, a refusal a source makes at a read is made at the read
     that reaches it, which for a window the totals do not read is its
     first draw, in a loader worker where there are workers. Loader
-    workers are then started with ``forkserver``, or ``spawn`` where
-    there is none, as the notes say, so a script that builds such a
-    loader with workers must import without side effects, its work
-    under ``if __name__ == "__main__":``, as either start method
-    requires. Loci held in memory are then accepted whatever
+    workers are then started with ``spawn`` on macOS and ``forkserver``
+    elsewhere, ``spawn`` where there is no ``forkserver``, as the notes
+    say, so a script that builds such a loader with workers must import
+    without side effects, its work under ``if __name__ ==
+    "__main__":``, as either start method requires. Loci held in memory are then accepted whatever
     ``cache_dir`` is, a store being keyed by its windows rather than by
     its files, but every source must state a key under ``"on_draw"``.
 
@@ -342,8 +343,8 @@ def build_training_loader(
     ``num_workers`` and any ``fetch_size``, and the same again from a
     loader over the returned ``dataset`` and ``sampler`` whose workers
     do not persist and, where windows are read as they are drawn, are
-    started by ``forkserver`` or ``spawn``, as this loader starts its
-    own. Unsharded, each pass over the loader is the next
+    started by ``spawn`` on macOS and ``forkserver`` elsewhere, as this
+    loader starts its own. Unsharded, each pass over the loader is the next
     epoch.
 
     **Fetching in bulk.** Workers hand samples over ``fetch_size`` at
@@ -579,7 +580,11 @@ def build_training_loader(
     `quadrat.managed.Alignments` read by region runs, may leave threads
     a forked child inherits the state of and not the threads
     themselves: its first read waits forever. A worker started by
-    ``forkserver`` or ``spawn`` starts its own. Without a cache the
+    ``forkserver`` or ``spawn`` starts its own. On macOS it is
+    ``spawn``: a ``forkserver`` server imports the calling script, and
+    forks every worker from itself, so where the script imports polars
+    at the top, the server has initialised what the Objective-C runtime
+    refuses to fork, and every worker crashes at its start. Without a cache the
     calling process also reads one control window before the workers
     start, so whatever a control source learns at its first read, as
     `quadrat.sources.SignalSource` states a source may, is learnt once
@@ -1034,8 +1039,10 @@ def _prepared(channels, sequences, verbose):
 
 
 def _unforked_context():
-    """A start method whose workers inherit no reader's state: ``forkserver`` where there is one."""
+    """A start method whose workers inherit no reader's state: ``spawn`` on macOS, else ``forkserver`` where there is one."""
 
+    if sys.platform == "darwin":
+        return multiprocessing.get_context("spawn")
     methods = multiprocessing.get_all_start_methods()
     return multiprocessing.get_context(
         "forkserver" if "forkserver" in methods else "spawn"

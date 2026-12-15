@@ -16,11 +16,13 @@ concurrency:
 
 jobs:
   test:
-    name: Python ${{ matrix.python-version }}
-    runs-on: ubuntu-latest
+    name: Python ${{ matrix.python-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os:
+          - ubuntu-latest
         # Every version `requires-python` admits, which is what makes a
         # green run evidence for the floor rather than for whichever
         # interpreter the author happens to develop against. The floor
@@ -31,6 +33,16 @@ jobs:
           - '3.12'
           - '3.13'
           - '3.14'
+        # macOS at the floor and the newest version only. What differs
+        # there is the platform rather than the interpreter: how loader
+        # workers may be started (a script importing polars at the top
+        # crashes every worker forked from a process that imported it),
+        # which no other runner can show.
+        include:
+          - os: macos-latest
+            python-version: '3.11'
+          - os: macos-latest
+            python-version: '3.14'
     steps:
       - name: Checkout code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
