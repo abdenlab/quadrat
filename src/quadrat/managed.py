@@ -133,8 +133,8 @@ class Alignments(SignalSource):
     :param pile_up: One of `PILE_UPS`, as above.
     :param reader: What reads the alignments' regions under
         ``"regions"``: a callable taking this `Alignments` and the
-        reference and answering an object whose ``pile_up(chroms,
-        starts, ends)`` answers as `EngineRegions.pile_up` does, or
+        reference and answering an object whose ``rasterize(chroms,
+        starts, ends)`` answers as `EngineRegions.rasterize` does, or
         ``None`` for `EngineRegions`, which reads with polars-bio
         through this package's engine. The callable and the object
         it answers are both copied into every loader worker that reads
@@ -248,7 +248,7 @@ class Alignments(SignalSource):
             `managed_tracks` answers; under ``"regions"``, an
             `AlignmentRegions`.
         :raises TypeError: under ``"regions"``, if what ``reader``
-            answers has no ``pile_up`` to call.
+            answers has no ``rasterize`` to call.
         :raises: under ``"whole"``, whatever `managed_tracks` raises,
             or `quadrat.cache.owned_scratch_dir` for a scratch
             ``track_dir``; under ``"regions"``, whatever the reader
@@ -260,10 +260,10 @@ class Alignments(SignalSource):
             reader = (EngineRegions if self.reader is None else self.reader)(
                 self, sequences
             )
-            if not callable(getattr(reader, "pile_up", None)):
+            if not callable(getattr(reader, "rasterize", None)):
                 raise TypeError(
                     "Alignments.reader answers what reads the alignments' "
-                    "regions, an object with a pile_up(chroms, starts, ends); "
+                    "regions, an object with a rasterize(chroms, starts, ends); "
                     "it answered a {}.".format(type(reader).__name__)
                 )
             return AlignmentRegions(self, sequences, reader)
@@ -394,7 +394,7 @@ class AlignmentRegions(SignalSource):
         totals = numpy.zeros((len(starts), self.n_channels), dtype=numpy.float64)
         parts = []
         answered = numpy.zeros(len(starts), dtype=numpy.int64)
-        for asked, piled in self.reader.pile_up(chroms, starts, ends):
+        for asked, piled in self.reader.rasterize(chroms, starts, ends):
             asked = numpy.asarray(asked, dtype=numpy.int64)
             numpy.add.at(answered, asked, 1)
             contigs = by_contig(chroms[asked])
@@ -427,7 +427,7 @@ class EngineRegions(object):
 
     The default reader behind `AlignmentRegions`, and the model for
     another: a reader is made from an `Alignments` and the reference,
-    answers `pile_up`, and is copied into every process that reads.
+    answers `rasterize`, and is copied into every process that reads.
 
     **A read.** Each window is widened by how far a record can start
     from a position it counts at, merged with its neighbours where they
@@ -525,7 +525,7 @@ class EngineRegions(object):
             self._longest = self._scanned_longest()
         return self._longest
 
-    def pile_up(self, chroms, starts, ends):
+    def rasterize(self, chroms, starts, ends):
         """Yield the windows asked for, in batches, each with the rows that answer it.
 
         What `AlignmentRegions` reads through, and so what any reader
@@ -608,7 +608,7 @@ class EngineRegions(object):
         One query, through `quadrat.pileup.sql.pileup_sql` given
         ``regions``, with the alignments and the contig sizes registered
         for this call alone, waiting for the process's pileup slot.
-        Answers the rows `pile_up` yields.
+        Answers the rows `rasterize` yields.
         """
 
         polars = import_on_first_use("polars")

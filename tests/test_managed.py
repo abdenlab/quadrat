@@ -217,7 +217,7 @@ class FixedRegions:
         self.alignments = alignments
         self.sequences = sequences
 
-    def pile_up(self, chroms, starts, ends):
+    def rasterize(self, chroms, starts, ends):
         yield (
             list(range(len(starts))),
             [
@@ -1015,7 +1015,7 @@ class TestAlignments:
         assert totals.tolist() == [[5.0], [7.0], [0.0]]
         assert prepared.totals(*columns(windows)).tobytes() == totals.tobytes()
 
-    def test_prepare_should_raise_type_error_when_the_reader_answers_no_pile_up(
+    def test_prepare_should_raise_type_error_when_the_reader_answers_no_rasterize(
         self, tmp_path
     ):
         """Test a reader factory that answers something that reads no region.
@@ -1026,7 +1026,7 @@ class TestAlignments:
         When:
             It is prepared.
         Then:
-            It should raise `TypeError` naming ``pile_up``, and not leave
+            It should raise `TypeError` naming ``rasterize``, and not leave
             the first read to fail on a missing attribute.
         """
 
@@ -1034,7 +1034,7 @@ class TestAlignments:
         built = managed.Alignments("a.bam", pile_up="regions", reader=no_reader)
 
         # Act & assert
-        with pytest.raises(TypeError, match="an object with a pile_up"):
+        with pytest.raises(TypeError, match="an object with a rasterize"):
             built.prepare(str(tmp_path / "ref.fa"))
 
     @pytest.mark.parametrize("pile_up", managed.PILE_UPS)
@@ -1939,7 +1939,7 @@ class TestEngineRegions:
 
         # Act
         batches = list(
-            reader.pile_up(
+            reader.rasterize(
                 numpy.asarray(chroms, dtype=str),
                 numpy.asarray(starts, dtype=numpy.int64),
                 numpy.asarray(ends, dtype=numpy.int64),
@@ -1992,7 +1992,7 @@ class TestEngineRegions:
 
         # Act
         batches = list(
-            reader.pile_up(
+            reader.rasterize(
                 numpy.asarray(chroms, dtype=str),
                 numpy.asarray(starts, dtype=numpy.int64),
                 numpy.asarray(ends, dtype=numpy.int64),
@@ -2214,8 +2214,8 @@ class HalfRegions(FixedRegions):
 
     released = 0
 
-    def pile_up(self, chroms, starts, ends):
-        for asked, rows in super().pile_up(chroms, starts, ends):
+    def rasterize(self, chroms, starts, ends):
+        for asked, rows in super().rasterize(chroms, starts, ends):
             yield [0, 0], rows
 
     def release(self):
