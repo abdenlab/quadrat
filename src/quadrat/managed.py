@@ -1,7 +1,7 @@
 """Alignments as a signal source: piled up whole into tracks, or by region as asked.
 
 Provides `Alignments`, the source of channels stated as the alignments
-they are piled up from; `PILE_UPS`, the ways it piles them up;
+they are piled up from; `RASTERIZATIONS`, the ways it rasterizes them;
 `AlignmentRegions`, the source it is read through where it piles up by
 region, and `EngineRegions`, the default reader behind that one;
 `managed_tracks`, which piles an `Alignments` up whole into an entry
@@ -67,7 +67,7 @@ from quadrat.tables import (
 #: How an `Alignments` piles its alignments up: whole, once, into
 #: tracks it then reads, the default; or by region, at each read, over
 #: the windows the read asks for.
-PILE_UPS = ("whole", "regions")
+RASTERIZATIONS = ("whole", "regions")
 
 #: Folded into every key first, so a managed track key can never equal
 #: a key minted for anything else from the same bytes.
@@ -99,7 +99,7 @@ class Alignments(SignalSource):
     own, so a mirrored draw swaps them as it swaps a stranded pair of
     tracks. Several paths are pooled into the same channel or channels.
 
-    **How it is piled up** is ``pile_up``'s to say, and nothing that
+    **How it is rasterized** is ``rasterize``'s to say, and nothing that
     reads the source can tell which it was: either answers the same
     sites and the same totals, to the bit.
 
@@ -130,7 +130,7 @@ class Alignments(SignalSource):
         or `tuple` of them, each a `str`, `bytes` or `os.PathLike`.
         Held as a `tuple` of `str`.
     :param aggregate: What the pileup counts, as a `quadrat.Aggregate`.
-    :param pile_up: One of `PILE_UPS`, as above.
+    :param rasterize: One of `RASTERIZATIONS`, as above.
     :param reader: What reads the alignments' regions under
         ``"regions"``: a callable taking this `Alignments` and the
         reference and answering an object whose ``rasterize(chroms,
@@ -161,15 +161,15 @@ class Alignments(SignalSource):
         `tuple` of paths, ``aggregate`` is not a `quadrat.Aggregate`,
         ``reader`` is neither ``None`` nor callable, or ``track_dir``
         is none of the above.
-    :raises ValueError: if ``paths`` holds no path; if ``pile_up`` is
-        not one of `PILE_UPS`; if a ``reader`` is given under
+    :raises ValueError: if ``paths`` holds no path; if ``rasterize`` is
+        not one of `RASTERIZATIONS`; if a ``reader`` is given under
         ``"whole"``, which reads no region; or if a ``track_dir`` is
         given under ``"regions"``, which keeps no track.
     """
 
     paths: object
     aggregate: Aggregate = Aggregate()
-    pile_up: str = "whole"
+    rasterize: str = "whole"
     reader: object = None
     track_dir: object = None
 
@@ -197,10 +197,10 @@ class Alignments(SignalSource):
                 "Alignments.aggregate is what the pileup counts, as an "
                 "Aggregate; got {}.".format(type(self.aggregate).__name__)
             )
-        if self.pile_up not in PILE_UPS:
+        if self.rasterize not in RASTERIZATIONS:
             raise ValueError(
-                "Alignments.pile_up is one of {}, got {!r}.".format(
-                    ", ".join(repr(choice) for choice in PILE_UPS), self.pile_up
+                "Alignments.rasterize is one of {}, got {!r}.".format(
+                    ", ".join(repr(choice) for choice in RASTERIZATIONS), self.rasterize
                 )
             )
         if self.reader is not None and not callable(self.reader):
@@ -217,16 +217,16 @@ class Alignments(SignalSource):
                     "Alignments.track_dir is a directory, None or False, got "
                     "{!r}.".format(self.track_dir)
                 )
-        if self.pile_up == "whole" and self.reader is not None:
+        if self.rasterize == "whole" and self.reader is not None:
             raise ValueError(
-                "Alignments.reader reads regions, and pile_up='whole' reads "
+                "Alignments.reader reads regions, and rasterize='whole' reads "
                 "none: the whole alignments are piled up by this package's "
-                "engine. Give the reader with pile_up='regions'."
+                "engine. Give the reader with rasterize='regions'."
             )
-        if self.pile_up == "regions" and track_dir is not None:
+        if self.rasterize == "regions" and track_dir is not None:
             raise ValueError(
-                "Alignments.track_dir is where pile_up='whole' keeps its "
-                "tracks, and pile_up='regions' keeps none."
+                "Alignments.track_dir is where rasterize='whole' keeps its "
+                "tracks, and rasterize='regions' keeps none."
             )
         object.__setattr__(self, "paths", tuple(paths))
         object.__setattr__(self, "track_dir", track_dir)
@@ -256,7 +256,7 @@ class Alignments(SignalSource):
             default.
         """
 
-        if self.pile_up == "regions":
+        if self.rasterize == "regions":
             reader = (EngineRegions if self.reader is None else self.reader)(
                 self, sequences
             )

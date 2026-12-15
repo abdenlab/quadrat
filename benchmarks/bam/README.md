@@ -5,7 +5,7 @@ quadrat's training loader (`quadrat.loader.build_training_loader`) over BAM file
 The source is how a channel is given to the loader:
 
 - **`whole`:** a `quadrat.managed.Alignments` piled up genome-wide with DataFusion into Parquet tracks before anything is read, which the loader then reads as tracks.
-- **`regions`:** the same `Alignments` with `pile_up="regions"`: nothing is piled up ahead, and each read piles its windows' regions up from the BAMs through quadrat's engine (polars-bio), with the same SQL the pileup runs.
+- **`regions`:** the same `Alignments` with `rasterize="regions"`: nothing is piled up ahead, and each read piles its windows' regions up from the BAMs through quadrat's engine (polars-bio), with the same SQL the pileup runs.
 - **`bigwig`:** the bigWigs the manifest lists for the assay, for a dataset that has them.
 
 The cache is the loader's `cache` argument:

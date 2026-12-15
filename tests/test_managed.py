@@ -384,29 +384,31 @@ class TestAlignments:
         assert hash(first) == hash(second)
         assert second in {first}
 
-    @pytest.mark.parametrize("pile_up", ["pileup", "Whole", None, 1])
-    def test___init___should_raise_value_error_when_pile_up_is_unknown(self, pile_up):
-        """Test the refusal of a way of piling up that is not one of `PILE_UPS`.
+    @pytest.mark.parametrize("rasterize", ["pileup", "Whole", None, 1])
+    def test___init___should_raise_value_error_when_rasterize_is_unknown(
+        self, rasterize
+    ):
+        """Test the refusal of a way of piling up that is not one of `RASTERIZATIONS`.
 
         Given:
             A misspelled name, a miscased one, ``None`` and a number.
         When:
-            An `Alignments` is built with each as ``pile_up``.
+            An `Alignments` is built with each as ``rasterize``.
         Then:
             It should raise `ValueError` naming the two choices.
         """
 
         # Act & assert
         with pytest.raises(
-            ValueError, match="pile_up is one of 'whole', 'regions', got"
+            ValueError, match="rasterize is one of 'whole', 'regions', got"
         ):
-            managed.Alignments("a.bam", pile_up=pile_up)
+            managed.Alignments("a.bam", rasterize=rasterize)
 
     def test___init___should_raise_value_error_when_a_reader_is_given_under_whole(self):
         """Test the refusal of a region reader where no region is read.
 
         Given:
-            A callable as ``reader``, under the default ``pile_up``.
+            A callable as ``reader``, under the default ``rasterize``.
         When:
             An `Alignments` is built.
         Then:
@@ -415,7 +417,7 @@ class TestAlignments:
         """
 
         # Act & assert
-        with pytest.raises(ValueError, match="pile_up='whole' reads none"):
+        with pytest.raises(ValueError, match="rasterize='whole' reads none"):
             managed.Alignments("a.bam", reader=FixedRegions)
 
     @pytest.mark.parametrize("reader", [7, "engine", ["reader"]])
@@ -434,7 +436,7 @@ class TestAlignments:
 
         # Act & assert
         with pytest.raises(TypeError, match="callable or None"):
-            managed.Alignments("a.bam", pile_up="regions", reader=reader)
+            managed.Alignments("a.bam", rasterize="regions", reader=reader)
 
     @pytest.mark.parametrize("track_dir", ["tracks", pathlib.Path("tracks"), False])
     def test___init___should_raise_value_error_when_a_track_dir_is_given_under_regions(
@@ -453,8 +455,8 @@ class TestAlignments:
         """
 
         # Act & assert
-        with pytest.raises(ValueError, match="pile_up='regions' keeps none"):
-            managed.Alignments("a.bam", pile_up="regions", track_dir=track_dir)
+        with pytest.raises(ValueError, match="rasterize='regions' keeps none"):
+            managed.Alignments("a.bam", rasterize="regions", track_dir=track_dir)
 
     @pytest.mark.parametrize("track_dir", [True, 7, 0, ["tracks"]])
     def test___init___should_raise_type_error_when_track_dir_is_not_a_directory(
@@ -520,15 +522,15 @@ class TestAlignments:
         ],
         ids=["default", "unstranded", "span", "midpoint"],
     )
-    @pytest.mark.parametrize("pile_up", managed.PILE_UPS)
+    @pytest.mark.parametrize("rasterize", managed.RASTERIZATIONS)
     def test_n_channels_should_count_one_channel_unstranded_and_two_stranded(
-        self, aggregate, expected, pile_up
+        self, aggregate, expected, rasterize
     ):
         """Test how many channels an `Alignments` makes, however it piles up.
 
         Given:
             A stranded and an unstranded aggregate, by choice and by
-            the position rule's default, under each ``pile_up``.
+            the position rule's default, under each ``rasterize``.
         When:
             The channels of an `Alignments` over several paths are
             counted.
@@ -538,7 +540,7 @@ class TestAlignments:
         """
 
         # Arrange
-        built = managed.Alignments(["a.bam", "b.bam"], aggregate, pile_up=pile_up)
+        built = managed.Alignments(["a.bam", "b.bam"], aggregate, rasterize=rasterize)
 
         # Act & assert
         assert built.n_channels == expected
@@ -561,8 +563,8 @@ class TestAlignments:
         spelled = managed.Alignments("a.bam", track_dir=pathlib.Path("tracks"))
         distinct = [
             managed.Alignments("a.bam"),
-            managed.Alignments("a.bam", pile_up="regions"),
-            managed.Alignments("a.bam", pile_up="regions", reader=FixedRegions),
+            managed.Alignments("a.bam", rasterize="regions"),
+            managed.Alignments("a.bam", rasterize="regions", reader=FixedRegions),
             managed.Alignments("a.bam", track_dir="tracks"),
             managed.Alignments("a.bam", track_dir=False),
         ]
@@ -581,8 +583,8 @@ class TestAlignments:
             {},
             {"track_dir": "tracks"},
             {"track_dir": False},
-            {"pile_up": "regions"},
-            {"pile_up": "regions", "reader": FixedRegions},
+            {"rasterize": "regions"},
+            {"rasterize": "regions", "reader": FixedRegions},
         ],
         ids=["default", "track-dir", "scratch", "regions", "reader"],
     )
@@ -610,7 +612,7 @@ class TestAlignments:
         assert copy == built
         assert hash(copy) == hash(built)
         with pytest.raises(dataclasses.FrozenInstanceError):
-            copy.pile_up = "whole"
+            copy.rasterize = "whole"
 
     def test_prepare_should_answer_a_track_source_over_the_entry_when_unstranded(
         self, corpus, tmp_path
@@ -956,7 +958,7 @@ class TestAlignments:
         # Arrange
         spy = mocker.spy(managed, "pileup_alignments")
         spec = managed.Alignments(
-            corpus.bams, Aggregate(unstranded=unstranded), pile_up="regions"
+            corpus.bams, Aggregate(unstranded=unstranded), rasterize="regions"
         )
 
         # Act
@@ -994,7 +996,7 @@ class TestAlignments:
         spec = managed.Alignments(
             "absent.bam",
             Aggregate(unstranded=True),
-            pile_up="regions",
+            rasterize="regions",
             reader=FixedRegions,
         )
         windows = (("chr1", 0, 20), ("chr1", 290, 310), ("chr2", 0, 20))
@@ -1031,18 +1033,18 @@ class TestAlignments:
         """
 
         # Arrange
-        built = managed.Alignments("a.bam", pile_up="regions", reader=no_reader)
+        built = managed.Alignments("a.bam", rasterize="regions", reader=no_reader)
 
         # Act & assert
         with pytest.raises(TypeError, match="an object with a rasterize"):
             built.prepare(str(tmp_path / "ref.fa"))
 
-    @pytest.mark.parametrize("pile_up", managed.PILE_UPS)
-    def test_read_should_raise_type_error(self, pile_up):
+    @pytest.mark.parametrize("rasterize", managed.RASTERIZATIONS)
+    def test_read_should_raise_type_error(self, rasterize):
         """Test that an `Alignments` is not itself read.
 
         Given:
-            An `Alignments` under each ``pile_up``.
+            An `Alignments` under each ``rasterize``.
         When:
             A window is read from it.
         Then:
@@ -1050,18 +1052,18 @@ class TestAlignments:
         """
 
         # Arrange
-        built = managed.Alignments("a.bam", pile_up=pile_up)
+        built = managed.Alignments("a.bam", rasterize=rasterize)
 
         # Act & assert
         with pytest.raises(TypeError, match="read through the source its prepare"):
             built.read(["chr1"], [0], [10])
 
-    @pytest.mark.parametrize("pile_up", managed.PILE_UPS)
-    def test_key_should_raise_type_error(self, pile_up):
+    @pytest.mark.parametrize("rasterize", managed.RASTERIZATIONS)
+    def test_key_should_raise_type_error(self, rasterize):
         """Test that an `Alignments` is not itself keyed.
 
         Given:
-            An `Alignments` under each ``pile_up``.
+            An `Alignments` under each ``rasterize``.
         When:
             Its key is asked.
         Then:
@@ -1070,18 +1072,18 @@ class TestAlignments:
         """
 
         # Arrange
-        built = managed.Alignments("a.bam", pile_up=pile_up)
+        built = managed.Alignments("a.bam", rasterize=rasterize)
 
         # Act & assert
         with pytest.raises(TypeError, match="was keyed itself"):
             built.key()
 
-    @pytest.mark.parametrize("pile_up", managed.PILE_UPS)
-    def test_release_should_do_nothing_to_the_frozen_value(self, pile_up):
+    @pytest.mark.parametrize("rasterize", managed.RASTERIZATIONS)
+    def test_release_should_do_nothing_to_the_frozen_value(self, rasterize):
         """Test that releasing an `Alignments`, which opens nothing, leaves it be.
 
         Given:
-            An `Alignments` under each ``pile_up``, and an equal one
+            An `Alignments` under each ``rasterize``, and an equal one
             built apart.
         When:
             It is released.
@@ -1091,8 +1093,8 @@ class TestAlignments:
         """
 
         # Arrange
-        built = managed.Alignments("a.bam", pile_up=pile_up)
-        same = managed.Alignments("a.bam", pile_up=pile_up)
+        built = managed.Alignments("a.bam", rasterize=rasterize)
+        same = managed.Alignments("a.bam", rasterize=rasterize)
 
         # Act
         built.release()
@@ -1406,8 +1408,8 @@ def test_alignments_key_should_change_with_any_field_of_the_aggregate(
     [
         {"track_dir": "elsewhere"},
         {"track_dir": False},
-        {"pile_up": "regions"},
-        {"pile_up": "regions", "reader": FixedRegions},
+        {"rasterize": "regions"},
+        {"rasterize": "regions", "reader": FixedRegions},
     ],
     ids=["track-dir", "scratch", "regions", "reader"],
 )
@@ -1915,7 +1917,7 @@ class TestEngineRegions:
     @pytest.mark.parametrize(
         "aggregate", REGION_AGGREGATES.values(), ids=REGION_AGGREGATES.keys()
     )
-    def test_pile_up_should_yield_every_window_in_exactly_one_batch(
+    def test_rasterize_should_yield_every_window_in_exactly_one_batch(
         self, placed, aggregate
     ):
         """Test the batches of a few windows, and the shape of their rows.
@@ -1958,7 +1960,7 @@ class TestEngineRegions:
                 assert len(positions) == len(values) > 0
                 assert (numpy.diff(positions) > 0).all()
 
-    def test_pile_up_should_yield_several_batches_when_a_query_cannot_hold_the_regions(
+    def test_rasterize_should_yield_several_batches_when_a_query_cannot_hold_the_regions(
         self, corpus_factory, mocker
     ):
         """Test that more regions than a query holds are split among batches.
@@ -2045,7 +2047,7 @@ class TestAlignmentRegions:
         ).prepare(placed.fasta)
         expected = whole.read(*columns(windows))
         by_region = managed.Alignments(
-            placed.bams, aggregate, pile_up="regions"
+            placed.bams, aggregate, rasterize="regions"
         ).prepare(placed.fasta)
 
         # Act
@@ -2083,7 +2085,7 @@ class TestAlignmentRegions:
 
         # Arrange
         by_region = managed.Alignments(
-            placed.bams[0], aggregate, pile_up="regions"
+            placed.bams[0], aggregate, rasterize="regions"
         ).prepare(placed.fasta)
 
         # Act
@@ -2115,7 +2117,7 @@ class TestAlignmentRegions:
 
         # Arrange
         by_region = managed.Alignments(
-            placed.bams[1], aggregate, pile_up="regions"
+            placed.bams[1], aggregate, rasterize="regions"
         ).prepare(placed.fasta)
         lacking = (("chr2", 0, 240), ("chr2", 260, 500))
 
@@ -2147,7 +2149,7 @@ class TestAlignmentRegions:
 
         # Arrange
         by_region = managed.Alignments(
-            spliced_corpus.bams, Aggregate(position="span"), pile_up="regions"
+            spliced_corpus.bams, Aggregate(position="span"), rasterize="regions"
         ).prepare(spliced_corpus.fasta)
 
         # Act & assert
@@ -2170,7 +2172,7 @@ class TestAlignmentRegions:
 
         # Arrange
         source = managed.Alignments(
-            "a.bam", Aggregate(unstranded=True), pile_up="regions", reader=HalfRegions
+            "a.bam", Aggregate(unstranded=True), rasterize="regions", reader=HalfRegions
         ).prepare(str(tmp_path / "ref.fa"))
 
         # Act & assert
@@ -2194,10 +2196,10 @@ class TestAlignmentRegions:
         reference = str(tmp_path / "ref.fa")
         aggregate = Aggregate(unstranded=True)
         with_release = managed.Alignments(
-            "a.bam", aggregate, pile_up="regions", reader=HalfRegions
+            "a.bam", aggregate, rasterize="regions", reader=HalfRegions
         ).prepare(reference)
         without = managed.Alignments(
-            "a.bam", aggregate, pile_up="regions", reader=FixedRegions
+            "a.bam", aggregate, rasterize="regions", reader=FixedRegions
         ).prepare(reference)
         before = HalfRegions.released
 

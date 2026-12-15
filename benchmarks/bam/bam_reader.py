@@ -379,7 +379,7 @@ def assay_sources(ds, assay, channels, source, track_dir=None):
         Alignments(
             paths=b,
             aggregate=aggregate,
-            pile_up=source,
+            rasterize=source,
             track_dir=track_dir if source == "whole" else None,
         )
         for b in bams

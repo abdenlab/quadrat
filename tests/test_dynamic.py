@@ -211,7 +211,7 @@ def reader_over(channels, sequences, windows=WINDOWS):
 
     return windows_over(
         [
-            dataclasses.replace(channel, pile_up="regions").prepare(sequences)
+            dataclasses.replace(channel, rasterize="regions").prepare(sequences)
             for channel in channels
         ],
         windows,
@@ -270,7 +270,11 @@ class TestSourceWindows:
             ValueError, match="SourceWindows takes one contig, start and end per window"
         ):
             dynamic.SourceWindows(
-                [managed.Alignments(pairs.bams, pile_up="regions").prepare(pairs.fasta)],
+                [
+                    managed.Alignments(pairs.bams, rasterize="regions").prepare(
+                        pairs.fasta
+                    )
+                ],
                 ["chr1", "chr1"],
                 [0, 100],
                 [100],

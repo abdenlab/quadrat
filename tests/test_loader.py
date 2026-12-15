@@ -561,11 +561,11 @@ def stream_bytes(batches):
     ]
 
 
-def alignment_arguments(corpus, pile_up="whole", **overrides):
+def alignment_arguments(corpus, rasterize="whole", **overrides):
     """Return loader arguments reading a corpus's alignments, with ``overrides`` applied.
 
     The signal is the alignments stranded, a group of its own, and the
-    control the same alignments pooled, both piled up as ``pile_up``
+    control the same alignments pooled, both piled up as ``rasterize``
     says; a count floor of one drops the loci holding nothing.
     """
 
@@ -573,10 +573,10 @@ def alignment_arguments(corpus, pile_up="whole", **overrides):
         corpus,
         **dict(
             {
-                "signals": [managed.Alignments(corpus.bams, pile_up=pile_up)],
+                "signals": [managed.Alignments(corpus.bams, rasterize=rasterize)],
                 "controls": [
                     managed.Alignments(
-                        corpus.bams, Aggregate(unstranded=True), pile_up=pile_up
+                        corpus.bams, Aggregate(unstranded=True), rasterize=rasterize
                     )
                 ],
                 "min_counts": 1,
@@ -596,7 +596,7 @@ def source_arguments(corpus, kind, **overrides):
     """
 
     if kind == "regions":
-        return alignment_arguments(corpus, pile_up="regions", **overrides)
+        return alignment_arguments(corpus, rasterize="regions", **overrides)
     return arguments(
         corpus, **dict({"controls": [corpus.tracks[0]], "min_counts": 1}, **overrides)
     )
@@ -606,7 +606,7 @@ def pooled_channel(kind, corpus, pooled):
     """Return a corpus's pooled 5' counts held as one kind of source.
 
     ``kind`` is ``"track"`` or ``"bigwig"`` for the paths the `pooled`
-    fixture answers, or one of `quadrat.managed.PILE_UPS` for the
+    fixture answers, or one of `quadrat.managed.RASTERIZATIONS` for the
     alignments themselves, piled up that way.
     """
 
@@ -615,7 +615,7 @@ def pooled_channel(kind, corpus, pooled):
         return track
     if kind == "bigwig":
         return bigwig
-    return managed.Alignments(corpus.bams, Aggregate(unstranded=True), pile_up=kind)
+    return managed.Alignments(corpus.bams, Aggregate(unstranded=True), rasterize=kind)
 
 
 def stores_under(root):
@@ -3815,9 +3815,9 @@ def test_build_training_loader_should_pile_up_into_a_named_track_dir(
 
 
 @pytest.mark.parametrize("fill", CACHES, ids=CACHE_IDS)
-@pytest.mark.parametrize("pile_up", managed.PILE_UPS)
+@pytest.mark.parametrize("rasterize", managed.RASTERIZATIONS)
 def test_build_training_loader_should_refuse_a_stranded_alignments_inside_a_group(
-    alignment_corpus, pile_up, fill
+    alignment_corpus, rasterize, fill
 ):
     """Test the refusal of a stranded pair given inside a larger group.
 
@@ -3836,7 +3836,9 @@ def test_build_training_loader_should_refuse_a_stranded_alignments_inside_a_grou
     corpus = alignment_corpus
     given = arguments(
         corpus,
-        signals=[[corpus.tracks[0], managed.Alignments(corpus.bams, pile_up=pile_up)]],
+        signals=[
+            [corpus.tracks[0], managed.Alignments(corpus.bams, rasterize=rasterize)]
+        ],
         cache=fill,
     )
 
@@ -3910,9 +3912,9 @@ def test_build_training_loader_should_refuse_a_control_group_before_piling_up_si
 
 @pytest.mark.parametrize("scale", [1.0, 1 / 3], ids=["whole-scale", "third-scale"])
 @pytest.mark.parametrize("fill", CACHES, ids=CACHE_IDS)
-@pytest.mark.parametrize("pile_up", managed.PILE_UPS)
+@pytest.mark.parametrize("rasterize", managed.RASTERIZATIONS)
 def test_build_training_loader_should_yield_one_stream_however_alignments_are_piled_up_and_cached(
-    alignment_corpus, tmp_path, pile_up, fill, scale
+    alignment_corpus, tmp_path, rasterize, fill, scale
 ):
     """Test that alignments draw the same batches however they are piled up and cached.
 
@@ -3931,19 +3933,19 @@ def test_build_training_loader_should_yield_one_stream_however_alignments_are_pi
     # Arrange
     corpus = alignment_corpus
 
-    def given(pile_up, **overrides):
+    def given(rasterize, **overrides):
         return alignment_arguments(
             corpus,
             signals=[
                 managed.Alignments(
-                    corpus.bams, Aggregate(scale_factor=scale), pile_up=pile_up
+                    corpus.bams, Aggregate(scale_factor=scale), rasterize=rasterize
                 )
             ],
             controls=[
                 managed.Alignments(
                     corpus.bams,
                     Aggregate(position="span", unstranded=True, scale_factor=scale),
-                    pile_up=pile_up,
+                    rasterize=rasterize,
                 )
             ],
             **overrides,
@@ -3955,7 +3957,7 @@ def test_build_training_loader_should_yield_one_stream_however_alignments_are_pi
 
     # Act
     read = loader.build_training_loader(
-        **given(pile_up, cache=fill, cache_dir=str(tmp_path / "cell"))
+        **given(rasterize, cache=fill, cache_dir=str(tmp_path / "cell"))
     )
 
     # Assert
@@ -3982,7 +3984,7 @@ def shared_store_run(alignment_corpus, tmp_path_factory):
     read = loader.build_training_loader(
         **alignment_arguments(
             alignment_corpus,
-            pile_up="regions",
+            rasterize="regions",
             cache="on_draw",
             cache_dir=str(root),
             num_workers=2,
@@ -4091,7 +4093,7 @@ def test_build_training_loader_should_yield_the_eager_stream_from_workers_readin
     read = loader.build_training_loader(
         **alignment_arguments(
             alignment_corpus,
-            pile_up="regions",
+            rasterize="regions",
             cache=False,
             num_workers=2,
             timeout=WORKER_TIMEOUT,
@@ -4195,7 +4197,7 @@ def test_build_training_loader_should_resume_its_stores_on_a_second_build(
     # Arrange
     root = tmp_path / "cache"
     given = alignment_arguments(
-        alignment_corpus, pile_up="regions", cache="on_draw", cache_dir=str(root)
+        alignment_corpus, rasterize="regions", cache="on_draw", cache_dir=str(root)
     )
     first = drain(loader.build_training_loader(**given))
     files = {
@@ -4282,7 +4284,7 @@ def test_build_training_loader_should_remove_its_scratch_store_when_the_build_fa
         loader.build_training_loader(
             **alignment_arguments(
                 alignment_corpus,
-                pile_up="regions",
+                rasterize="regions",
                 cache="on_draw",
                 cache_dir=False,
                 scratch_dir=str(scratch),
@@ -4334,7 +4336,7 @@ def test_build_training_loader_should_keep_its_stores_under_the_default_director
 
     # Act
     built = loader.build_training_loader(
-        **alignment_arguments(alignment_corpus, pile_up="regions", cache="on_draw")
+        **alignment_arguments(alignment_corpus, rasterize="regions", cache="on_draw")
     )
     drain(built, n_epochs=1)
 
@@ -4371,12 +4373,14 @@ def test_build_training_loader_should_refuse_a_control_before_reading_any_alignm
     root = tmp_path / "cache"
     given = alignment_arguments(
         alignment_corpus,
-        pile_up="regions",
+        rasterize="regions",
         cache=fill,
         cache_dir=str(root),
         controls=[
             managed.Alignments(
-                alignment_corpus.bams, Aggregate(position="midpoint"), pile_up="regions"
+                alignment_corpus.bams,
+                Aggregate(position="midpoint"),
+                rasterize="regions",
             )
         ],
     )
@@ -4675,9 +4679,9 @@ def test_build_training_loader_should_yield_the_eager_stream_from_sources_of_thr
     _, bigwig = pooled
     given = alignment_arguments(
         corpus,
-        pile_up="regions",
+        rasterize="regions",
         signals=[
-            managed.Alignments(corpus.bams, pile_up="regions"),
+            managed.Alignments(corpus.bams, rasterize="regions"),
             corpus.tracks[0],
             bigwig,
         ],
@@ -4933,7 +4937,7 @@ def test_build_training_loader_should_prepare_the_sources_a_stack_holds(
     # Arrange
     aggregate = Aggregate(unstranded=True)
     channels = [
-        managed.Alignments(bam, aggregate, pile_up="regions")
+        managed.Alignments(bam, aggregate, rasterize="regions")
         for bam in alignment_corpus.bams
     ]
     shared = alignment_arguments(alignment_corpus, cache=cache)
