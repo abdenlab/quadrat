@@ -671,7 +671,7 @@ def extract_loci(
     3. its count is within ``min_counts`` and ``max_counts`` as
        `within_counts` decides, the count being the total of signal
        track ``target_idx`` over its output window, which on a track
-       of coverage means what `quadrat.cache.window_group_sums` states.
+       of coverage means what `quadrat.cache.pooled_totals` states.
 
     The first two are the test `readable_windows` makes.
 

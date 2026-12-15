@@ -166,9 +166,7 @@ def piled(corpus_factory, pysam):
 def empty_cache(n_windows):
     """Return a one-channel cache over ``n_windows`` windows holding no row."""
 
-    return cache.WindowSignalCache.from_arrays(
-        builders.empty_grouped(n_windows), residency="memory"
-    )
+    return builders.grouped_reader(builders.empty_grouped(n_windows))
 
 
 def cache_for(peak_windows, negative_windows):
@@ -214,17 +212,14 @@ def build_dataset(
         peak_windows,
         negative_windows,
         stores.SequenceStore(corpus.fasta),
-        cache.WindowSignalCache.build(joint, signal_tracks, residency="memory"),
+        builders.grouped(joint, signal_tracks),
         corpus.in_window,
         corpus.out_window,
         control_cache=(
             None
             if control_tracks is None
-            else cache.WindowSignalCache.build(
-                joint,
-                control_tracks,
-                bound_columns=("in_start", "in_end"),
-                residency="memory",
+            else builders.grouped(
+                joint, control_tracks, bound_columns=("in_start", "in_end")
             )
         ),
         signal_groups=signal_groups,
@@ -371,9 +366,7 @@ class TestLocusDataset:
         # Arrange
         peak_windows, negative_windows = kept_windows(corpus)
         joint = cache.joint_windows(peak_windows, negative_windows)
-        signal = cache.WindowSignalCache.build(
-            joint, corpus.tracks[:3], residency="memory"
-        )
+        signal = builders.grouped(joint, corpus.tracks[:3])
 
         # Act & assert
         with pytest.raises(ValueError, match="signal_groups .* 2 channels .* holds 3"):
@@ -652,9 +645,7 @@ class TestLocusDataset:
 
         # Arrange
         peak_windows, negative_windows = kept_windows(corpus)
-        signal = cache.WindowSignalCache.build(
-            peak_windows, corpus.tracks[:1], residency="memory"
-        )
+        signal = builders.grouped(peak_windows, corpus.tracks[:1])
         draw = sampling.LocusDraw(True, 2, 3, False)
 
         # Act

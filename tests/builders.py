@@ -800,3 +800,37 @@ def intervals(chrom, start, stop, step, width):
     """Return ``(chrom, start, stop)`` rows every ``step`` bases over a range."""
 
     return [(chrom, pos, pos + width) for pos in range(start, stop, step)]
+
+
+def grouped_reader(arrays):
+    """Return a `tests.grouped.GroupedReader` over the five values `quadrat.cache.group_track` returns."""
+
+    # Imported here, as the package is everywhere in this module, so the
+    # conftest's import of it leaves the package unimported.
+    from tests.grouped import GroupedReader
+
+    return GroupedReader(*arrays)
+
+
+def grouped(windows, tracks, bound_columns=("sig_start", "sig_end")):
+    """Return a reader of ``tracks`` over ``windows`` as `quadrat.cache.group_track` groups them."""
+
+    # Imported here, as in `grouped_reader`.
+    from quadrat.cache import group_track
+
+    return grouped_reader(group_track(windows, tracks, bound_columns))
+
+
+def source_windows(windows, tracks, bound_columns=("sig_start", "sig_end")):
+    """Return a `quadrat.dynamic.SourceWindows` over the sources of ``tracks`` and the windows of a window frame."""
+
+    # Imported here, as in `grouped_reader`.
+    from quadrat.dynamic import SourceWindows
+    from quadrat.sources import as_source
+
+    return SourceWindows(
+        [as_source(track) for track in tracks],
+        windows["chrom"].to_list(),
+        windows[bound_columns[0]].to_numpy(),
+        windows[bound_columns[1]].to_numpy(),
+    )

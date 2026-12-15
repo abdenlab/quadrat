@@ -9,13 +9,14 @@ loader's cache choices. A loader is named by the two, ``<source>+<cache>``:
   piled up genome-wide into tracks before anything is read; ``regions``,
   the same alignments piled up by region as windows are read; or
   ``bigwig``, the bigWigs the manifest lists for the assay;
-- the cache is one of `loaders.CACHES`: ``eager``, the window cache filled before
-  the first batch; ``on_draw``, each window kept in a store every worker
-  shares at its first read; or ``none``, every fetch read from the sources.
+- the cache is one of `loaders.CACHES`: ``on``, each window kept at its
+  first read in a store every worker shares; ``warm``, the same store
+  filled with every kept window by the loader's ``warm()`` before the
+  first batch; or ``off``, every fetch read from the sources.
 
 Three pairings keep the names they have always had, in `loaders.LOADERS`:
-``pileup`` (``whole+eager``), ``dynamic_cached`` (``regions+on_draw``) and
-``dynamic`` (``regions+none``).
+``pileup`` (``whole+warm``), ``dynamic_cached`` (``regions+on``) and
+``dynamic`` (``regions+off``).
 
 With one seed, loaders over sources holding the same signal draw the same
 batches, byte for byte, whatever the cache, which check_parity.py checks
@@ -400,13 +401,16 @@ def build_loader(
     """quadrat's loader over the assay's first ``channels`` channels, as ``loader`` names it."""
 
     source, cache = loader_spec(loader)
-    return build_training_loader(
+    built = build_training_loader(
         signals=assay_sources(ds, assay, channels, source, track_dir),
         pin_memory=False,
         cache=CACHES[cache],
         **_common(ds, num_workers, random_state, batch_size),
         **kwargs,
     )
+    if cache == "warm":
+        built.warm()
+    return built
 
 
 def reference_reader(name):

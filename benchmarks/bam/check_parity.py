@@ -3,10 +3,10 @@
 
 For each assay, builds quadrat's loader over the first --channels BAMs as
 each of --loaders (by default every pairing of a ``whole`` or ``regions``
-source with a cache of ``eager``, ``on_draw`` or ``none``, as bam_reader.py
+source with a cache of ``on``, ``warm`` or ``off``, as bam_reader.py
 names them), with one seed and fresh directories, and compares the first
 --batches batches of two epochs, every tensor's bytes, against the first
-loader's. The second epoch is where an on_draw cache serves from its store
+loader's. The second epoch is where an ``on`` cache serves from its store
 the windows the first drew; the peaks it serves from the store from the
 first epoch on, the totals having read them before it.
 Exits non-zero on any difference; run it before the grid, which does not
@@ -35,7 +35,7 @@ PARITY_LOADERS = ["pileup"] + [
     "{}+{}".format(source, cache)
     for source in ("whole", "regions")
     for cache in CACHES
-    if (source, cache) != ("whole", "eager")
+    if (source, cache) != ("whole", "warm")
 ]
 
 

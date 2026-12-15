@@ -10,11 +10,11 @@ The source is how a channel is given to the loader:
 
 The cache is the loader's `cache` argument:
 
-- **`eager`:** every kept window is read from the sources into the sparse window cache before the first batch, and sampling reads only the cache.
-- **`on_draw`:** a window is read from the sources at its first read and its sites kept in a store on disk that every worker reads and fills; every later draw of it is served from the store. The peak windows (and the negatives, under a count band) are read before the first batch, by the outlier filter's totals, and the rest of the store fills over the first epoch.
-- **`none`:** every fetch is read from the sources and nothing is kept.
+- **`on`:** `cache=True`. A window is read from the sources at its first read and its sites kept in a memory-mapped store on disk that every worker reads and fills; every later draw of it is served from the store. The peak windows (and the negatives, under a count band) are read before the first batch, by the outlier filter's totals, and the rest of the store fills over the first epoch.
+- **`warm`:** `cache=True`, and the loader's `warm()` called before the first batch, which reads every kept window the store lacks, so sampling reads only the store.
+- **`off`:** `cache=False`. Every fetch is read from the sources and nothing is kept.
 
-Three pairings keep the names they had as alignment modes: **`pileup`** is `whole+eager`, **`dynamic_cached`** is `regions+on_draw` and **`dynamic`** is `regions+none`.
+Three pairings keep the names they had as alignment modes: **`pileup`** is `whole+warm`, **`dynamic_cached`** is `regions+on` and **`dynamic`** is `regions+off`.
 
 Two reference loaders read every draw per window outside the package: `bam`, the first prototype, which reads with pysam and applies the `Aggregate` rules in Python, and `polarsbio`, which runs one GIQL range query per BAM per window through quadrat's engine. Neither drops outlier peaks. `check_parity.py --reference` holds the pileup against either.
 
@@ -24,7 +24,7 @@ In the `pileup` loader and the `bam` reference, DataFusion runs only in setup an
 
 - **Setup** (`pileup` only): seconds and peak memory from BAMs to the first batch.
 - **Drain:** samples per second and peak memory over a fixed time, after a warm-up long enough for every worker to hand over its first fetch.
-- **Epochs:** from nothing, the setup, one whole epoch timed (the first-epoch rate, where an `on_draw` cache fills its store), then a fixed time more (the steady-state rate), with peak memory in each. The `modes` grids run this phase for the three named loaders on the same grid, and the `sources` grids for every pairing of `whole` or `regions` with a cache; `--loaders` names any others, e.g., `bigwig+eager`.
+- **Epochs:** from nothing, the setup, one whole epoch timed (the first-epoch rate, where an `on` cache fills its store), then a fixed time more (the steady-state rate), with peak memory in each. The `modes` grids run this phase for the three named loaders on the same grid, and the `sources` grids for every pairing of `whole` or `regions` with a cache; `--loaders` names any others, e.g., `bigwig+on`.
 
 ## Datasets
 

@@ -10,15 +10,17 @@ need not be installed.
 #: docstring of bam_reader.py says what each is.
 SOURCES = ("whole", "regions", "bigwig")
 
-#: The loader's cache choices, by the name a cell gives one.
-CACHES = {"eager": "eager", "on_draw": "on_draw", "none": False}
+#: The loader's cache choices, by the name a cell gives one: ``on`` and
+#: ``warm`` are ``cache=True``, ``warm`` also calling the loader's ``warm()``
+#: before its first batch, and ``off`` is ``cache=False``.
+CACHES = {"on": True, "warm": True, "off": False}
 
 #: The pairings of a source and a cache that have a name of their own, in
 #: the order the grids run them. Any other is named ``<source>+<cache>``.
 LOADERS = {
-    "pileup": ("whole", "eager"),
-    "dynamic_cached": ("regions", "on_draw"),
-    "dynamic": ("regions", "none"),
+    "pileup": ("whole", "warm"),
+    "dynamic_cached": ("regions", "on"),
+    "dynamic": ("regions", "off"),
 }
 
 #: The two reference readers, which read outside the package.
@@ -26,7 +28,7 @@ REFERENCES = ("bam", "polarsbio")
 
 #: Every pairing of a way of piling the BAMs up with a cache choice, the
 #: three with names of their own under those names.
-PAIRINGS = [*LOADERS, "whole+on_draw", "whole+none", "regions+eager"]
+PAIRINGS = [*LOADERS, "whole+on", "whole+off", "regions+warm"]
 
 
 def loader_spec(name):

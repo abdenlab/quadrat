@@ -9,8 +9,8 @@ phase.
 --phase setup   (pileup loader only) builds quadrat's loader from the BAMs
                 with an empty track directory and cache, and reads its first
                 batch: the cost of getting from BAMs to training.
---phase drain   builds the loader (for the pileup loader, a hit on the entry
-                the setup cell left in --work) and drains it: enough warm-up
+--phase drain   builds the loader (for the pileup loader, over the tracks and
+                the stores the setup cell left in --work) and drains it: enough warm-up
                 batches for every worker to hand over its first fetch (at
                 least --warmup), then --seconds or --batches, whichever ends
                 first,
@@ -19,8 +19,9 @@ phase.
                 --work), then draws one whole epoch, timed, and then draws
                 for --seconds more: setup, first-epoch and steady-state
                 samples/s in one cell, the comparison the loaders are
-                weighed on. An on_draw cache fills its store in the first
-                epoch and serves from it after.
+                weighed on. An ``on`` cache fills its store in the first
+                epoch and serves from it after; a ``warm`` one fills it in
+                the setup.
 
 The pileup loader's setup cell names its track directory, under --work,
 only so its drain cells can reuse what it piled up. Piling up into the
@@ -40,57 +41,54 @@ from bam_reader import build_bam_loader, build_loader, load_dataset
 from loaders import REFERENCES, loader_name
 from measure import Recorder
 
+import quadrat.cache
 import quadrat.loader
 
 
 class StepTimer:
     """Time a loader build's setup steps by wrapping what the loader calls.
 
-    `quadrat.loader.build_training_loader` calls these through its own module
-    namespace, so replacing them there times each call without changing it:
+    `quadrat.loader.build_training_loader` calls the first three through its
+    own module namespace, and ``warm()`` calls the store's ``fill``, so
+    replacing them there times each call without changing it:
 
     pileup   ``_prepared``: each source prepared, which for a ``whole`` source
              is DataFusion piling every BAM up into tracks
-    select   ``readable_windows``, and ``source_totals`` or, where windows are
-             read as they are drawn, ``_drawn_windows``: which loci become
-             windows, and the per-peak totals the outlier test reads (there,
-             also the readers' construction and, on_draw, the stores' first
-             fill)
-    cache    ``window_cache`` less the selection it runs inside it: grouping
-             the sources' sites into the window cache
+    select   ``readable_windows`` and ``_drawn_windows``: which loci become
+             windows, the readers' construction, and the per-peak totals the
+             outlier test reads, which also fill the stores with those windows
+    cache    `quadrat.cache.WindowSignalCache.fill`, as a ``warm`` cache's
+             ``warm()`` calls it: the stores filled with every other kept
+             window
     """
 
     NAMES = {
-        "_prepared": "pileup",
-        "readable_windows": "select",
-        "source_totals": "select",
-        "_drawn_windows": "select",
-        "window_cache": "window_cache",
+        (quadrat.loader, "_prepared"): "pileup",
+        (quadrat.loader, "readable_windows"): "select",
+        (quadrat.loader, "_drawn_windows"): "select",
+        (quadrat.cache.WindowSignalCache, "fill"): "cache",
     }
 
     def __init__(self):
         self.seconds = {}
 
     def __enter__(self):
-        module = quadrat.loader
-        self._module, self._saved = module, {}
-        for name, step in self.NAMES.items():
-            original = self._saved[name] = getattr(module, name)
-            setattr(module, name, self._timed(original, step))
+        self._saved = {}
+        for (owner, name), step in self.NAMES.items():
+            original = self._saved[owner, name] = getattr(owner, name)
+            setattr(owner, name, self._timed(original, step))
         return self
 
     def __exit__(self, *exc):
-        for name, original in self._saved.items():
-            setattr(self._module, name, original)
+        for (owner, name), original in self._saved.items():
+            setattr(owner, name, original)
 
     def steps(self, total):
         s = self.seconds
-        select = s.get("select", 0.0)
         out = {
             "pileup": s.get("pileup", 0.0),
-            "select": select,
-            # Selection runs inside window_cache, as its windows factory.
-            "cache": max(0.0, s.get("window_cache", 0.0) - select),
+            "select": s.get("select", 0.0),
+            "cache": s.get("cache", 0.0),
         }
         out["other"] = max(0.0, total - sum(out.values()))
         return {k: round(v, 3) for k, v in out.items()}

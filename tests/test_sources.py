@@ -30,7 +30,7 @@ import torch
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from quadrat import cache, dynamic, sources, stores, tables
+from quadrat import dynamic, sources, stores, tables
 from tests import (
     DELTA_ROWS,
     FILE_BACKED,
@@ -3613,7 +3613,7 @@ class TestTrackStore:
         source = sources.TrackSource(repeated_counts())
 
         # Act
-        cached = cache.WindowSignalCache.build(windows, [source], residency="memory")
+        cached = builders.grouped(windows, [source])
         drawn = dynamic.SourceWindows([source], ["chr1"], [0], [10])
         stored = sources.TrackStore([source])
 

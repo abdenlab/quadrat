@@ -411,9 +411,8 @@ def engine():
     before it consults ``disable``, and the default lock holds a
     `multiprocessing.RLock` whose construction binds this process's
     start method. A caller who had not yet chosen ``fork`` could then
-    no longer choose it, and the residency `quadrat.cache` derives
-    from that choice would be settled by this import rather than by
-    the program. Installing a `threading.RLock` first means
+    no longer choose it: the choice would be settled by this import
+    rather than by the program. Installing a `threading.RLock` first means
     ``tqdm.get_lock`` never reaches the default, so importing the
     engine costs the caller nothing it did not ask for.
 

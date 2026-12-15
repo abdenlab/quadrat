@@ -17,9 +17,8 @@ first-epoch and steady-state samples/s, and peak memory, for each loader on
 the same grid. A loader is a source and a cache choice, as bam_reader.py
 names them: the ``modes`` grids run the three named ones, and the
 ``sources`` grids every pairing of a ``whole`` or ``regions`` source with
-a cache of ``eager``, ``on_draw`` or ``none``. ``--loaders`` runs any
-others on either, ``bigwig+eager`` among them where the manifest lists
-bigWigs.
+a cache of ``on``, ``warm`` or ``off``. ``--loaders`` runs any others on
+either, ``bigwig+on`` among them where the manifest lists bigWigs.
 
 Each cell is `docker run --cpuset-cpus 0-(v-1) --cpus v --memory M
 --memory-swap M` (no swap). The cpuset matters: quadrat sizes DataFusion
@@ -36,7 +35,7 @@ Usage:
     python3 run_grid.py modes-smoke --memory 8g
     python3 run_grid.py modes --memory 8g
     python3 run_grid.py sources-smoke --memory 8g
-    python3 run_grid.py sources --memory 8g --loaders bigwig+eager bigwig+none
+    python3 run_grid.py sources --memory 8g --loaders bigwig+on bigwig+off
 """
 
 import argparse
@@ -270,7 +269,7 @@ def main(argv=None):
     p.add_argument(
         "--work",
         default="qbam-work",
-        help="volume for a whole source's tracks, the window cache and an on_draw cache's stores",
+        help="volume for a whole source's tracks, and the window cache's stores",
     )
     p.add_argument("--memory", default="32g")
     p.add_argument(

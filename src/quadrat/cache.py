@@ -1,22 +1,22 @@
-"""The sparse window cache, the grouping that fills it, and its entries on disk.
+"""The window cache, and the grouping of a window set's sites.
 
-Provides `WindowSignalCache`, `group_track` that produces the arrays a
-cache holds within a memory budget, `window_group_sums`,
-`source_totals` and `pooled_totals` for per-window totals of the same
-sources, the functions that key, write and read a persisted entry,
-`window_cache` that reads an entry or builds it, `joint_windows` that
-lays peaks and negatives out as one window set,
-`resolve_memory_budget` that resolves the bytes a process may use,
-`resolve_residency` that resolves where a cache whose size nothing
-weighs keeps its arrays, `default_cache_dir` and `make_scratch_dir`
-that decide where entries and scratch directories go, `hash_reference`
-that a key folds a reference in with, `owned_scratch_dir` that makes a
-scratch directory reaped at exit, `SiteReader`, the reader interface
-every reader of a window's sites answers through, and
-`require_windows`, `require_index`, `require_perm`, `channel_groups`,
-`window_columns` and `scatter_sites`, the argument checks, the window
-decomposition and the draw this package's readers of window sets
-share.
+Provides `WindowSignalCache`, the one window cache: a store on disk,
+read through memory maps, that keeps each window's sites as they are
+read; `group_track` that groups a window set's sites into arrays within
+a memory budget, as `quadrat.loci.extract_signal` reads them;
+`pooled_totals`, the per-window totals the loader's filters weigh;
+`joint_windows` that lays peaks and negatives out as one window set;
+`resolve_memory_budget` that resolves the bytes a process may use;
+`default_cache_dir` and `make_scratch_dir` that decide where stores
+and scratch directories go; `hash_reference` that a key folds a
+reference in with; `owned_scratch_dir` that makes a scratch directory
+reaped at exit, and `reap_scratch_dir_with` that reaps one once what
+uses it is collected; `SiteReader`, the reader interface every reader
+of a window's sites answers through; and
+`require_windows`, `require_index`, `require_rows`, `require_perm`,
+`channel_groups`, `window_columns` and `scatter_sites`, the argument
+checks, the window decomposition and the draw this package's readers
+of window sets share.
 
 Every channel is read through a `quadrat.sources.SignalSource`; nothing
 here knows what a source reads from.
@@ -28,89 +28,86 @@ marker and none is re-exported from `quadrat`.
 import atexit
 import contextlib
 import dataclasses
+import errno
+import fcntl
 import functools
-import hashlib
+import glob
 import json
-import multiprocessing
+import mmap
 import os
 import re
 import shutil
 import tempfile
+import time
+import uuid
+import weakref
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import numpy
 
 from quadrat._engine import (
-    fspath_or_none,
     import_on_first_use,
-    item_list,
     n_cpus,
     require_integer,
 )
 from quadrat.pileup.plan import memory_budget_and_source
-from quadrat.rules import as_exclusions, as_jitter
 from quadrat.sources import (
     SITE_DTYPES,
-    SignalSource,
     SourceStack,
     as_source,
-    as_sources,
     by_contig,
-    framed_key,
     leaves,
-    path_key,
     site_order,
     track_list,
 )
 from quadrat.stores import BIGWIG_CHUNK_BYTES, ProcessLocalHandles, SequenceStore
-from quadrat.tables import (
-    MANIFEST_VERSION,
-    commit_directory,
-    read_manifest,
-    require_complete,
-    stage_directory,
-)
 
-#: Bumped when the layout of an entry changes, or when anything that
-#: shapes the cached bytes without being part of the key does. An
-#: entry built under a different value is a miss rather than an error,
-#: so bumping it retires every entry without touching any of them.
-CACHE_VERSION = 2
+#: The layout of a `WindowSignalCache` store. Leads the name
+#: `WindowSignalCache.open` files a store under and is recorded in it,
+#: so a change to the layout files a new store rather than misreading
+#: an old one.
+_STORE_VERSION = 4
 
+#: A record's header: the window's row plus one, so a zeroed hole a
+#: crash leaves never reads as row ``0``'s record, and how many sites
+#: follow.
+_HEADER = numpy.dtype([("row", "<i8"), ("n", "<i8")])
 
-#: The legal domain of the ``residency`` argument `WindowSignalCache`
-#: takes. A module-level name rather than a literal inside the
-#: function that validates it, because a caller cannot check an
-#: argument against a membership test written somewhere private.
-#: ``None`` is also accepted there and is not a member, because it
-#: names a resolution rather than a residency -- see
-#: `WindowSignalCache.build`.
-#:
-#: ``"mapped"`` is named for what the arrays are, not for where they
-#: sit: a cold build puts them in a scratch directory it owns and a
-#: hit maps a persisted entry it must never delete, and both are this
-#: residency. ``scratch_dir`` and ``QUADRAT_SCRATCH_DIR`` keep the
-#: other word, for the only thing here that is actually scratch.
-RESIDENCIES = ("memory", "mapped")
+#: The site columns, in the order a record holds them.
+_SITE_COLUMNS = (("pos", "<i4"), ("val", "<f4"), ("chan", "<i2"))
 
+#: The bytes one site takes in a record.
+_SITE_BYTES = sum(numpy.dtype(dtype).itemsize for _, dtype in _SITE_COLUMNS)
 
-#: Where entries go when no directory is named. Read on every call
+#: Why a store's files could not be opened for writing, read as "read
+#: the store as it is" rather than as a failure.
+_UNWRITABLE = frozenset((errno.EACCES, errno.EPERM, errno.EROFS))
+
+#: Why a store's file could not be locked, read as "keep nothing"
+#: rather than as a failure: a filesystem with no ``flock``.
+_UNLOCKABLE = frozenset((errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP, errno.EINVAL))
+
+#: How old a staging sibling must be before `WindowSignalCache.open`
+#: takes it for one a killed process left, in seconds.
+_STALE_STAGING_SECONDS = 3600
+
+#: Where stores and piled-up tracks go when no directory is named. Read on every call
 #: rather than once, so a process that sets it after importing this
 #: package is not left pointed at the real user cache.
 _CACHE_DIR_ENV = "QUADRAT_CACHE_DIR"
 
 
-#: The kinds of persisted entry `default_cache_dir` resolves a
-#: directory for, each a directory of its own under one root.
+#: The kinds of what is persisted that `default_cache_dir` resolves a
+#: directory for, each a directory of its own under one root: window
+#: cache stores, and the tracks alignments are piled up into.
 _CACHE_KINDS = ("windows", "tracks")
 
 
 #: Where a scratch directory is made when none is named. Read on every
 #: call, as `_CACHE_DIR_ENV` is and for the same reason. It exists
 #: because the platform temporary directory is a tmpfs on many compute
-#: nodes -- i.e., RAM -- and an entry is gigabytes, so the mapped
-#: residency would silently become the in-memory one plus a filesystem
-#: there, inverting the measurement that chose it.
+#: nodes -- i.e., RAM -- and a store or a grouping is gigabytes, which
+#: there would be held in memory while it looked like a file.
 _SCRATCH_DIR_ENV = "QUADRAT_SCRATCH_DIR"
 
 
@@ -119,13 +116,8 @@ _SCRATCH_DIR_ENV = "QUADRAT_SCRATCH_DIR"
 #: its length is one more than the window count rather than the site
 #: count.
 #:
-#: One table because it is one file layout. Together with the ``.npy``
-#: header -- a fixed 128 bytes for every one of these, because every
-#: dtype and shape here is fixed -- a name's width gives the only size
-#: that name's file can legitimately have, which is what lets
-#: `WindowSignalCache.adopt` refuse a truncated entry without reading
-#: a byte of it. The order is `write_cache_arrays`' argument order and
-#: has to stay that way.
+#: One table because it is one file layout, which `_Spill` writes and
+#: `_loaded_arrays` reads back.
 _ARRAY_WIDTHS = (
     ("offsets", 8, True),
     ("pos", 4, False),
@@ -140,8 +132,6 @@ _ARRAY_WIDTHS = (
 #: makes both impossible rather than merely documented.
 _ARRAY_NAMES = tuple(name for name, _, _ in _ARRAY_WIDTHS)
 
-
-_NPY_HEADER_BYTES = 128
 
 #: The most sources that set ``concurrent`` a grouping or a total reads
 #: at once. Either reads fewer where its budget or the cores this
@@ -167,8 +157,8 @@ _SOURCES_PER_GROUP = 32
 #: them.
 _CONCURRENT_READ_BYTES = BIGWIG_CHUNK_BYTES * 5 // 4 + (64 << 20)
 
-#: The share of the memory budget a grouping holds, whether
-#: `window_cache` is given the budget or reads it. The rest is the
+#: The share of the memory budget a grouping, or a fill of the window
+#: cache, holds. The rest is the
 #: process's own -- the window frames, torch, and whatever reads the
 #: cache afterwards. A budget read from the machine has already set
 #: aside a pileup's cost per core, which a grouping does not run, and
@@ -181,17 +171,13 @@ _BUILD_SHARE = 0.5
 #: `quadrat.pileup.plan.memory_budget` answers none.
 _UNKNOWN_BUDGET_BYTES = 4 << 30
 
-#: The share of the memory budget a window cache may take and still be
-#: held in memory, where `window_cache` chooses its residency. The share
-#: `_BUILD_SHARE` gives a build, so a cache held in memory stays within
-#: what its build held.
-_RESIDENT_SHARE = _BUILD_SHARE
 
 #: The exit hook `owned_scratch_dir` registered for each scratch
 #: directory this process owns, by path, so a directory removed early
 #: drops its hook rather than leaving it registered until exit. A live
-#: registry, not a constant: an entry for a cache left mapped lasts as
-#: long as its hook and its directory, until the process exits.
+#: registry, not a constant: an entry lasts as long as its directory,
+#: until the process exits or, for one `reap_scratch_dir_with` ties to
+#: an owner, until that owner is collected.
 _scratch_reaps = {}
 
 #: The most a site costs, in bytes, while a run or a block of them is
@@ -204,32 +190,14 @@ _ORDERING_BYTES_PER_SITE = 42
 #: file's blocks without writing them.
 _ZERO_FILL_BYTES = 1 << 20
 
-#: The refusal of an input a key cannot hold.
-_NO_KEY = (
-    "a persisted window cache is keyed by files, so every item "
-    "of `{}` must be a str, bytes or os.PathLike; got {}. An "
-    "input held in memory has no key: pass cache_dir=False to "
-    "build without an entry."
-)
-
-#: The bounds a control is grouped over, i.e., the input window, where
-#: `group_track` defaults to the output window a signal is grouped
-#: over.
-_CONTROL_BOUND_COLUMNS = ("in_start", "in_end")
-
-#: Prefixed to every key. `window_cache_key`'s notes say why.
-_KEY_DOMAIN = b"quadrat-window-cache\x00"
-
 
 class _CacheWriteError(OSError):
-    """Raised when a write to a cache directory fails: the one fault an entry's build swallows.
+    """Raised when a write to a cache directory fails.
 
-    `_writing` raises it in place of whatever a write raised, so a build
-    can tell a directory it cannot write, which is a slower run, from a
-    track it cannot read, which is the caller's to hear about. It never
-    reaches a caller: an entry's build swallows it, and a grouping that
-    persists nothing raises what the write raised, through
-    `_unwrapped_writes`.
+    `_writing` raises it in place of whatever a write raised, so a
+    write that fails can be told from a track that cannot be read. It
+    never reaches a caller: a grouping raises what the write raised,
+    through `_unwrapped_writes`.
     """
 
 
@@ -248,8 +216,9 @@ class SiteReader(ProcessLocalHandles):
     `require_index` refuses it, which `window`'s refusals rest on; this
     answers `windows` and `window` from them, the reader interface
     `quadrat.dataset.LocusDataset` reads signal through.
-    `WindowSignalCache` slices its arrays, and `quadrat.dynamic`'s
-    readers read their windows' sites from their sources, or keep them.
+    `quadrat.dynamic.SourceWindows` reads its windows' sites from their
+    sources at every read, and `WindowSignalCache` reads them from its
+    store, reading those it lacks through a `SourceWindows`.
 
     Handles a subclass opens are kept per process, as
     `quadrat.stores.ProcessLocalHandles` keeps them.
@@ -362,329 +331,430 @@ class SiteReader(ProcessLocalHandles):
 
 
 class WindowSignalCache(SiteReader):
-    """Hold signal for one fixed set of windows, read by draw rather than by place.
+    """Signal for a fixed set of windows, kept in a store on disk as each is read.
 
-    A read is a slice and a scatter. The sampler has already chosen the
-    window and the jitter offset, and this cache was built for exactly
-    those windows, so there is nothing to look up.
+    The one window cache. A read of a window the store holds is a slice
+    of a memory-mapped file and a scatter: the sampler has already
+    chosen the window and the jitter offset, and the store was made for
+    exactly these windows, so there is nothing to look up. A read of a
+    window the store lacks reads it whole from its `SourceWindows`, and
+    keeps its totals and the positions that hold anything as a record,
+    so every later read of it, at any jitter and either orientation, is
+    a slice. A read of several windows reads every one the store lacks
+    in one read. What it answers is what `SourceWindows` answers, byte
+    for byte, whichever reads filled the store and in whatever order.
 
-    The layout is the one `group_track` returns and documents.
+    **Filled as it is read, or all at once.** The loader's totals,
+    which its filters weigh before the first batch, are read through
+    the store, so every window they weigh is kept by then; `fill` keeps
+    every window a reader holds that the store lacks, before training
+    rather than at the first draw of each.
 
-    Never authoritative. A cache depends on the locus set, the contig
-    split, the exclusion rules and the jitter's margin, and can always be
-    rebuilt from the tracks, so a persisted entry is an optimisation
-    and a miss is never an error.
+    **One store, every process on a host.** The store is a directory
+    any number of processes read and fill at once, loader workers among
+    them. A window's record is appended to one file under an exclusive
+    ``flock`` on it, and only then is the window marked filled in an
+    index every process maps, so a window is kept once and a reader
+    never sees half a record. Two readers that miss one window at once
+    both read it, and the second to take the lock finds it kept and
+    keeps nothing. ``flock`` serialises processes on one host and on a
+    filesystem that honours it; processes on several hosts should not
+    share a store. Nor should threads of one process fill one reader at
+    once: a process's threads share its handle on the records file, and
+    ``flock`` does not keep them apart.
 
-    Built through `build`, `from_arrays` or `adopt` rather than
-    directly; the constructor takes whatever those three assembled.
+    **Memory-mapped, never held.** Each process maps the records file
+    read-only, and maps it again when the index names a record past
+    the end it mapped, which another process has appended since. What a
+    read touches is paged in by the operating system and can be paged
+    out again, so the store costs a process its page cache rather than
+    its heap, whatever its size.
 
-    :param offsets: The window boundaries into the other three arrays,
-        as `group_track`'s return value lays them out, or ``None``
-        when ``mapped_dir`` holds the arrays.
-    :param pos: Each row's offset within its window, likewise.
-    :param val: Each row's value, likewise.
-    :param chan: Each row's channel index, likewise.
-    :param n_channels: How many channels a read answers with, which
-        the arrays cannot recover themselves.
-    :param mapped_dir: A directory holding the four arrays, which
-        every process memory-maps, or ``None`` to hold them in memory.
-        Named for what it is rather than for one of its two sources:
-        `from_arrays` makes a scratch directory and owns it, `adopt`
-        is handed a persisted entry and must never delete it, and both
-        arrive here.
-    :param meta: What a reader may want to know without touching the
-        arrays, or ``None``.
+    **Kept until removed.** A store is never authoritative: a window it
+    has not filled is read, and a record the index points past the end
+    of the file, as a crash of the host can leave, is read again.
+    Nothing reclaims a store, as `default_cache_dir` states. A store
+    whose files cannot be opened for writing, for want of permission or
+    on a read-only filesystem, is read as it is, and a window it has not
+    filled is read at every draw; so is one on a filesystem with no
+    ``flock``.
+
+    **On disk.** A store is a directory of three files. ``store.json``
+    records the layout's version, the key and the counts of windows and
+    channels. ``index.npy`` holds one ``int64`` per window: ``0`` where
+    the window is not filled, else one more than the offset of its
+    record. ``sites.bin`` holds the records end to end, each the
+    window's row plus one and its count of sites ``n``, as little-endian
+    ``int64``; each channel's total, as little-endian ``float64``; and
+    the ``n`` sites' offsets (``<i4``), values (``<f4``) and channels
+    (``<i2``), column by column. A record so takes ``16 + 8 *
+    n_channels + 10 * n`` bytes, and a row of ``0`` never heads one, so
+    a run of zeros a crash leaves is never read as a record.
+
+    Each process holds the store's files as objects the collector
+    closes, so dropping a reader releases them, and checks once that the
+    store it opens records this reader's key, so a reader serves only a
+    store of its own windows.
+
+    Opened through `open`; `subset` makes the others, over the same
+    store.
+
+    :param reader: The `quadrat.dynamic.SourceWindows` the store's rows
+        are read from, over every window the store holds.
+    :param root: The store's directory, as `open` answers it.
+    :param key: The key the store records, as `open` answers it.
+    :param rows: The store row each window of this reader reads, as
+        integers, or ``None`` for every row in order.
 
     .. rubric:: Implementation notes
 
-    Looking nothing up also means there is no binary search to degrade
-    once the data outgrows page cache, as a search over one large
-    sorted array does.
-
     Sparse because the dense form does not fit. One entry per recorded
-    position costs about 5.6 GB of proportional set size over a whole
-    process tree for 57,742 windows of 2,000 bp over 68 channels, where
-    the dense ``windows x span x channels`` array for the same inputs
-    is 31.4 GB. That is also what makes the cost insensitive to channel
-    count: pooling changes how positions are labelled rather than how
-    many there are, so ten channels cost 4.86 GB against sixty-eight at
-    5.71 GB, where dense would be 4.6 GB against 31.4 GB. Those figures
-    are channels of counts; a channel of coverage costs what
-    `group_track` states.
+    position costs about 5.6 GB over a whole process tree for 57,742
+    windows of 2,000 bp over 68 channels, where the dense ``windows x
+    span x channels`` array for the same inputs is 31.4 GB; and pooling
+    changes how positions are labelled rather than how many there are,
+    so the cost is insensitive to channel count.
+
+    Records are sliced from a map rather than read with ``pread``, so a
+    window read again costs no copy and no system call, and a store far
+    larger than memory is read at the cost of the pages its draws touch.
     """
 
-    def __init__(
-        self,
-        offsets=None,
-        pos=None,
-        val=None,
-        chan=None,
-        n_channels=None,
-        mapped_dir=None,
-        meta=None,
-    ):
-        self.mapped_dir = mapped_dir
-        self.meta = meta
-        self._offsets = offsets
-        self._pos = pos
-        self._val = val
-        self._chan = chan
-        self._n_channels = n_channels
+    def __init__(self, reader, root, key, rows=None):
+        self.reader = reader
+        self.root = root
+        self.key = key
+        if rows is None:
+            rows = numpy.arange(reader.n_windows, dtype=numpy.int64)
+        self._rows = numpy.asarray(rows, dtype=numpy.int64)
         self._local = None
 
     @property
     def n_channels(self):
-        """Return how many channels a read of this cache answers with."""
+        """Return how many channels a read answers with."""
 
-        return int(self._n_channels)
+        return self.reader.n_channels
 
     @property
     def n_windows(self):
-        """Return how many windows this cache was built for, as `array_meta` counts them.
+        """Return how many windows this reader reads."""
 
-        Read from ``meta``, which every cache `build`, `from_arrays` and
-        `adopt` make carries, so nothing is mapped to answer it; a cache
-        constructed with no ``meta`` is counted from its arrays.
-        """
-
-        meta = self.meta
-        if meta is None:
-            meta = array_meta((*self._arrays(), self.n_channels))
-        return int(meta["n_windows"])
+        return len(self._rows)
 
     @classmethod
-    def build(
-        cls,
-        windows,
-        tracks,
-        bound_columns=("sig_start", "sig_end"),
-        residency=None,
-        scratch_dir=None,
-        *,
-        budget=None,
-    ):
-        """Group ``tracks`` over ``windows`` and hold the result.
+    def open(cls, reader, directory, *, scratch=False):
+        """Return the store of ``reader``'s windows under ``directory``, made empty where absent.
 
-        The grouping is `group_track`'s. A mapped cache's arrays are grouped straight into its scratch
-        directory, the files `write_cache_arrays` writes for the same
-        arrays, and never held, and the directory lives as long as
-        `from_arrays` states a scratch directory does; an in-memory
-        cache holds what `group_track` answers.
+        The store is ``directory/v<layout>-<key>``, the layout being
+        the version of the store's layout this package writes and the
+        key `quadrat.dynamic.SourceWindows.key`, so a store is found
+        again by a reader of the same windows and sources and by no
+        other, and a change of layout files a new one. A scratch store
+        is instead named afresh, so nothing finds it again
+        and a source with no key can be kept in one. A staging sibling of
+        the same key older than an hour, which only a killed process
+        leaves, is removed when the store is made.
 
-        :param windows: As `group_track` takes it.
-        :param tracks: One entry per source, in channel order, as
-            `group_track` takes them.
-        :param bound_columns: The window's start and end column names.
-        :param residency: ``"memory"``, ``"mapped"``, or ``None`` to
-            choose from the multiprocessing start method. ``None``
-            resolves to ``"memory"`` under ``fork`` and to ``"mapped"``
-            under any other start method, and a program that has not
-            yet chosen one resolves as the platform's default method
-            would. The choice is made on every call, so a start method
-            set after this package was imported is the one that counts.
-            It weighs nothing else, the cache's size included.
-        :param scratch_dir: Where a scratch directory is made, or
-            ``None`` to read ``QUADRAT_SCRATCH_DIR`` and fall back to
-            the platform's temporary directory -- which on many compute
-            nodes is a tmpfs not sized for a cache.
-        :param budget: The bytes the grouping is sized to, as
-            `group_track` takes it.
-        :raises ValueError: if ``residency`` is neither a member of
-            `RESIDENCIES` nor ``None``, and otherwise as `group_track`
-            raises, which states every other refusal.
-        """
-
-        residency = resolve_residency(residency)
-        sources = _checked_sources("WindowSignalCache.build", "tracks", tracks)
-        require_windows("WindowSignalCache.build", windows)
-        budget = _checked_budget(budget)
-        return _built_cache(
-            windows, sources, bound_columns, residency, scratch_dir, budget
-        )[0]
-
-    @classmethod
-    def from_arrays(cls, arrays, residency=None, scratch_dir=None):
-        """Hold arrays `group_track` has already produced.
-
-        Separate from `build` so a caller that wants the arrays
-        themselves (e.g., to persist them) does not group twice to also
-        get a cache.
-
-        **A scratch directory's lifetime is the building process's.**
-        It is removed when that process exits, not when the cache is
-        collected, so dropping the cache while workers still hold
-        copies of it is safe and a caller has nothing to keep alive.
-        The cost of that is the other direction: a process that builds
-        many scratch-resident caches holds every directory until it
-        ends, so a long-lived process building caches in a loop should
-        persist them instead.
-
-        For the multiprocess case, prefer `write_window_cache` and
-        `adopt`, which write the bytes once where persisting a
-        scratch-resident cache writes them twice; `adopt` states what it
-        verifies and what it never deletes, and the example below shows
-        the call.
-
-        :param arrays: The five values `group_track` returns, or five
-            a caller assembled to the same invariants: ``pos``, ``val``
-            and ``chan`` of one length, ``offsets`` non-decreasing from
-            zero to that length, and every ``chan`` inside
-            ``range(n_channels)``.
-        :param residency: As `build` takes it.
-        :param scratch_dir: As `build` takes it.
-        :raises ValueError: if the arrays break one of those
-            invariants.
-
-        Persisting and adopting instead::
-
-            root = write_window_cache(cache_dir, key, ...)
-            signal = WindowSignalCache.adopt(
-                os.path.join(root, "signal"), n_channels, meta
-            )
-
-        where ``meta`` is what `array_meta` returned for those arrays,
-        which `read_window_cache` reads back out of the entry's
-        record.
+        :param reader: The `quadrat.dynamic.SourceWindows` the store is
+            filled from.
+        :param directory: Where stores are kept, as a `str`. Created if
+            absent.
+        :param scratch: Whether the store is made for this call alone,
+            under a name of its own, rather than under the reader's key.
+        :returns: A `WindowSignalCache` over every window ``reader``
+            reads.
+        :raises ValueError: if the store found under the key records
+            another key or count of windows or channels, which only a
+            collision of keys or a store written by hand can make.
+        :raises OSError: if the store is absent and cannot be made.
+        :raises TypeError: unless ``scratch``, for a source with no
+            key, as `quadrat.dynamic.SourceWindows.key` refuses one.
 
         .. rubric:: Implementation notes
 
-        The directory is reaped by an `atexit` hook registered against
-        the building process, which is what keeps the API design
-        guide's rule that a value must not own a resource: the cache is
-        a value, and nothing about its lifetime decides the
-        directory's. The guide's own remedy -- a caller-supplied
-        directory this function never creates -- would have cost more
-        than it bought: ``residency`` resolves to ``"mapped"`` whenever
-        the start method is not ``fork``, so requiring the directory
-        would make the two-argument `build` raise by default, which
-        costs the trivial case the ceremony the same guide forbids it.
-
-        Ownership is one process's, as `_reap_scratch` documents. What a
-        hook cannot cover is a process that never exits normally (e.g.,
-        ``SIGKILL``, an OOM kill, ``os._exit``), and for those the
-        directory outlives the run. That is a leak of scratch space rather than a wrong
-        answer, and the same is true of the entry directory, whose
-        growth `default_cache_dir` documents.
+        A store is made in a staging sibling and renamed into place, so
+        no process ever opens one half made; of two processes making
+        one at once, the second's rename fails and it opens the first's.
         """
 
-        resolved = resolve_residency(residency)
-        offsets, pos, val, chan, n_channels = arrays
-        _refuse_inconsistent_arrays(offsets, pos, val, chan, n_channels)
-        if resolved == "memory":
-            return cls(
-                offsets=offsets,
-                pos=pos,
-                val=val,
-                chan=chan,
-                n_channels=n_channels,
-                meta=array_meta(arrays),
-            )
+        if scratch:
+            key = uuid.uuid4().hex
+        else:
+            key = "v{}-{}".format(_STORE_VERSION, reader.key())
+        root = os.path.join(directory, key)
+        if not os.path.isdir(root):
+            os.makedirs(directory, exist_ok=True)
+            _sweep_staging(directory, key)
+            staging = tempfile.mkdtemp(prefix=key + ".staging-", dir=directory)
+            try:
+                numpy.lib.format.open_memmap(
+                    os.path.join(staging, "index.npy"),
+                    mode="w+",
+                    dtype=numpy.int64,
+                    shape=(reader.n_windows,),
+                ).flush()
+                open(os.path.join(staging, "sites.bin"), "wb").close()
+                with open(os.path.join(staging, "store.json"), "w") as handle:
+                    json.dump(_store_meta(reader, key), handle)
+                try:
+                    os.rename(staging, root)
+                except OSError:
+                    if not os.path.isdir(root):
+                        raise
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+        _require_store(root, reader, key)
+        return cls(reader, root, key)
 
-        meta = array_meta(arrays)
-        with owned_scratch_dir(scratch_dir) as root:
-            write_cache_arrays(root, offsets, pos, val, chan)
-        return cls(mapped_dir=root, n_channels=n_channels, meta=meta)
+    def subset(self, rows):
+        """Return a reader over the windows ``rows`` names, in that order, on this store.
 
-    @classmethod
-    def adopt(cls, root, n_channels, meta):
-        """Read arrays already on disk without taking responsibility for them.
-
-        The persistent-entry constructor. Nothing here registers
-        ``root`` for reaping and nothing here deletes it, so the
-        directory outlives every cache that reads it.
-
-        The arrays are verified against ``meta`` before any of them is
-        mapped, so a truncated entry or one numpy refuses the header of
-        is refused by this call rather than by the first draw.
-
-        :param root: The directory holding the four arrays.
-        :param n_channels: The channel count the arrays were grouped
-            at, which they cannot recover themselves.
-        :param meta: The counts the entry recorded, as `array_meta`
-            returns them.
-        :raises ValueError: if ``meta`` carries no array counts, if an
-            array's size disagrees with them, or if numpy refuses an
-            array's header.
-        :raises OSError: if the directory is missing an array.
-
-        .. rubric:: Implementation notes
-
-        An entry is read by every run whose key matches it, so a cache
-        that deleted its directory would have the first run to finish
-        delete the entry every later run is counting on.
-
-        ``meta`` is required rather than optional because an `adopt`
-        that cannot verify is one whose result a caller has no way to
-        trust.
+        :param rows: Row numbers of this reader's windows, each as
+            `require_index` takes one.
+        :returns: A `WindowSignalCache` sharing this one's store.
+        :raises TypeError: as `require_index` raises.
+        :raises IndexError: as `require_index` raises.
         """
 
-        directory = str(root)
-        _refuse_wrong_sizes(directory, meta)
-        # Mapped now, for the refused-by-this-call guarantee above.
-        for name in _ARRAY_NAMES:
-            numpy.load(os.path.join(directory, name + ".npy"), mmap_mode="r")
-        return cls(mapped_dir=directory, n_channels=int(n_channels), meta=meta)
+        return WindowSignalCache(
+            self.reader,
+            self.root,
+            self.key,
+            self._rows[require_rows(rows, self.n_windows)],
+        )
 
-    def nbytes(self):
-        """Return how many bytes the four arrays occupy.
+    def n_filled(self):
+        """Return how many of this reader's windows the store holds.
 
-        Counted from ``meta`` where the cache carries it, so a mapped
-        cache is sized without mapping anything, and from the arrays
-        otherwise.
-
-        :raises ValueError: if ``meta`` carries no array counts, or
-            counts that are not counts, as `array_meta` records them.
+        What tells a full store from one `fill` could not write to,
+        both of which `fill` answers ``0`` for. Counted from the index
+        alone; a record a crash left unreadable counts as held until a
+        read finds it so and reads the window again.
         """
 
-        if self.meta is None:
-            return int(sum(array.nbytes for array in self._arrays()))
-        return sum(width * length for _, width, length in _array_lengths(self.meta))
+        index = self._store()[0]
+        return int(numpy.count_nonzero(index[self._rows]))
+
+    def read(self, indices):
+        """Return each window's sites and totals, reading every one the store lacks in one read.
+
+        As `quadrat.dynamic.SourceWindows.read` answers and refuses,
+        except that every array is read-only, whether the store held
+        the window or it was read now: a held window's arrays are views
+        of the store's map.
+
+        :raises ValueError: also, at a process's first read, if the
+            store does not record this reader's key, as `open` refuses.
+        """
+
+        rows = self._rows[require_rows(indices, self.n_windows)].tolist()
+        held = self._held(rows)[0]
+        return [held[row] for row in rows]
 
     def read_sites(self, indices):
-        """Return each window's rows, as `SiteReader` reads a draw from them.
+        """Return each window's sites, as `read` answers and refuses them."""
 
-        :param indices: The windows, as rows of the set this cache was
-            built for, each as `require_index` takes one.
-        :returns: A `list` of ``(pos, val, chan)`` slices of the arrays,
-            one per window in the order given.
-        :raises TypeError: if an index is not an integer as
-            `require_index` takes one.
-        :raises IndexError: if an index is negative or past the last
-            window.
+        return [sites for sites, _ in self.read(indices)]
 
-        .. rubric:: Implementation notes
+    def totals(self, indices):
+        """Return each window's per-channel totals, as `read` answers and refuses them.
 
-        A negative index is refused because the index is an absolute
-        row with no reading from the end: the two offset lookups wrap
-        independently, so an unchecked ``-1`` would pair the last offset
-        with the first and answer an empty slice.
+        :returns: A ``float64`` array of shape ``(len(indices),
+            n_channels)``.
         """
 
-        offsets, pos, val, chan = self._arrays()
-        sites = []
-        for index in indices:
-            # Refused rather than read from the end; the notes say why.
-            index = require_index(
-                "index", index, len(offsets) - 1, "the windows this cache was built for"
-            )
-            first, last = int(offsets[index]), int(offsets[index + 1])
-            sites.append((pos[first:last], val[first:last], chan[first:last]))
-        return sites
+        read = self.read(indices)
+        totals = numpy.zeros((len(read), self.n_channels), dtype=numpy.float64)
+        for at, (_, row) in enumerate(read):
+            totals[at] = row
+        return totals
 
-    def _arrays(self):
-        """The four arrays, memory-mapped per process when on disk."""
+    def fill(self, *, memory_budget=None):
+        """Keep every window of this reader the store lacks, reading each once.
 
-        if self.mapped_dir is None:
-            return self._offsets, self._pos, self._val, self._chan
+        The windows are read contig by contig, in order of their start,
+        in runs `quadrat.dynamic.SourceWindows.runs` sizes to
+        ``memory_budget``, each run in one read of
+        every source, as a draw that misses them would read them; what
+        is kept is what those draws would have kept, byte for byte. What
+        this process opened to read them is let go after, as
+        `quadrat.sources.SignalSource.release` lets it go, and opened
+        again at its next read. A store that cannot be written, as the
+        class states, keeps nothing, and this reads nothing.
+
+        :param memory_budget: The bytes this process may use, as
+            `resolve_memory_budget` resolves it; it decides only how
+            many windows are read at once, never what is kept.
+        :returns: How many windows were read, as an `int`.
+        :raises TypeError: if ``memory_budget`` is not an integer as
+            `quadrat._engine.require_integer` takes one.
+        :raises ValueError: if ``memory_budget`` is less than one, or
+            where it is ``None`` and `quadrat.pileup.plan.memory_budget`
+            raises.
+        :raises: whatever a source's read raises.
+        """
+
+        budget = resolve_memory_budget(memory_budget)
+        index, _, writable = self._store()
+        if not writable:
+            return 0
+        rows = numpy.unique(self._rows)
+        missing = rows[index[rows] == 0]
+        read = 0
+        try:
+            for run in self.reader.runs(missing, budget):
+                read += self._held(run.tolist())[1]
+        finally:
+            self.reader.source.release()
+        return read
+
+    def _held(self, rows):
+        """The ``(sites, totals)`` of each of ``rows`` by row, reading and keeping those the store lacks; with how many it read."""
+
+        found = self._found(rows)
+        missing = sorted(set(rows) - set(found))
+        if missing:
+            found.update(self._read_and_keep(missing))
+        return found, len(missing)
+
+    def _found(self, rows):
+        """The ``(sites, totals)`` of each of ``rows`` the store holds, by row."""
+
+        index = self._store()[0]
+        found = {}
+        for row in rows:
+            if row not in found:
+                record = self._recorded(row, int(index[row]))
+                if record is not None:
+                    found[row] = record
+        return found
+
+    def _read_and_keep(self, rows):
+        """Read ``rows`` from the sources, keep them where the store can be written, and answer them by row."""
+
+        index, sites_file, writable = self._store()
+        read = list(zip(rows, self.reader.read(rows)))
+        # Read-only, as a held window's arrays are, as `read` states.
+        for _, (sites, totals) in read:
+            for array in (*sites, totals):
+                array.flags.writeable = False
+        if writable:
+            self._keep(index, sites_file.fileno(), read)
+        return dict(read)
+
+    def _recorded(self, row, entry):
+        """The ``(sites, totals)`` the record at index entry ``entry`` holds for ``row``, or ``None``."""
+
+        if entry <= 0:
+            return None
+        offset = entry - 1
+        n_channels = self.n_channels
+        mapped = self._mapped(offset + _HEADER.itemsize)
+        if mapped is None:
+            return None
+        ((recorded, n),) = numpy.frombuffer(
+            mapped, dtype=_HEADER, count=1, offset=offset
+        ).tolist()
+        if recorded != row + 1:
+            return None
+        end = offset + _record_bytes(n, n_channels)
+        mapped = self._mapped(end)
+        if mapped is None:
+            return None
+        at = offset + _HEADER.itemsize
+        totals = numpy.frombuffer(mapped, dtype="<f8", count=n_channels, offset=at)
+        at += 8 * n_channels
+        columns = []
+        for _, dtype in _SITE_COLUMNS:
+            columns.append(numpy.frombuffer(mapped, dtype=dtype, count=n, offset=at))
+            at += numpy.dtype(dtype).itemsize * n
+        return tuple(columns), totals
+
+    def _mapped(self, end):
+        """This process's map of the records file, mapped again if it ends before ``end``; ``None`` if the file does too."""
 
         local = self._handles()
-        arrays = local.get("arrays")
-        if arrays is None:
-            arrays = local["arrays"] = tuple(
-                numpy.load(os.path.join(self.mapped_dir, name + ".npy"), mmap_mode="r")
-                for name in _ARRAY_NAMES
+        mapped = local.get("mapped")
+        if mapped is None or len(mapped) < end:
+            # The old map is dropped rather than closed: arrays a read
+            # answered may still view it, and it is unmapped when the
+            # last of them is collected.
+            sites_file = self._store()[1]
+            size = os.fstat(sites_file.fileno()).st_size
+            if size < end:
+                return None
+            mapped = local["mapped"] = mmap.mmap(
+                sites_file.fileno(), size, access=mmap.ACCESS_READ
             )
-        return arrays
+        return mapped
+
+    def _keep(self, index, fd, read):
+        """Append each window's record the store still lacks, in one write under the lock."""
+
+        records = [
+            (
+                row,
+                numpy.array([(row + 1, len(sites[0]))], dtype=_HEADER).tobytes()
+                + numpy.asarray(totals, dtype="<f8").tobytes()
+                + b"".join(
+                    numpy.asarray(column, dtype=dtype).tobytes()
+                    for column, (_, dtype) in zip(sites, _SITE_COLUMNS)
+                ),
+            )
+            for row, (sites, totals) in read
+        ]
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as error:
+            if error.errno in _UNLOCKABLE:
+                # Kept nothing, as the class states.
+                return
+            raise
+        try:
+            # Kept by another process since this one looked.
+            records = [
+                (row, record)
+                for row, record in records
+                if self._recorded(row, int(index[row])) is None
+            ]
+            if not records:
+                return
+            offset = os.lseek(fd, 0, os.SEEK_END)
+            data = memoryview(b"".join(record for _, record in records))
+            written = 0
+            while written < len(data):
+                written += os.write(fd, data[written:])
+            for row, record in records:
+                index[row] = offset + 1
+                offset += len(record)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def _store(self):
+        """The mapped index, the records file and whether both can be written, per process."""
+
+        local = self._handles()
+        store = local.get("store")
+        if store is None:
+            # Checked once a process, so a reader built by hand over
+            # another reader's store is refused rather than served.
+            _require_store(self.root, self.reader, self.key)
+            index_path = os.path.join(self.root, "index.npy")
+            sites_path = os.path.join(self.root, "sites.bin")
+            try:
+                index = numpy.load(index_path, mmap_mode="r+")
+                # Unbuffered, so the descriptor is the file's and closes
+                # with the object.
+                sites_file = open(sites_path, "r+b", buffering=0)
+                writable = True
+            except OSError as error:
+                if error.errno not in _UNWRITABLE:
+                    raise
+                index = numpy.load(index_path, mmap_mode="r")
+                sites_file = open(sites_path, "rb", buffering=0)
+                writable = False
+            store = local["store"] = (index, sites_file, writable)
+        return store
 
 
 @dataclasses.dataclass(frozen=True)
@@ -974,37 +1044,28 @@ def default_cache_dir(kind="windows"):
     variable. Each kind is a directory of its own under that root.
 
     **Nothing in this package reclaims what accumulates here.** A
-    window entry is keyed by the whole of what decides its contents,
-    window geometry included, so a sweep over geometries mints a fresh
-    entry per configuration and keeps every one of them; each is the
-    size of the grouped arrays, which is gigabytes at a realistic locus
-    set. A managed track entry, as `quadrat.managed.managed_tracks`
+    window cache's store is named as `WindowSignalCache.open` names it,
+    by its windows and sources, so a sweep over window
+    geometries makes a fresh store per geometry and keeps every one of
+    them; each grows with the windows read into it, to gigabytes at a
+    realistic locus set, and its key holds the package's version. A
+    managed track entry, as `quadrat.managed.managed_tracks`
     writes one, is keyed as `quadrat.managed.alignments_key` states,
     so one is kept per alignment specification whatever the window
     sets, and each is the Parquet tracks of one pileup over the whole
     reference, which grow with the positions its alignments cover. The
     key holds the package's version, so each release piles every
     specification up again and leaves the earlier entries in place.
-    The stores a loader filling its cache as it draws keeps, as
-    `quadrat.dynamic.FilledWindows` keeps them, sit beside the window
-    entries, one per key `quadrat.dynamic.SourceWindows.key` states,
-    and grow with the windows drawn; their key holds the version too.
     There is no eviction, no age limit and no size cap, deliberately:
     a retention policy for someone else's disk is the caller's to set,
     and a sweep that deletes gigabytes should not be something a
     library does on its own initiative. A caller who needs the space
     bounded should point ``QUADRAT_CACHE_DIR`` somewhere they manage
-    and delete entry directories outright -- each is self-contained,
-    and a missing one is a miss rather than an error. A window entry
-    built from managed tracks is keyed on their files, though, so
-    deleting a track entry also strands every window entry built from
-    it: the entry piled up in its place holds the same rows in new
-    files, which no such window entry's key names. Delete those window
-    entries with it.
+    and delete store and entry directories outright -- each is
+    self-contained, and a missing one is a miss rather than an error.
 
-    :param kind: ``"windows"`` for window cache entries, and the
-        stores of a loader filling its cache as it draws, or
-        ``"tracks"`` for managed track entries.
+    :param kind: ``"windows"`` for window cache stores, or ``"tracks"``
+        for managed track entries.
     :returns: The directory, as a `str`. It is not created.
     :raises ValueError: if ``kind`` is neither.
     """
@@ -1049,11 +1110,13 @@ def make_scratch_dir(prefix, scratch_dir=None):
 def owned_scratch_dir(scratch_dir=None):
     """Make a scratch directory this process owns, and yield it.
 
-    The directory `WindowSignalCache.from_arrays` makes for a mapped
-    cache, for any reader that keeps files only for this process's
-    life. It is removed when the process that made it exits, by that
-    process and no other, as `_reap_scratch` states, or at once where
-    the block raises, whose exception then propagates.
+    Where a grouping spills its arrays, and where a loader with
+    ``cache_dir=False`` keeps its window cache's stores: for anything
+    that keeps files only for this process's life. It is removed when
+    the process that made it exits, by that process and no other, as
+    `_reap_scratch` states; sooner, once what uses it is collected,
+    where `reap_scratch_dir_with` ties it to that; or at once where the
+    block raises, whose exception then propagates.
 
     :param scratch_dir: Where to make it, as `make_scratch_dir` takes it.
     :returns: A context manager yielding the directory, as a `str`.
@@ -1095,182 +1158,20 @@ def owned_scratch_dir(scratch_dir=None):
         raise
 
 
-def window_cache_key(
-    signals,
-    sequences,
-    peaks,
-    negatives,
-    chroms=None,
-    in_window=2114,
-    out_window=1000,
-    max_jitter=500,
-    summits=False,
-    exclusion_lists=None,
-    min_counts=None,
-    max_counts=None,
-    signal_groups=None,
-    controls=None,
-    control_groups=None,
-    bound_columns=("sig_start", "sig_end"),
-):
-    """Return a content hash of everything that decides what an entry holds.
+def reap_scratch_dir_with(owner, root):
+    """Remove a scratch directory `owned_scratch_dir` made once ``owner`` is collected, rather than at exit.
 
-    Taken from the inputs and never from anything derived, so that a
-    hit costs no computation to recognise.
+    For a directory whose files only ``owner`` uses, so a process that
+    makes many such owners holds the files of those still alive rather
+    than of every one it made. Removed by the process that made it and
+    no other, as `_reap_scratch` states; at exit, by the hook
+    `owned_scratch_dir` registered, if ``owner`` is still alive then.
 
-    What is deliberately *not* in it is as much the point: the batch
-    size, the worker count, the shuffle and its seed, the negative
-    ratio and the reverse-complement flag all change what a run draws
-    and none of them change what the cache holds, so runs differing
-    only in those share one entry.
-
-    A stale hit would train on the wrong data and say nothing, which is
-    worse than rebuilding every time. So this is over-specified on
-    purpose: every locus file is hashed by content, and the order of
-    ``signals`` and ``controls`` is part of the identity because it is
-    the channel axis.
-
-    Every locus set and exclusion list is a file, and one held in
-    memory is refused rather than keyed. A channel is keyed as its
-    source keys it, as `quadrat.sources.SignalSource.key` states, and a
-    source with no key, a track held in memory among them, is refused.
-    Each source's key is folded in as `quadrat.sources.framed_key`
-    frames it. A path is keyed as `quadrat.sources.path_key` keys it,
-    without being opened: a single file, a Parquet file or a bigWig, by
-    its path and its size and modification time, and a track directory
-    by its path, its record and the size and modification time of every
-    Parquet file in it, never by their bytes. So a file rewritten in
-    place to the same size within the same modification time is not
-    noticed; give a rewritten file a new name or a new modification
-    time.
-
-    The reference is folded in as `hash_reference` states, indexed
-    first.
-
-    :param signals: The signal channels, in channel order, as
-        `quadrat.sources.track_list` takes them, each a path or a
-        `quadrat.sources.SignalSource`, prepared. A single path is
-        refused rather than read as one track.
-    :param sequences: The reference, as a `str`, `bytes` or
-        `os.PathLike`, indexed as stated above.
-    :param peaks: The peak locus file, as a `str`, `bytes` or
-        `os.PathLike`, or a `list` or `tuple` of them. A single path
-        is one file, never its characters. ``None`` is no file.
-    :param negatives: The background locus file or files, as
-        ``peaks``.
-    :param chroms: The contig subset, or ``None`` for all.
-    :param in_window: The input window's width, in bases.
-    :param out_window: The output window's width, in bases.
-    :param max_jitter: The jitter, as `quadrat.loci.load_windows`
-        takes it. Only its `quadrat.rules.Jitter.margin` is keyed, since
-        the shifts drawn inside the margin change what a run draws and
-        not what an entry holds.
-    :param summits: Whether the windows are centred on the peaks'
-        summits.
-    :param exclusion_lists: The exclusions, as
-        `quadrat.rules.as_exclusions` takes them, their regions files
-        as ``peaks`` are. Each exclusion is keyed by its rule and by
-        its files, each hashed by content as a peak file is.
-    :param min_counts: The lower count threshold, or ``None``. A
-        number, a per-group sequence, or anything `numpy.asarray`
-        reads as either, so a threshold taken from
-        `window_group_sums` is accepted as it comes.
-    :param max_counts: The upper count threshold, as ``min_counts``.
-    :param signal_groups: How the signal channels are grouped, or
-        ``None``.
-    :param controls: The control tracks, as ``signals``, or ``None``.
-    :param control_groups: How the control channels are grouped, as
-        ``signal_groups``.
-    :param bound_columns: The window's start and end column names, as
-        `group_track` takes them. Part of the key because it decides
-        which window the signal is grouped over, so two entries built
-        from the same inputs over different windows are different
-        entries.
-    :returns: The key, as a hex `str`.
-    :raises TypeError: if ``sequences`` is not a path; if a locus set
-        or an exclusion list is given as anything but a path; if a
-        channel is neither a path nor a source with a key; if
-        ``signals`` or ``controls`` is anything
-        `quadrat.sources.track_list` refuses; or
-        for a ``max_jitter`` `quadrat.rules.as_jitter` refuses by type.
-    :raises ValueError: for a ``max_jitter`` `quadrat.rules.as_jitter`
-        refuses by value.
-    :raises OSError: for a reference `hash_reference` refuses.
-
-    .. rubric:: Implementation notes
-
-    A track is hashed by its record and a stat of every Parquet rather
-    than by its bytes: a track runs to gigabytes and hashing it would
-    cost more than the work being cached. The record already carries
-    the row count of every file and the pileup arguments that produced
-    them, so a regenerated track almost always changes it, and the
-    sizes and modification times catch one rewritten to the same shape.
-    A single file has no record; the contract above says how it is
-    keyed.
-
-    The domain tag `_KEY_DOMAIN` names this package, so two packages
-    that group the same tracks the same way never read each other's
-    entries. That is the deliberate opposite of the track format, which
-    is an interoperability contract: a track costs minutes to rebuild
-    and is shared on purpose, while an entry costs a small fraction of
-    that, so sharing one buys nothing and risks serving bytes another
-    package's code laid out.
+    :param owner: The object whose collection removes the directory.
+    :param root: The directory, as `owned_scratch_dir` yielded it.
     """
 
-    reference = fspath_or_none(sequences)
-    if reference is None:
-        raise TypeError(
-            "window_cache_key hashes the reference it was given: "
-            "sequences must be a str, bytes or os.PathLike, got "
-            "{}.".format(type(sequences).__name__)
-        )
-
-    digest = hashlib.sha256()
-    digest.update(_KEY_DOMAIN)
-    digest.update(str(CACHE_VERSION).encode())
-
-    for label, loci in (("peaks", peaks), ("negatives", negatives)):
-        digest.update(label.encode())
-        for path in _key_paths(label, [] if loci is None else item_list(loci)):
-            digest.update(os.path.abspath(path).encode())
-            _hash_file(digest, path)
-
-    hash_reference(digest, reference)
-
-    digest.update(
-        json.dumps(
-            {
-                "chroms": list(chroms) if chroms is not None else None,
-                "in_window": int(in_window),
-                "out_window": int(out_window),
-                "max_jitter": as_jitter(max_jitter).margin,
-                "summits": bool(summits),
-                "min_counts": _threshold(min_counts),
-                "max_counts": _threshold(max_counts),
-                "signal_groups": list(signal_groups) if signal_groups else None,
-                "control_groups": list(control_groups) if control_groups else None,
-                # In the key for the reason its ``:param:`` gives.
-                "bound_columns": list(bound_columns),
-            },
-            sort_keys=True,
-        ).encode()
-    )
-
-    digest.update(b"exclusion")
-    for rule in as_exclusions(exclusion_lists):
-        digest.update(json.dumps([rule.bin_width, rule.end_padding]).encode())
-        for path in _key_paths("exclusion_lists", item_list(rule.regions)):
-            digest.update(os.path.abspath(path).encode())
-            _hash_file(digest, path)
-
-    for label, tracks in (("signals", signals), ("controls", controls)):
-        digest.update(label.encode())
-        listed = [] if tracks is None else track_list("window_cache_key", label, tracks)
-        for track in listed:
-            for key in _channel_keys(label, track):
-                digest.update(framed_key(key).encode())
-
-    return digest.hexdigest()
+    weakref.finalize(owner, _reap_early, root, os.getpid()).atexit = False
 
 
 def hash_reference(digest, reference):
@@ -1315,373 +1216,6 @@ def hash_reference(digest, reference):
     _hash_file(digest, reference + ".fai")
 
 
-def read_window_cache(cache_dir, key, residency=None):
-    """Return one persisted entry, or ``None`` where there is no verifiable one.
-
-    Anything unreadable, unverifiable, or built under another version
-    is reported as a miss, so the caller rebuilds rather than trusts
-    it. A miss is not an error: the entry is derived and rebuilding is
-    the correct answer to every doubt about it.
-
-    :param cache_dir: The directory holding entries.
-    :param key: The key, from `window_cache_key`.
-    :param residency: As `WindowSignalCache.build` takes it. A hit
-        answers in the residency `WindowSignalCache.build` would have
-        chosen for the same arguments, so the two paths are
-        indistinguishable downstream.
-    :returns: ``(peak_windows, negative_windows, signal_cache,
-        control_cache)``, the last ``None`` where the entry carries no
-        controls; or ``None`` for a miss.
-    """
-
-    polars = import_on_first_use("polars")
-    root = os.path.join(cache_dir, key)
-
-    try:
-        # The record's shape, the listed files' presence and the schema
-        # version are `require_complete`'s to check; `write_window_cache`
-        # documents the record an entry carries. Its refusal is
-        # converted rather than raised, because this answers a miss
-        # where it answers an error -- and every message it emits talks
-        # about a track and tells the caller to pile up the alignments
-        # again, which is the wrong instruction for an entry and must
-        # not reach anyone.
-        #
-        # `PolarsError` is in the catch and not implied by the other
-        # two: a truncated Parquet raises `ComputeError`, which derives
-        # straight from `Exception`, so the obvious tuple lets a
-        # corrupt window table out of here as an exception rather than
-        # answering the miss this function promises.
-        require_complete(root)
-        manifest = read_manifest(root)
-        if manifest.get("cache_version") != CACHE_VERSION:
-            return None
-        # The key the entry claims, against the one asked for, so a
-        # directory that was moved or renamed is a miss rather than a
-        # silently wrong hit.
-        if manifest.get("key") != key:
-            return None
-        peaks = polars.read_parquet(os.path.join(root, "peaks.parquet"))
-        negatives = polars.read_parquet(os.path.join(root, "negatives.parquet"))
-        # Inside the block with everything else that can be wrong about
-        # an entry, because the two caches are built from fields
-        # `require_complete` does not know exist. It verifies the files
-        # the record lists; it cannot tell that a record omits a channel
-        # count, carries one that is not a count, or declares controls
-        # whose arrays were never written, and each of those has to
-        # answer a miss like every other doubt about an entry.
-        signal = _adopted(root, "signal", manifest, residency=residency)
-        control = (
-            None
-            if manifest.get("control_channels") is None
-            else _adopted(root, "control", manifest, residency=residency)
-        )
-    except (OSError, ValueError, polars.exceptions.PolarsError):
-        return None
-
-    return peaks, negatives, signal, control
-
-
-def write_window_cache(
-    cache_dir, key, peak_windows, negative_windows, signal_arrays, control_arrays=None
-):
-    """Commit one entry atomically and return its root, or ``None``.
-
-    Every failure is swallowed, which is the contract rather than an
-    oversight: a cache that cannot be written is a slower run, and an
-    unwritable directory must not take a training job down.
-
-    The entry is a directory named ``key`` under ``cache_dir``, holding
-    ``peaks.parquet``, ``negatives.parquet``, and the four grouped
-    arrays under ``signal`` and, with controls, under ``control``. Its
-    record is a JSON object beside it, at `manifest_path` of the entry,
-    with exactly these fields:
-
-    ``version``
-        `MANIFEST_VERSION`, the version a track of counts carries.
-
-    ``files``
-        Every file the entry holds, as a path relative to its root,
-        each mapped to ``null``: the record lists files without counts.
-
-    ``cache_version``
-        The `CACHE_VERSION` the entry was written under.
-
-    ``key``
-        The key the entry was written under.
-
-    ``signal_channels``
-        The signal channel count, the fifth value of ``signal_arrays``.
-
-    ``control_channels``
-        The control channel count, or ``null`` without controls.
-
-    ``signal_meta``
-        The signal arrays' counts, as `array_meta` returns them. An
-        adopted cache is verified against them and carries them as its
-        ``meta``.
-
-    ``control_meta``
-        The same for the control arrays, or ``null`` without controls.
-
-    It carries no ``rows``, which is what lets `require_complete`
-    accept files listed without counts, and no ``parameters``.
-
-    :param cache_dir: The directory to hold the entry. Created if
-        absent.
-    :param key: The key, from `window_cache_key`.
-    :param peak_windows: The peak window frame, as a `polars.DataFrame`.
-    :param negative_windows: The background window frame, as a
-        `polars.DataFrame`.
-    :param signal_arrays: The five values `group_track` returns.
-    :param control_arrays: The same for the controls, or ``None``.
-    :returns: The entry root, or ``None`` if anything failed.
-
-    .. rubric:: Implementation notes
-
-    Commits as `window_cache` commits a build, through `_commit_entry`,
-    whose notes say how an entry is staged and why its tables are
-    written with polars.
-    """
-
-    kinds = [("signal", signal_arrays)]
-    if control_arrays is not None:
-        kinds.append(("control", control_arrays))
-
-    def fill(arrays, directory):
-        with _writing():
-            write_cache_arrays(directory, *arrays[:4])
-        return array_meta(arrays)
-
-    fills = [(kind, functools.partial(fill, arrays)) for kind, arrays in kinds]
-    try:
-        return _commit_entry(cache_dir, key, peak_windows, negative_windows, fills)
-    except Exception:
-        return None
-
-
-def window_cache(
-    key,
-    windows_factory,
-    signals,
-    controls=None,
-    cache_dir=None,
-    residency=None,
-    bound_columns=("sig_start", "sig_end"),
-    scratch_dir=None,
-    *,
-    verbose=False,
-    memory_budget=None,
-    world_size=None,
-):
-    """Return the entry ``key`` names, read where one is persisted and built where not.
-
-    A verifiable entry under ``key`` is answered as `read_window_cache`
-    answers it, and ``windows_factory`` is not called. Otherwise the
-    two window frames are taken from ``windows_factory``, and the
-    tracks are grouped over their `joint_windows` as `group_track`
-    groups them, straight into a staged entry that is committed as
-    `write_window_cache` commits one and with the record it documents.
-    A build answers what a later hit on its entry answers, read from the
-    entry as a hit reads it, in the residency ``residency`` resolves to,
-    or, where the committed entry cannot be read back, grouped again as
-    follows.
-    Where ``key`` is ``None``, or the staged entry cannot be written
-    (i.e., its directory, its spill, its arrays, its tables or its
-    commit), nothing is persisted and the tracks are grouped as
-    `WindowSignalCache.build` groups them, into a scratch directory as
-    `WindowSignalCache.from_arrays` makes one for ``"mapped"`` and held
-    for ``"memory"``. Either needs the scratch directory to be writable,
-    and a write that fails after every array is in place -- a table, or
-    the commit -- still groups the tracks again there. A keyed build
-    spills inside the entry it stages, so ``cache_dir`` holds about 10
-    bytes a site beside the entry while it builds.
-
-    ``residency``, ``memory_budget`` and ``world_size`` are checked on
-    every call, a hit included, so an argument that would be refused
-    on a build is refused whether or not the entry exists.
-
-    **Where the caches are held.** Both caches are held where one rule
-    resolves ``residency``, on a hit and on a build alike. A named
-    residency is taken as given. ``None`` resolves as
-    `resolve_residency` resolves it, and where that is ``"memory"``,
-    then to ``"mapped"`` where ``world_size`` is above ``1``, so ranks on
-    a node map one copy of the entry rather than each holding one; to
-    ``"mapped"`` where the two caches together take more than
-    `_RESIDENT_SHARE` of ``memory_budget``, the share a build takes, so
-    a cache held in memory stays within what its build held; and to
-    ``"memory"`` otherwise, the faster to draw from. Under any start
-    method but ``fork``, ``None`` therefore maps even a small cache. The
-    ranks are counted by ``world_size``, not by the ranks on this node,
-    so a job of one rank per node maps too; ranks share one copy only
-    of a persisted entry, and where nothing persists each maps its own
-    scratch copy. A mapped cache that persists nothing keeps its
-    scratch directory until the process exits, as
-    `WindowSignalCache.from_arrays` states, so a process that builds
-    many should name a ``cache_dir``, or a ``scratch_dir`` on disk
-    rather than a tmpfs.
-
-    A cache held in memory costs one read of its files, on a hit and on
-    a build alike. A cache grouped into a scratch directory, where
-    nothing persists, has that directory removed once it is loaded into
-    memory, whether the load returns or raises.
-
-    The signals are grouped over each window's ``bound_columns`` and
-    the controls over its ``in_start`` and ``in_end``.
-
-    A hit reads no source. A build needs whatever its sources' reads
-    need, the ``pileup`` extra included where one states it does.
-
-    Whatever ``windows_factory`` raises on a build propagates, and so
-    does whatever `group_track` raises for the tracks -- a track that
-    cannot be read included -- the entry staged for them removed first.
-
-    :param key: The key, from `window_cache_key` over the same
-        ``bound_columns``, or ``None`` to neither read nor write an
-        entry.
-    :param windows_factory: A callable taking no argument and returning
-        ``(peak_windows, negative_windows, report)``: two frames with
-        the columns `quadrat.loci.load_windows` returns, and whatever
-        the caller wants back from a build. Called once, and only where
-        no entry is read.
-    :param signals: One entry per signal source, in channel order, as
-        `group_track` takes them. Read only where no entry is.
-    :param controls: The same for the controls, or ``None``.
-    :param cache_dir: The directory holding entries, or ``None`` for
-        `default_cache_dir`. Unused where ``key`` is ``None``.
-    :param residency: ``"memory"``, ``"mapped"``, or ``None`` to choose
-        by the rule above.
-    :param bound_columns: The window's start and end column names the
-        signals are grouped over, as `group_track` takes them.
-    :param scratch_dir: As `WindowSignalCache.build` takes it, for a
-        build answered from a scratch directory.
-    :param verbose: Whether to print where the caches are held and why,
-        on a hit and on a build; and whether a build prints, for the
-        signals and for the controls, the budget its grouping was sized
-        to and how it split the work: the sources read at once, where
-        any sets ``concurrent``, and the groups they were read in, the runs spilled, the sites a
-        run is flushed at and the bytes the runs took, and the blocks
-        merged and the sites a block is sized to. A run or a block may
-        hold more than that, as `group_track` states.
-    :param memory_budget: The bytes this process may use, as
-        `resolve_memory_budget` resolves it with ``world_size``. Each
-        grouping of a build is sized to `_BUILD_SHARE` of it, half, as
-        `group_track` sizes one to its ``budget``, and
-        ``residency=None`` weighs the caches against it.
-    :param world_size: How many ranks train at once, as
-        `quadrat.loader.build_training_loader` takes it, or ``None``
-        for one. Above ``1``, ``residency=None`` maps the caches.
-    :returns: ``(peak_windows, negative_windows, signal_cache,
-        control_cache, report)``: the fourth ``None`` without controls,
-        and the fifth the ``report`` ``windows_factory`` returned, or
-        ``None`` where an entry was read. Window ``i`` of either cache
-        is row ``i`` of the `joint_windows` of the two frames.
-    :raises TypeError: if ``windows_factory`` is not callable, or if
-        ``memory_budget`` or ``world_size`` is not an integer as
-        `quadrat._engine.require_integer` takes one.
-    :raises ValueError: if ``residency`` is neither a member of
-        `RESIDENCIES` nor ``None``, if ``memory_budget`` or
-        ``world_size`` is less than one, or where ``memory_budget`` is
-        ``None`` and `quadrat.pileup.plan.memory_budget` raises.
-
-    .. rubric:: Implementation notes
-
-    A failure to write is told from a failure to read a track by where
-    it is raised, not by its type, since a track that cannot be read
-    raises `OSError` too: only a write to the entry is retried in a
-    scratch directory, so a track fault costs one grouping, not two.
-
-    A ``"memory"`` cache is loaded from the files it was grouped into,
-    once, because the grouping never held its arrays: it wrote them
-    through a mapping, a block at a time, so the read is the one copy
-    the cache holds rather than a second one. That is also what lets
-    ``None`` wait for the size: a build is grouped to files whatever
-    it resolves to, and the caches are read and built mapped, which
-    loads nothing, and sized from their recorded counts, which maps
-    nothing, before the rule is applied.
-
-    The start method is weighed first because it decides what memory
-    costs at all: under any other, a cache held in memory is pickled
-    into every worker, as `resolve_residency` explains.
-    """
-
-    # All ahead of the read, which would otherwise answer a factory that
-    # is not one, an unknown residency, and a budget or a world_size that
-    # is not one on a hit, and refuse them only on a miss.
-    if not callable(windows_factory):
-        raise TypeError(
-            "windows_factory is called for the window frames on a build, "
-            "so it must be callable; got {}.".format(type(windows_factory).__name__)
-        )
-    # Checked here; every cache is read and built mapped, and loaded by
-    # `_held_where` where the residency resolves to memory.
-    resolve_residency(residency)
-    world_size = _checked_world_size(world_size)
-    memory_budget = resolve_memory_budget(memory_budget, world_size)
-    budget = _grouping_budget(memory_budget)
-
-    def held(signal, control, owned):
-        return _held_where(
-            signal, control, residency, memory_budget, world_size, owned, verbose
-        )
-
-    if key is not None:
-        if cache_dir is None:
-            cache_dir = default_cache_dir()
-        entry = read_window_cache(cache_dir, key, residency="mapped")
-        if entry is not None:
-            return entry[:2] + held(*entry[2:], owned=False) + (None,)
-
-    peak_windows, negative_windows, report = windows_factory()
-    joint = joint_windows(peak_windows, negative_windows)
-    # Checked, and every track opened, before anything is staged, so a
-    # refused argument or a track that cannot be opened stages nothing.
-    require_windows("window_cache", joint)
-    kinds = [("signal", signals, bound_columns)]
-    if controls is not None:
-        kinds.append(("control", controls, _CONTROL_BOUND_COLUMNS))
-    kinds = [
-        (kind, _checked_sources("window_cache", kind + "s", tracks), columns)
-        for kind, tracks, columns in kinds
-    ]
-
-    reports = {}
-    if key is not None:
-
-        def into(kind, sources, columns):
-            def fill(directory):
-                meta, reports[kind] = _group_into(
-                    directory, joint, sources, columns, budget
-                )
-                return meta
-
-            return fill
-
-        fills = [
-            (kind, into(kind, sources, columns)) for kind, sources, columns in kinds
-        ]
-        if _commit_entry(cache_dir, key, peak_windows, negative_windows, fills):
-            entry = read_window_cache(cache_dir, key, residency="mapped")
-            if entry is not None:
-                if verbose:
-                    _print_reports(reports)
-                return entry[:2] + held(*entry[2:], owned=False) + (report,)
-
-    caches = []
-    for kind, sources, columns in kinds:
-        cache, reports[kind] = _built_cache(
-            joint, sources, columns, "mapped", scratch_dir, budget
-        )
-        caches.append(cache)
-    if verbose:
-        _print_reports(reports)
-    return (
-        (peak_windows, negative_windows)
-        + held(caches[0], caches[1] if len(caches) > 1 else None, owned=True)
-        + (report,)
-    )
-
-
 def joint_windows(peak_windows, negative_windows):
     """Return peak and negative windows as the one window set a cache is built over.
 
@@ -1698,28 +1232,6 @@ def joint_windows(peak_windows, negative_windows):
 
     polars = import_on_first_use("polars")
     return polars.concat([peak_windows, negative_windows])
-
-
-def array_meta(arrays):
-    """Return what a reader can learn about grouped arrays without reading them.
-
-    One spelling for the three counts, which a cache carries in memory
-    and an entry carries in its record, so the two cannot drift.
-
-    :param arrays: The five values `group_track` returns.
-    :returns: A dict of ``n_channels``, ``n_windows`` and ``n_sites``.
-    """
-
-    offsets, pos = arrays[0], arrays[1]
-    # One fewer window than there are boundaries.
-    return _array_counts(arrays[4], offsets.shape[0] - 1, pos.shape[0])
-
-
-def write_cache_arrays(root, offsets, pos, val, chan):
-    """Write the four grouped arrays into ``root``, by their fixed names."""
-
-    for name, array in zip(_ARRAY_NAMES, (offsets, pos, val, chan)):
-        numpy.save(os.path.join(root, name + ".npy"), array)
 
 
 def require_windows(caller, windows):
@@ -1767,6 +1279,15 @@ def require_index(label, index, size, of=None):
             )
         )
     return index
+
+
+def require_rows(rows, n_windows):
+    """Return rows as an ``int64`` array, each refused as `require_index` refuses it."""
+
+    return numpy.asarray(
+        [require_index("row", row, n_windows, "the windows read here") for row in rows],
+        dtype=numpy.int64,
+    )
 
 
 def require_perm(perm, n_channels):
@@ -2127,218 +1648,18 @@ def group_track(
     sources = _checked_sources("group_track", "tracks", tracks)
     require_windows("group_track", windows)
     budget = _checked_budget(budget)
-    cache, _ = _built_cache(
-        windows, sources, bound_columns, "memory", scratch_dir, budget
-    )
-    return (*cache._arrays(), cache.n_channels)
-
-
-def window_group_sums(
-    windows,
-    tracks,
-    channel_group_sizes,
-    bound_columns=("sig_start", "sig_end"),
-    *,
-    memory_budget=None,
-):
-    """Return the total signal per window per channel group, without densifying.
-
-    The totals are summed in ``float64``, per window rather than per
-    batch, so a locus's total does not depend on how the windows were
-    batched.
-
-    A channel's total over a window is what its source's
-    `quadrat.sources.SignalSource.totals` answers, as `source_totals`
-    reads them, pooled as `pooled_totals` pools them. For a table and
-    for a bigWig that is what the window's sites add up to, taken from
-    the values as they are stored. Needs whatever the sources' reads
-    need, as `group_track` states.
-
-    On a channel of coverage deltas that total is the area under the
-    window's coverage, i.e., its per-base coverage summed, rather than
-    a count of records: each record adds the bases it covers that
-    fall inside the window. That is about the read length times the
-    records only where every record lies inside the window, and less
-    where one overhangs an end. A band chosen for counts therefore shifts at both
-    ends when it is applied to such a total, e.g., by
-    `quadrat.loci.within_counts`: five 20-base records inside a window
-    total 5 as 5' counts and 100 as coverage, so the floor is cleared
-    by fewer records than on counts and the ceiling exceeded by fewer
-    too. Nothing refuses a band for the kind of channel it is applied
-    to.
-
-    On a bigWig channel the total is its per-base values summed over the
-    window, read as `quadrat.stores.bigwig_windows` reads them, so a NaN
-    counts as zero. Whether that is a count, an area or something else
-    is the bigWig's to say: a bigWig of 5' counts totals as the counts
-    track of the same reads does, and one of coverage as a channel of
-    coverage deltas does.
-
-    Each window's totals are added in a fixed order whatever order the
-    reads finish in, so they do not depend on the machine, as
-    `pooled_totals` states the order.
-
-    :param windows: A `polars.DataFrame` carrying ``chrom`` and the
-        two columns ``bound_columns`` names, one row per window.
-    :param tracks: One entry per source, in channel order, as
-        `group_track` takes them.
-    :param channel_group_sizes: How many consecutive channels each
-        group pools, in group order. Must sum to the channel count.
-    :param bound_columns: The window's start and end column names, as
-        `group_track` takes them.
-    :param memory_budget: The bytes this process may use, as
-        `source_totals` takes it, which decides only how many sources
-        are read at once, never the totals, so a smaller budget reads
-        fewer at once and takes longer.
-    :returns: A `torch.Tensor` of shape ``(len(windows),
-        len(channel_group_sizes))`` and dtype ``float32``.
-    :raises ValueError: if ``channel_group_sizes`` does not sum to
-        the channel count, if ``memory_budget`` is less than one, where
-        it is ``None`` and `quadrat.pileup.plan.memory_budget` raises,
-        or for a track `quadrat.sources.as_source` refuses or a bigWig
-        figwig cannot read.
-    :raises TypeError: if ``tracks`` is a single track or an unordered
-        collection of them, if a track is of no shape a track can
-        take, or if ``memory_budget`` is not an integer as
-        `quadrat._engine.require_integer` takes one.
-    :raises FileNotFoundError: if a track path does not exist.
-    :raises OSError: for a track `quadrat.sources.as_source` cannot read.
-    :raises: whatever a source's ``totals`` raises, as `source_totals`
-        states.
-
-    .. rubric:: Implementation notes
-
-    This replaces summing a dense ``(windows, channels, span)`` tensor
-    to take a percentile of it, which is the eager form of the same
-    question and costs the memory this module exists to avoid.
-
-    ``tracks`` accepts what `group_track` accepts because a caller who
-    can build a cache over a track set should be able to total it, and
-    ``bound_columns`` is the same parameter there and here because
-    totalling a control over the wider input window is the same
-    question as grouping one over it. ``channel_group_sizes`` is named
-    for the axis it pools, because `group_track` groups by window
-    instead.
-
-    A source totals a window without listing its sites wherever it
-    can, which is why this is not a sum over a grouping: a table of
-    counts totals a window from the values of its own rows, found by a
-    search at both of its bounds, and one of coverage from each run's
-    level times its width, as `quadrat.sources.rows_window_totals`
-    states, so nothing per base is built and a coverage channel costs
-    about what a channel of counts with the same rows does. A bigWig
-    has no rows to sum, and is totalled by reading every base of every
-    window, as `quadrat.sources.BigWigSource` states: a read of the
-    windows, as grouping them is. The windows are decoded again for
-    each total asked of them and to group them; measured, a total is a
-    small part of a grouping -- 0.07 s against 3.86 s for 8 channels
-    over 8,000 windows -- so the reads are not shared.
-    """
-
-    torch = import_on_first_use("torch")
-    sources = as_sources("window_group_sums", "tracks", tracks)
-    n_windows = len(windows)
-
-    # Checked above the empty-window return: an inconsistent grouping
-    # is the caller's mistake whether or not there is a window to apply
-    # it to, and refusing it only sometimes is worse than either answer.
-    channel_groups(
-        channel_group_sizes, sum(source.n_channels for source in sources), "tracks"
-    )
-
-    # Ahead of the empty answer, so a budget is refused whether or not
-    # there is a window to total.
-    resolve_memory_budget(memory_budget)
-    if n_windows == 0:
-        return torch.from_numpy(
-            numpy.zeros((0, len(channel_group_sizes)), dtype=numpy.float32)
-        )
-
-    return pooled_totals(
-        source_totals(windows, sources, bound_columns, memory_budget=memory_budget),
-        sources,
-        channel_group_sizes,
-    )
-
-
-def source_totals(
-    windows, sources, bound_columns=("sig_start", "sig_end"), *, memory_budget=None
-):
-    """Return every channel's total over every window, as the sources' ``totals`` answer them.
-
-    The sources that set ``concurrent`` are read as many at once as a
-    grouping reads over the same sources for the same resolved budget,
-    `_SOURCES_PER_GROUP` of them opened at a time and released after,
-    and the rest one after another, contig by contig, and released at
-    the end. A stack is read as the sources it holds. The order the
-    reads finish in decides nothing: every total is placed by its
-    window and its channel.
-
-    :param windows: The window frame, as `group_track` takes it.
-    :param sources: The `quadrat.sources.SignalSource` of each channel
-        or channels, in channel order, prepared.
-    :param bound_columns: The window's start and end column names.
-    :param memory_budget: The bytes this process may use, as
-        `resolve_memory_budget` resolves it for one rank; it decides
-        only how many sources are read at once, never the totals.
-    :returns: A ``float64`` array of shape ``(len(windows), channels)``.
-    :raises TypeError: if ``memory_budget`` is not an integer as
-        `quadrat._engine.require_integer` takes one.
-    :raises ValueError: if ``memory_budget`` is less than one, or where
-        it is ``None`` and `quadrat.pileup.plan.memory_budget` raises.
-    :raises: whatever a source's ``totals`` raises.
-    """
-
-    sources = leaves(sources)
-    totals = numpy.zeros(
-        (len(windows), sum(source.n_channels for source in sources)),
-        dtype=numpy.float64,
-    )
-    starts, ends, groups = window_columns(windows, bound_columns)
-    serial, concurrent = _serial_and_concurrent(sources)
-    channels_at_once = _build_sizes(
-        _grouping_budget(resolve_memory_budget(memory_budget)), len(concurrent)
-    )[1]
-
-    def place(rows, first, source, read):
-        totals[rows, first : first + source.n_channels] = numpy.asarray(read).reshape(
-            len(rows), source.n_channels
-        )
-
-    with contextlib.closing(_concurrent_groups(concurrent)) as each_group:
-        for group in each_group:
-            items = [
-                ((contig, member), source)
-                for contig in range(len(groups))
-                for member, (_, source) in enumerate(group)
-            ]
-            with _concurrent_reads(items, channels_at_once) as read:
-                del items
-                for (contig, member), total in read(
-                    lambda key, source, threads: source.totals(
-                        numpy.repeat(groups[key[0]][0], len(groups[key[0]][1])),
-                        starts[groups[key[0]][1]],
-                        ends[groups[key[0]][1]],
-                        threads=threads,
-                    )
-                ):
-                    place(groups[contig][1], *group[member], total)
-            # The read holds the group's sources; let go before the
-            # next group's are read.
-            del read
-
+    # Grouped straight into a scratch directory, so the arrays are never
+    # held while they are grouped, then loaded and the directory removed.
+    with _unwrapped_writes(), owned_scratch_dir(scratch_dir) as root:
+        meta, _ = _group_into(root, windows, sources, bound_columns, budget)
     try:
-        for chrom, rows in groups:
-            chroms = numpy.repeat(chrom, len(rows))
-            for first, source in serial:
-                place(
-                    rows, first, source, source.totals(chroms, starts[rows], ends[rows])
-                )
+        arrays = _loaded_arrays(root, unlink=True)
     finally:
-        for _, source in serial:
-            source.release()
-
-    return totals
+        # Whether the load returns or raises: a failed load on a tmpfs
+        # is the worst moment to hold the rest of the arrays until exit.
+        shutil.rmtree(root, ignore_errors=True)
+        _unregistered(root)
+    return (*arrays, meta["n_channels"])
 
 
 def pooled_totals(totals, sources, channel_group_sizes):
@@ -2349,8 +1670,35 @@ def pooled_totals(totals, sources, channel_group_sizes):
     sources that set ``concurrent`` first, in channel order, then the
     rest in channel order. The result is answered as ``float32``.
 
+    **What a channel's total is.** A channel's total over a window is
+    what its source's `quadrat.sources.SignalSource.totals` answers,
+    summed in ``float64`` per window rather than per batch, so a locus's
+    total does not depend on how the windows were batched. For a table
+    of counts that is what the window's sites add up to, taken from the
+    values as they are stored.
+
+    On a channel of coverage deltas that total is the area under the
+    window's coverage, i.e., its per-base coverage summed, rather than
+    a count of records: each record adds the bases it covers that fall
+    inside the window. That is about the read length times the records
+    only where every record lies inside the window, and less where one
+    overhangs an end. A band chosen for counts therefore shifts at both
+    ends when it is applied to such a total, e.g., by
+    `quadrat.loci.within_counts`: five 20-base records inside a window
+    total 5 as 5' counts and 100 as coverage, so the floor is cleared by
+    fewer records than on counts and the ceiling exceeded by fewer too.
+    Nothing refuses a band for the kind of channel it is applied to.
+
+    On a bigWig channel the total is its per-base values summed over the
+    window, read as `quadrat.stores.bigwig_windows` reads them, so a NaN
+    counts as zero. Whether that is a count, an area or something else
+    is the bigWig's to say: a bigWig of 5' counts totals as the counts
+    track of the same reads does, and one of coverage as a channel of
+    coverage deltas does.
+
     :param totals: A ``float64`` array of shape ``(windows, channels)``,
-        as `source_totals` answers it.
+        as `quadrat.cache.WindowSignalCache.totals` and
+        `quadrat.dynamic.SourceWindows.totals` answer it.
     :param sources: The sources the channels are read from, in channel
         order, a stack counting as the sources it holds.
     :param channel_group_sizes: How many consecutive channels each
@@ -2379,7 +1727,7 @@ def pooled_totals(totals, sources, channel_group_sizes):
 
 
 def resolve_memory_budget(memory_budget=None, world_size=None, *, verbose=False):
-    """Return the bytes this process may use, as `window_cache` takes them.
+    """Return the bytes this process may use, as a grouping and a fill of the window cache take them.
 
     An explicit ``memory_budget`` is this process's own and is answered
     as given. ``None`` takes what `quadrat.pileup.plan.memory_budget`
@@ -2430,89 +1778,6 @@ def resolve_memory_budget(memory_budget=None, world_size=None, *, verbose=False)
     if verbose:
         print("\nMemory budget: {}, {}".format(_bytes_text(memory_budget), source))
     return memory_budget
-
-
-def resolve_residency(residency=None):
-    """Return where a cache keeps its arrays, resolving ``None`` from the start method.
-
-    A member of `RESIDENCIES` is answered as given. ``None`` resolves to
-    ``"memory"`` under ``fork`` and to ``"mapped"`` under any other
-    start method, as the notes explain. It weighs neither the cache's
-    size nor the ranks, which `window_cache` weighs after it, as it
-    states.
-
-    :param residency: A member of `RESIDENCIES`, or ``None`` to resolve
-        from the start method.
-    :returns: A member of `RESIDENCIES`.
-    :raises ValueError: if ``residency`` is neither and not ``None``.
-
-    .. rubric:: Implementation notes
-
-    Both residencies are correct and which is faster depends entirely
-    on how loader workers start, so ``None`` asks the start method
-    rather than making the caller state it.
-
-    Under ``fork`` the parent's arrays are already shared
-    copy-on-write, so keeping them in memory costs nothing extra and
-    avoids the page-fault indirection a mapping adds: 210 us per sample
-    against 267 us mapped, on a ten-channel set. Under ``spawn`` there
-    is no sharing to inherit and the arrays would be pickled into every
-    worker, once each -- flat for a mapped cache and linear in cache
-    size otherwise, 9.4 s against 34.7 s to the first batch at four
-    channels, diverging from there.
-
-    Per call rather than frozen at import, because
-    ``multiprocessing.set_start_method`` is idiomatically called from
-    inside ``if __name__ == "__main__":``, after the import that pulled
-    this package in, so a frozen answer samples the platform default
-    and a program that deliberately chose ``fork`` to get the sharing
-    is handed the mapped form anyway.
-
-    The read is ``allow_none=True``, which is a correctness
-    requirement rather than a preference: ``allow_none=False``
-    *assigns* the default context when none has been chosen, so asking
-    the question would answer it, and a caller who had not yet reached
-    their ``set_start_method`` could no longer call it.
-
-    The platform's default, for a method not yet chosen, is read from
-    `multiprocessing.get_all_start_methods`, which documents its first
-    entry as that default and binds nothing. So the answer follows how
-    the program will in fact start its workers even before the program
-    has said so, and asking still does not decide it. The alternative
-    -- treating unchosen as unknown and taking the residency that is
-    correct under either method -- is only slower, but it is slower on
-    the default path of every program that never calls
-    ``set_start_method``, which is most of them.
-    """
-
-    if residency is None:
-        return "memory" if _start_method() == "fork" else "mapped"
-    if residency not in RESIDENCIES:
-        raise ValueError(
-            "residency must be one of {} or None, got {!r}.".format(
-                ", ".join(repr(value) for value in RESIDENCIES), residency
-            )
-        )
-    return residency
-
-
-def _built_cache(windows, sources, bound_columns, residency, scratch_dir, budget):
-    """Group ``sources`` into a cache held where the resolved ``residency`` says, with its report.
-
-    ``residency`` is a member of `RESIDENCIES`, already resolved. Either
-    groups straight into a scratch directory `owned_scratch_dir` makes,
-    so the arrays are never held while they are grouped; ``"memory"``
-    then loads them as `_loaded` loads a scratch cache, removing the
-    directory. Answers ``(cache, report)``, the report a
-    `_GroupingReport`.
-    """
-
-    with _unwrapped_writes(), owned_scratch_dir(scratch_dir) as root:
-        meta, report = _group_into(root, windows, sources, bound_columns, budget)
-    cache = WindowSignalCache(mapped_dir=root, n_channels=meta["n_channels"], meta=meta)
-    if residency == "memory":
-        cache = _loaded(cache, owned=True)
-    return cache, report
 
 
 def _checked_sources(caller, label, tracks):
@@ -2642,87 +1907,6 @@ def _grouping_budget(memory_budget):
     return max(1, int(memory_budget * _BUILD_SHARE))
 
 
-def _start_method():
-    """Return how workers will start, without choosing it; see `resolve_residency`."""
-
-    method = multiprocessing.get_start_method(allow_none=True)
-    if method is None:
-        method = multiprocessing.get_all_start_methods()[0]
-    return method
-
-
-def _residency_and_reason(residency, nbytes, memory_budget, world_size):
-    """Return ``(residency, reason)`` for caches of ``nbytes``, by the rule `window_cache` states.
-
-    `resolve_residency` first, which answers a named residency and maps
-    under any start method but ``fork``; then ``world_size`` and the
-    share of ``memory_budget``. The reason completes a sentence after a
-    colon, for the verbose line.
-    """
-
-    resolved = resolve_residency(residency)
-    if residency is not None:
-        return resolved, "as residency asks"
-    if resolved == "mapped":
-        return resolved, "workers start by {}".format(_start_method())
-    if world_size > 1:
-        return "mapped", "{} ranks train at once".format(world_size)
-    over = nbytes > memory_budget * _RESIDENT_SHARE
-    return ("mapped" if over else "memory"), "{} is {} {:.0%} of the {} budget".format(
-        _bytes_text(nbytes),
-        "over" if over else "within",
-        _RESIDENT_SHARE,
-        _bytes_text(memory_budget),
-    )
-
-
-def _held_where(signal, control, residency, memory_budget, world_size, owned, verbose):
-    """Return ``(signal, control)`` held where `_residency_and_reason` resolves for them, by the rule `window_cache` states.
-
-    Both arrive mapped and leave loaded where the rule says
-    ``"memory"``, sized by `WindowSignalCache.nbytes` from their
-    ``meta``, so deciding maps nothing.
-    ``owned`` says whether their directories are scratch this process
-    made, removed once loaded, rather than an entry's, which never is.
-    """
-
-    nbytes = sum(cache.nbytes() for cache in (signal, control) if cache is not None)
-    chosen, reason = _residency_and_reason(residency, nbytes, memory_budget, world_size)
-    if chosen == "memory":
-        signal, control = (
-            None if cache is None else _loaded(cache, owned)
-            for cache in (signal, control)
-        )
-    if verbose:
-        print(
-            "\n{} the window caches: {}".format(
-                "Holding in memory" if chosen == "memory" else "Mapping", reason
-            )
-        )
-    return signal, control
-
-
-def _loaded(cache, owned):
-    """Return a mapped ``cache`` loaded into memory, removing its directory where ``owned``.
-
-    An owned directory is removed whether the load returns or raises.
-    ``cache`` must hold no mapping of its own, or an unlinked file would
-    stay resident while it lived: a cache fresh from
-    `WindowSignalCache.adopt` or `_built_cache` holds none, and sizing
-    it by `WindowSignalCache.nbytes` from its ``meta`` keeps it so.
-    """
-
-    try:
-        arrays = _loaded_arrays(cache.mapped_dir, unlink=owned)
-    finally:
-        # Whether the load returns or raises: a failed load on a tmpfs
-        # is the worst moment to hold the rest of a cache until exit.
-        if owned:
-            shutil.rmtree(cache.mapped_dir, ignore_errors=True)
-            _unregistered(cache.mapped_dir)
-    return WindowSignalCache(*arrays, n_channels=cache.n_channels, meta=cache.meta)
-
-
 def _loaded_arrays(directory, unlink):
     """Load the four arrays in ``directory`` into memory, unlinking each as it is loaded where ``unlink``.
 
@@ -2737,26 +1921,6 @@ def _loaded_arrays(directory, unlink):
         if unlink:
             os.remove(path)
     return arrays
-
-
-def _array_lengths(meta):
-    """Yield ``(name, width, length)`` for each array, the length fixed by the counts ``meta`` records.
-
-    :raises ValueError: if the counts are absent or are not counts.
-    """
-
-    if not isinstance(meta, dict):
-        raise ValueError(
-            "an entry records no array counts to verify against, got {!r}.".format(meta)
-        )
-    try:
-        windows, sites = int(meta["n_windows"]), int(meta["n_sites"])
-    except (KeyError, TypeError, ValueError):
-        raise ValueError(
-            "an entry's array counts are not counts: {!r}.".format(meta)
-        ) from None
-    for name, width, per_window in _ARRAY_WIDTHS:
-        yield name, width, windows + 1 if per_window else sites
 
 
 def _unregistered(root):
@@ -2782,14 +1946,13 @@ def _group_into(directory, windows, sources, bound_columns, budget):
 
     The grouping `group_track` states, written as ``offsets.npy``,
     ``pos.npy``, ``val.npy`` and ``chan.npy`` into ``directory``, an
-    existing directory -- the files `write_cache_arrays` writes for the
-    same arrays, byte for byte -- rather than held. ``sources`` are as
+    existing directory, rather than held. ``sources`` are as
     `_checked_sources` answers them and ``budget`` as `_checked_budget`
     does. What it holds while it works is fitted to ``budget``, as
     `group_track` states, and what it spills on the way is a scratch
     directory inside ``directory``, removed before this returns, whether
     it returns or raises; the array files are left in place where it
-    raises. Answers the arrays' counts, as `array_meta` returns them,
+    raises. Answers the arrays' counts, as `_array_counts` spells them,
     and a `_GroupingReport` of how the work was split.
     """
 
@@ -2824,7 +1987,7 @@ def _group_into(directory, windows, sources, bound_columns, budget):
 
 
 def _array_counts(n_channels, n_windows, n_sites):
-    """Return the three counts `array_meta` documents, in its one spelling."""
+    """Return the channel, window and site counts of grouped arrays, in their one spelling."""
 
     return {
         "n_channels": int(n_channels),
@@ -2833,115 +1996,11 @@ def _array_counts(n_channels, n_windows, n_sites):
     }
 
 
-def _commit_entry(cache_dir, key, peak_windows, negative_windows, fills):
-    """Stage one entry, fill each kind's arrays, write the window tables and commit it.
-
-    ``fills`` are ``(kind, fill)`` pairs, ``"signal"`` first and
-    ``"control"`` where there are controls, ``fill`` taking the kind's
-    directory, writing the four arrays into it and answering their
-    counts as `array_meta` returns them. Answers the entry's root once
-    it is committed with the record `write_window_cache` documents. A
-    `_CacheWriteError` anywhere (i.e., staging, a fill, a table or the
-    commit) removes what was staged and answers ``None``; anything else
-    removes it and propagates.
-
-    .. rubric:: Implementation notes
-
-    Commits through `stage_directory` and `commit_directory`, whose
-    docstrings carry the ordering argument and what each crash point
-    leaves behind. The cache directory itself is not created here:
-    `makedirs` on the staging path creates every parent it needs, so a
-    cache directory several levels below anything that exists comes
-    into being with the first entry written into it.
-
-    The window frames are written with polars rather than pandas.
-    pandas reaches Parquet through pyarrow, and pyarrow arrives in this
-    tree only under the ``pileup`` extra, so through pandas an entry
-    could be neither written nor read on a base install, and because
-    a failed write is swallowed that would be a silent permanent miss
-    rather than an error.
-    """
-
-    root = os.path.join(cache_dir, key)
-    staging = None
-    try:
-        with _writing():
-            staging = stage_directory(root)
-        metas = {}
-        for kind, fill in fills:
-            directory = os.path.join(staging, kind)
-            with _writing():
-                os.makedirs(directory)
-            metas[kind] = fill(directory)
-        files = ["peaks.parquet", "negatives.parquet"]
-        for kind in metas:
-            files += [os.path.join(kind, name + ".npy") for name in _ARRAY_NAMES]
-        control_meta = metas.get("control")
-        record = {
-            "version": MANIFEST_VERSION,
-            "files": {name: None for name in files},
-            "cache_version": CACHE_VERSION,
-            "key": key,
-            "signal_channels": int(metas["signal"]["n_channels"]),
-            "control_channels": (
-                None if control_meta is None else int(control_meta["n_channels"])
-            ),
-            "signal_meta": metas["signal"],
-            "control_meta": control_meta,
-        }
-        # Any failure from here on is the entry's, a table polars cannot
-        # write included.
-        with _writing(Exception):
-            peak_windows.write_parquet(os.path.join(staging, "peaks.parquet"))
-            negative_windows.write_parquet(os.path.join(staging, "negatives.parquet"))
-            commit_directory(root, staging, record)
-        return root
-    except BaseException as error:
-        if staging is not None:
-            shutil.rmtree(staging, ignore_errors=True)
-        if isinstance(error, _CacheWriteError):
-            return None
-        raise
-
-
-def _print_reports(reports):
-    """Print how each grouping of a build was split, as `window_cache` reports it.
-
-    The budget is printed as `_bytes_text` prints it, so a small budget
-    does not print as zero.
-    """
-
-    def counted(count, noun):
-        return "{:,} {}{}".format(count, noun, "" if count == 1 else "s")
-
-    for kind, report in reports.items():
-        budget = _bytes_text(report.budget)
-        bigwigs = ""
-        if report.channels_at_once:
-            bigwigs = "channels read {} at a time in {}, ".format(
-                report.channels_at_once, counted(report.channel_groups, "group")
-            )
-        print(
-            "\nGrouped the {} channels to a budget of {}: {}{} flushed at {} "
-            "({:.1f} MiB spilled), merged in {} sized to {}".format(
-                kind,
-                budget,
-                bigwigs,
-                counted(report.runs, "run"),
-                counted(report.run_sites, "site"),
-                report.spilled_bytes / 2**20,
-                counted(report.blocks, "block"),
-                counted(report.block_sites, "site"),
-            )
-        )
-
-
 @contextlib.contextmanager
 def _unwrapped_writes():
     """Raise a `_CacheWriteError` as the failure `_writing` took it from.
 
-    So the one fault an entry's build tells apart reaches a caller as
-    what the write raised (e.g., a `PermissionError` as one), and
+    So a failed write reaches a caller as what the write raised (e.g., a `PermissionError` as one), and
     `_CacheWriteError` never leaves this module.
     """
 
@@ -3239,206 +2298,6 @@ def _open_array(path, dtype, length):
     return array
 
 
-def _key_paths(label, items):
-    """A key's file argument, already a list of items, as a list of path strings.
-
-    :param label: The name of the argument, for the message.
-    :param items: The argument's items, as `quadrat._engine.item_list`
-        answers them.
-    :raises TypeError: if an item is anything but a path.
-    """
-
-    paths = []
-    for item in items:
-        path = fspath_or_none(item)
-        if path is None:
-            raise TypeError(_NO_KEY.format(label, type(item).__name__))
-        paths.append(path)
-    return paths
-
-
-def _channel_keys(label, track):
-    """What a key folds in for one entry of ``signals`` or ``controls``, a key per source.
-
-    A path is keyed as `quadrat.sources.path_key` keys it, whatever is
-    at it and without opening it; a `quadrat.sources.SignalSource` by
-    its ``key``, and a stack by the key of each source it holds, as
-    `quadrat.sources.leaves` answers them, so a stack keys as its
-    sources do given one by one.
-
-    :raises TypeError: for a source that has no key, or anything that
-        is neither a path nor a source.
-    """
-
-    path = fspath_or_none(track)
-    if path is not None:
-        return [path_key(path)]
-    if isinstance(track, SignalSource):
-        return [source.key() for source in leaves([track])]
-    raise TypeError(_NO_KEY.format(label, type(track).__name__))
-
-
-def _threshold(value):
-    """A count threshold as the plain floats the key hashes.
-
-    The key is sensitive to the threshold and not to its spelling: a
-    ``float32`` out of `window_group_sums`, a tensor element, an
-    ``int`` and a per-group array all reduce to the same canonical
-    record that the equal Python float would.
-    """
-
-    if value is None:
-        return None
-    return numpy.asarray(value, dtype=float).tolist()
-
-
-def _refuse_inconsistent_arrays(offsets, pos, val, chan, n_channels):
-    """Refuse grouped arrays a draw could not read correctly.
-
-    The cross-member invariants `group_track` satisfies by
-    construction and a caller assembling the tuple by hand may not.
-    Checked where the arrays are already in memory, once per cache;
-    `_refuse_wrong_sizes` covers an entry read from disk, where this
-    scan would be a full read of every mapped array.
-
-    The channel bound is the one that matters most. A negative
-    ``chan`` indexes from the end of the channel axis, so a draw over
-    it answers signal on the wrong row and raises nothing.
-
-    :raises ValueError: if ``pos``, ``val`` and ``chan`` differ in
-        length, if ``offsets`` does not run non-decreasing from zero to
-        that length, or if a ``chan`` falls outside
-        ``range(n_channels)``.
-    """
-
-    sites = len(pos)
-    if len(val) != sites or len(chan) != sites:
-        raise ValueError(
-            "pos, val and chan must be one length, got {}, {} and {}.".format(
-                sites, len(val), len(chan)
-            )
-        )
-
-    offsets = numpy.asarray(offsets)
-    if (
-        offsets.ndim != 1
-        or len(offsets) == 0
-        or int(offsets[0]) != 0
-        or int(offsets[-1]) != sites
-        or bool((offsets[1:] < offsets[:-1]).any())
-    ):
-        raise ValueError(
-            "offsets must run non-decreasing from 0 to the {} rows the "
-            "other arrays hold.".format(sites)
-        )
-
-    if sites:
-        chan = numpy.asarray(chan)
-        low, high = int(chan.min()), int(chan.max())
-        if low < 0 or high >= n_channels:
-            raise ValueError(
-                "chan must lie in range({}), got values from {} to {}.".format(
-                    n_channels, low, high
-                )
-            )
-
-
-def _refuse_wrong_sizes(directory, meta):
-    """Refuse an entry's arrays whose sizes disagree with its recorded counts.
-
-    Reads nothing: every array here has a fixed dtype and a length
-    fixed by one of the two counts an entry records, so the file size
-    is predictable exactly and `os.stat` settles it. `_adopted`'s notes
-    say where this stands in verifying an entry.
-
-    It is the only thing that catches an array longer than its counts
-    allow: a `numpy.load` of an over-long file succeeds, mapped or
-    not, so neither the eager map nor the in-memory read would notice.
-
-    :param directory: The entry's ``signal`` or ``control`` directory.
-    :param meta: The record's counts for it, as `array_meta` wrote
-        them, or ``None`` for a record that carries no counts.
-    :raises ValueError: if the counts are absent or are not counts, or
-        if any array's size disagrees with them.
-    :raises OSError: if an array is missing.
-    """
-
-    for name, width, length in _array_lengths(meta):
-        expected = _NPY_HEADER_BYTES + width * length
-        size = os.stat(os.path.join(directory, name + ".npy")).st_size
-        if size != expected:
-            raise ValueError(
-                "an entry's {}.npy is {} bytes where its record implies {}.".format(
-                    name, size, expected
-                )
-            )
-
-
-def _adopted(root, kind, manifest, residency=None):
-    """One of an entry's two caches, refusing a record it cannot trust.
-
-    Raises rather than answering, and only `ValueError` or `OSError`,
-    the two errors a read of an entry converts to a miss.
-
-    :param root: The entry's directory.
-    :param kind: ``"signal"`` or ``"control"``, which names both the
-        subdirectory and the record's fields for it.
-    :param manifest: The entry's record, as `read_manifest` returns it.
-    :param residency: As `WindowSignalCache.build` takes it, and
-        resolved the same way, so a hit is held where
-        `WindowSignalCache.build` would hold it for the same arguments.
-    :raises ValueError: if the record's channel count for ``kind`` is
-        absent or is not a count, if the record carries no array
-        counts, or if an array's size disagrees with them.
-    :raises OSError: if the directory is missing an array.
-
-    .. rubric:: Implementation notes
-
-    Presence is what `require_complete` already establishes from the
-    record's file list, and it says nothing about the array *bytes*.
-    A size derived from the recorded counts is the cheap half of
-    what is needed -- it catches every truncation without reading
-    anything -- and opening the arrays rather than leaving them to the
-    first draw is the other half, because numpy's refusal of a corrupt
-    header is then a `ValueError` inside `read_window_cache`'s block
-    and so one of its misses, instead of an exception raised from a
-    loader worker halfway through an epoch.
-
-    Both halves live in `WindowSignalCache.adopt`, which is where a
-    caller reaching the entry without going through this function
-    arrives, so the public path and this one verify the same way by
-    construction rather than by being kept in step. The in-memory
-    branch below calls the size half directly, being the one path that
-    maps nothing.
-
-    What neither half reaches is a corruption that preserved the file
-    size. Nothing cheap does, and an entry is gigabytes, so the digest
-    that would is not worth running before the work it guards.
-    """
-
-    count = manifest.get("{}_channels".format(kind))
-    # `bool` is an `int` and `True` would survive the comparison below
-    # as a channel count of one, so it is excluded by name.
-    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
-        raise ValueError(
-            "an entry's {}_channels must be a count, got {!r}.".format(kind, count)
-        )
-
-    directory = os.path.join(root, kind)
-    meta = manifest.get("{}_meta".format(kind))
-
-    if resolve_residency(residency) == "memory":
-        # What `adopt` does on the other branch, less the mapping.
-        # Only the size half is wanted here: a header numpy refuses
-        # raises out of the `numpy.load` below by itself.
-        _refuse_wrong_sizes(directory, meta)
-        return WindowSignalCache(
-            *_loaded_arrays(directory, unlink=False), n_channels=count, meta=meta
-        )
-
-    return WindowSignalCache.adopt(directory, count, meta=meta)
-
-
 def _hash_file(digest, path):
     """Fold a file's bytes into ``digest``, or the fact of its absence."""
 
@@ -3448,6 +2307,15 @@ def _hash_file(digest, path):
                 digest.update(chunk)
     except OSError:
         digest.update(b"<absent>")
+
+
+def _reap_early(root, owner_pid):
+    """Remove a scratch directory before exit, and drop the exit hook `owned_scratch_dir` registered for it."""
+
+    if os.getpid() != owner_pid:
+        return
+    _unregistered(root)
+    shutil.rmtree(root, ignore_errors=True)
 
 
 def _reap_scratch(root, owner_pid):
@@ -3470,3 +2338,47 @@ def _reap_scratch(root, owner_pid):
     if os.getpid() != owner_pid:
         return
     shutil.rmtree(root, ignore_errors=True)
+
+
+def _store_meta(reader, key):
+    """What a store records of the reader it was made for."""
+
+    return {
+        "version": _STORE_VERSION,
+        "key": key,
+        "n_windows": reader.n_windows,
+        "n_channels": reader.n_channels,
+    }
+
+
+def _require_store(root, reader, key):
+    """Refuse a store whose record is not ``reader``'s, as `WindowSignalCache.open` states."""
+
+    with open(os.path.join(root, "store.json")) as handle:
+        recorded = json.load(handle)
+    if recorded != _store_meta(reader, key):
+        raise ValueError(
+            "The store at {} records {}, and this reader needs {}; remove the "
+            "directory to start it again.".format(
+                root, recorded, _store_meta(reader, key)
+            )
+        )
+
+
+def _sweep_staging(directory, key):
+    """Remove staging siblings of ``key`` older than `_STALE_STAGING_SECONDS`."""
+
+    now = time.time()
+    for staging in glob.glob(os.path.join(directory, glob.escape(key) + ".staging-*")):
+        try:
+            stale = now - os.stat(staging).st_mtime > _STALE_STAGING_SECONDS
+        except OSError:
+            continue
+        if stale:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _record_bytes(n_sites, n_channels):
+    """The bytes a record of ``n_sites`` sites over ``n_channels`` channels takes."""
+
+    return _HEADER.itemsize + 8 * n_channels + n_sites * _SITE_BYTES

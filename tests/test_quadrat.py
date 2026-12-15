@@ -403,7 +403,8 @@ class TestDistribution:
             "windows = polars.DataFrame({{'chrom': ['chr1'], 'sig_start': [0],"
             " 'sig_end': [20]}})\n"
             "cache.group_track(windows, [{track!r}])\n"
-            "cache.window_group_sums(windows, [{track!r}], [1])\n"
+            "from quadrat.sources import as_source\n"
+            "as_source({track!r}).totals(['chr1'], [0], [20])\n"
             "print('figwig' in sys.modules and sys.modules['figwig'] is not None)\n"
         ).format(track=track)
 

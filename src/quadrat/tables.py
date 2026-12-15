@@ -914,10 +914,10 @@ def track_signal(source):
     # internal consistency the record has.
     #
     # A record with no `rows` at all has nothing to add up, and that is
-    # the one case skipped: window-cache entries share
-    # `MANIFEST_VERSION`, carry no `rows` key and list their files with
-    # `None`, so the absent total is what excuses them rather than the
-    # absent counts.
+    # the one case skipped: the window-cache entries earlier versions
+    # wrote share `MANIFEST_VERSION`, carry no `rows` key and list their
+    # files with `None`, so the absent total is what excuses them rather
+    # than the absent counts.
     #
     # Excusing it on the counts as well is backwards, and would be the
     # easy reading of the same guard: one unusable value would disable

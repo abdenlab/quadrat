@@ -129,11 +129,10 @@ class SignalSource(ProcessLocalHandles):
     with a later copy, so what a first read learns in the calling
     process is learnt once. `quadrat.loader.build_training_loader`
     reads the totals of the signals' windows in the calling process
-    before its workers start, under every cache choice but an eager
-    one whose entry is found, which reads no source at all; it reads
-    one control window there only with no cache, so under
-    ``"on_draw"`` each worker learns what a control source's first
-    read teaches for itself.
+    before its workers start, but for windows its window cache already
+    holds, which it reads no source for; and it reads one control window
+    there, so each worker copies what a control source's first read
+    teaches rather than learning it again.
 
     A window cache may be filled from a source on several threads at
     once, each reading other windows, where the source sets
@@ -205,11 +204,10 @@ class SignalSource(ProcessLocalHandles):
         """Return text that changes whenever what the source answers may have.
 
         What a persisted cache of this source's windows is keyed by, as
-        `quadrat.cache.window_cache_key` and
-        `quadrat.dynamic.SourceWindows.key` fold it in, beside the
+        `quadrat.dynamic.SourceWindows.key` folds it in, beside the
         windows and nothing else of the source. So it must also tell
         this source from every other a caller may give, of any class:
-        two sources answering one key share an entry. Keys are folded
+        two sources answering one key share a store. Keys are folded
         in as `framed_key` frames them, so one source's key never runs
         into the next's. The default refuses, so a cache of a source
         that states no key is never persisted.
@@ -220,8 +218,10 @@ class SignalSource(ProcessLocalHandles):
 
         raise TypeError(
             "{} states no key, so nothing read from it can be kept under one "
-            "and found again: pass cache_dir=False with an eagerly filled "
-            "cache, or define its key().".format(type(self).__name__)
+            "and found again: pass cache_dir=False, which keeps the window "
+            "cache for this process alone, or define its key().".format(
+                type(self).__name__
+            )
         )
 
     def read(self, chroms, starts, ends, *, threads=1):
@@ -377,8 +377,8 @@ class TrackSource(SignalSource):
         A track directory is keyed by its absolute path, its record and
         the name, size and modification time of every Parquet file in
         it; a single file by its absolute path, size and modification
-        time. `quadrat.cache.window_cache_key` says why not by its
-        bytes.
+        time, not by its bytes, for the reason
+        `quadrat.managed.alignments_key` gives for an alignment.
 
         :raises TypeError: for a frame held in memory, which has no
             key.

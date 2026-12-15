@@ -676,8 +676,7 @@ class _ScratchTrack(TrackSource):
 def alignments_key(alignments, sequences):
     """Return a hash of everything that decides what an entry's tracks hold.
 
-    Over-specified on purpose, as `quadrat.cache.window_cache_key` is,
-    because a stale entry would train on the wrong counts and say
+    Over-specified on purpose, because a stale entry would train on the wrong counts and say
     nothing. It holds the installed version of this package and
     `quadrat.MANIFEST_VERSION`, so an upgrade piles everything up
     again; every alignment's absolute path and its size and
@@ -702,8 +701,8 @@ def alignments_key(alignments, sequences):
     on every call would cost a large fraction of the pileup the key
     exists to skip; a stat costs microseconds and catches every rewrite
     that does not restore the size and the modification time to the
-    nanosecond. That is the trade `quadrat.cache.window_cache_key`
-    makes for a track.
+    nanosecond. A track is keyed the same way, as
+    `quadrat.sources.TrackSource.key` states.
     """
 
     reference = fspath_or_none(sequences)
