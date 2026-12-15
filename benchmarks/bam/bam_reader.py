@@ -1,19 +1,25 @@
 """Build quadrat's training loader over a dataset.json manifest's BAMs.
 
 `build_loader` is `quadrat.loader.build_training_loader` over the first
-channels of an assay's BAMs, each given as a `quadrat.managed.Alignments`
-under the assay's `quadrat.pileup.Aggregate`, read in one of the loader's
-three alignment modes (`quadrat.loader.ALIGNMENT_MODES`):
+channels of an assay, each given as a signal source, with one of the
+loader's cache choices. A loader is named by the two, ``<source>+<cache>``:
 
-- ``pileup``: every BAM piled up genome-wide into tracks, the window cache
-  built from them, then draws from the cache.
-- ``dynamic_cached``: nothing piled up ahead; a window is piled up from the
-  BAMs at its first read and its sites kept in a store every worker shares.
-- ``dynamic``: nothing piled up ahead or kept; every fetch is read from the
-  BAMs.
+- the source is one of `loaders.SOURCES`: ``whole``, each BAM a
+  `quadrat.managed.Alignments` under the assay's `quadrat.pileup.Aggregate`,
+  piled up genome-wide into tracks before anything is read; ``regions``,
+  the same alignments piled up by region as windows are read; or
+  ``bigwig``, the bigWigs the manifest lists for the assay;
+- the cache is one of `loaders.CACHES`: ``eager``, the window cache filled before
+  the first batch; ``on_draw``, each window kept in a store every worker
+  shares at its first read; or ``none``, every fetch read from the sources.
 
-With one seed the three draw the same batches, byte for byte, which
-check_parity.py checks before anything is timed.
+Three pairings keep the names they have always had, in `loaders.LOADERS`:
+``pileup`` (``whole+eager``), ``dynamic_cached`` (``regions+on_draw``) and
+``dynamic`` (``regions+none``).
+
+With one seed, loaders over sources holding the same signal draw the same
+batches, byte for byte, whatever the cache, which check_parity.py checks
+before anything is timed.
 
 The inputs come from a ``dataset.json`` manifest (see README.md), so the
 synthetic dataset can be swapped for a real one.
@@ -33,6 +39,7 @@ import re
 
 import numpy
 import torch
+from loaders import CACHES, loader_spec
 
 from quadrat._engine import engine, transpile_intervals
 from quadrat.alignments import register_alignments
@@ -40,7 +47,6 @@ from quadrat.cache import joint_windows
 from quadrat.dataset import LocusDataset
 from quadrat.loader import (
     _IGNORED_RESIDUES,
-    ALIGNMENT_MODES,
     MAX_FETCH_BYTES,
     RechunkedLoader,
     auto_fetch_size,
@@ -60,11 +66,6 @@ except ImportError:
     # The pysam reference reader needs it and nothing else here does, so
     # the package's own loaders run without it.
     pysam = None
-
-#: The loaders a cell can build: the alignment modes, in the loader's order,
-#: then the two reference readers.
-LOADERS = ALIGNMENT_MODES
-REFERENCES = ("bam", "polarsbio")
 
 #: How far before a window a record can sit and still put its midpoint in
 #: it, where the aggregate sets no template-length ceiling.
@@ -224,7 +225,7 @@ class PolarsBioWindowReader(BamWindowReader):
     ``INTERSECTS`` predicate, which transpiles to a contig equality, which
     reaches the BAM index, and a range on ``start`` and ``end``, which does
     not, so each query reads its window's contig from the first base, as
-    `quadrat.dynamic.AlignmentWindows` states of a range on ``end``. The query returns the records' columns and
+    `quadrat.managed.EngineRegions` states of a range on ``end``. The query returns the records' columns and
     the `Aggregate` rules are applied to them in numpy, as the pysam reader
     applies them record by record. Tables are registered once per process,
     on first use, so no engine starts before a worker forks.
@@ -330,6 +331,17 @@ def load_dataset(path):
     for key in ("reference", "peaks", "negatives"):
         ds[key] = os.path.join(root, ds[key])
     ds["bams"] = {k: [os.path.join(root, p) for p in v] for k, v in ds["bams"].items()}
+    # Optional: per assay, one entry per channel, a path or, for a stranded
+    # assay, its ``[plus, minus]`` pair.
+    ds["bigwigs"] = {
+        assay: [
+            os.path.join(root, entry)
+            if isinstance(entry, str)
+            else [os.path.join(root, p) for p in entry]
+            for entry in entries
+        ]
+        for assay, entries in ds.get("bigwigs", {}).items()
+    }
     return ds
 
 
@@ -347,30 +359,58 @@ def assay_inputs(ds, assay, channels):
     return pool[:channels], Aggregate(**spec["aggregate"])
 
 
+def assay_sources(ds, assay, channels, source, track_dir=None):
+    """The assay's first ``channels`` channels as the loader's ``signals``, read as ``source``.
+
+    ``track_dir`` is where a ``whole`` source keeps the tracks it piles up,
+    or ``None`` for the package's default.
+    """
+
+    if source == "bigwig":
+        listed = ds["bigwigs"].get(assay, [])
+        if channels > len(listed):
+            raise SystemExit(
+                "{} bigWig channels asked of the {} assay, for which the "
+                "manifest lists {}".format(channels, assay, len(listed))
+            )
+        return listed[:channels]
+    bams, aggregate = assay_inputs(ds, assay, channels)
+    return [
+        Alignments(
+            paths=b,
+            aggregate=aggregate,
+            pile_up=source,
+            track_dir=track_dir if source == "whole" else None,
+        )
+        for b in bams
+    ]
+
+
 def build_loader(
     ds,
     assay,
     channels,
     num_workers,
-    mode="pileup",
+    loader="pileup",
     random_state=0,
     batch_size=None,
+    track_dir=None,
     **kwargs,
 ):
-    """quadrat's loader over the assay's first ``channels`` BAMs, in ``mode``."""
+    """quadrat's loader over the assay's first ``channels`` channels, as ``loader`` names it."""
 
-    bams, aggregate = assay_inputs(ds, assay, channels)
+    source, cache = loader_spec(loader)
     return build_training_loader(
-        signals=[Alignments(paths=b, aggregate=aggregate) for b in bams],
+        signals=assay_sources(ds, assay, channels, source, track_dir),
         pin_memory=False,
-        alignment_mode=mode,
+        cache=CACHES[cache],
         **_common(ds, num_workers, random_state, batch_size),
         **kwargs,
     )
 
 
 def reference_reader(name):
-    """The reference reader class a name in `REFERENCES` gives: ``"bam"`` (pysam) or ``"polarsbio"``."""
+    """The reference reader class a name in `loaders.REFERENCES` gives: ``"bam"`` (pysam) or ``"polarsbio"``."""
 
     return {"bam": BamWindowReader, "polarsbio": PolarsBioWindowReader}[name]
 

@@ -1,8 +1,10 @@
 #!/usr/bin/env python
 """Run one benchmark cell, measured, inside a resource-capped container.
 
-A cell is one loader (an alignment mode: pileup, dynamic_cached or
-dynamic; or a reference reader: bam or polarsbio), one assay, one channel count (BAMs) and one phase.
+A cell is one loader (a source and a cache choice, as bam_reader.py names
+them: pileup, dynamic_cached, dynamic, or any <source>+<cache>; or a
+reference reader: bam or polarsbio), one assay, one channel count and one
+phase.
 
 --phase setup   (pileup loader only) builds quadrat's loader from the BAMs
                 with an empty track directory and cache, and reads its first
@@ -16,13 +18,13 @@ dynamic; or a reference reader: bam or polarsbio), one assay, one channel count 
 --phase epochs  builds the loader from nothing (fresh directories under
                 --work), then draws one whole epoch, timed, and then draws
                 for --seconds more: setup, first-epoch and steady-state
-                samples/s in one cell, the comparison the three modes are
-                weighed on. The cached mode fills its store in the first
+                samples/s in one cell, the comparison the loaders are
+                weighed on. An on_draw cache fills its store in the first
                 epoch and serves from it after.
 
 The pileup loader's setup cell names its track directory, under --work,
 only so its drain cells can reuse what it piled up. Piling up into the
-scratch directory a call without one uses is the same work.
+default track directory, or into a scratch one, is the same work.
 
 The report goes to --out as JSON, rewritten as the run goes, so a run the
 OOM killer ends leaves its last measurements.
@@ -34,7 +36,8 @@ import os
 import shutil
 import time
 
-from bam_reader import LOADERS, REFERENCES, build_bam_loader, build_loader, load_dataset
+from bam_reader import build_bam_loader, build_loader, load_dataset
+from loaders import REFERENCES, loader_name
 from measure import Recorder
 
 import quadrat.loader
@@ -46,20 +49,22 @@ class StepTimer:
     `quadrat.loader.build_training_loader` calls these through its own module
     namespace, so replacing them there times each call without changing it:
 
-    pileup   ``resolve_alignments``: DataFusion piling every BAM up into tracks
-    select   ``readable_windows``, and ``window_group_sums`` or, in a dynamic
-             mode, ``_dynamic_windows``: which loci become windows, and the
-             per-peak totals the outlier test reads (in a dynamic mode, also
-             the readers' construction and, cached, the stores' first fill)
+    pileup   ``_prepared``: each source prepared, which for a ``whole`` source
+             is DataFusion piling every BAM up into tracks
+    select   ``readable_windows``, and ``source_totals`` or, where windows are
+             read as they are drawn, ``_drawn_windows``: which loci become
+             windows, and the per-peak totals the outlier test reads (there,
+             also the readers' construction and, on_draw, the stores' first
+             fill)
     cache    ``window_cache`` less the selection it runs inside it: grouping
-             the tracks' positions into the window cache
+             the sources' sites into the window cache
     """
 
     NAMES = {
-        "resolve_alignments": "pileup",
+        "_prepared": "pileup",
         "readable_windows": "select",
-        "window_group_sums": "select",
-        "_dynamic_windows": "select",
+        "source_totals": "select",
+        "_drawn_windows": "select",
         "window_cache": "window_cache",
     }
 
@@ -113,7 +118,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--loader", choices=LOADERS + REFERENCES, required=True)
+    p.add_argument("--loader", type=loader_name, required=True)
     p.add_argument("--phase", choices=["setup", "drain", "epochs"], required=True)
     p.add_argument("--assay", required=True)
     p.add_argument("--channels", type=int, required=True)
@@ -165,7 +170,7 @@ def main(argv=None):
                     args.assay,
                     args.channels,
                     workers,
-                    mode=args.loader,
+                    loader=args.loader,
                     cache_dir=cache,
                     track_dir=tracks,
                     verbose=True,

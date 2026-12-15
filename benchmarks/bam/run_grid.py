@@ -7,14 +7,19 @@ It runs in this order:
 1. The pileup loader's setup cell, which piles the BAMs up into a fresh
    work directory.
 2. Its drain cells, one per worker count.
-3. The uncached dynamic mode's drain cells, and the reference loaders'
+3. The ``dynamic`` loader's drain cells, and the reference loaders'
    (``bam`` and ``polarsbio``), which read every draw from the BAMs.
 4. Removing the work directory.
 
-The ``modes`` grids run instead one ``epochs`` cell per loader (the three
-alignment modes) and worker count, each from a fresh work directory: setup,
-first-epoch and steady-state samples/s, and peak memory, for each mode on
-the same grid.
+The ``modes`` and ``sources`` grids run instead one ``epochs`` cell per
+loader and worker count, each from a fresh work directory: setup,
+first-epoch and steady-state samples/s, and peak memory, for each loader on
+the same grid. A loader is a source and a cache choice, as bam_reader.py
+names them: the ``modes`` grids run the three named ones, and the
+``sources`` grids every pairing of a ``whole`` or ``regions`` source with
+a cache of ``eager``, ``on_draw`` or ``none``. ``--loaders`` runs any
+others on either, ``bigwig+eager`` among them where the manifest lists
+bigWigs.
 
 Each cell is `docker run --cpuset-cpus 0-(v-1) --cpus v --memory M
 --memory-swap M` (no swap). The cpuset matters: quadrat sizes DataFusion
@@ -30,6 +35,8 @@ Usage:
     python3 run_grid.py full --only spliced --dry-run
     python3 run_grid.py modes-smoke --memory 8g
     python3 run_grid.py modes --memory 8g
+    python3 run_grid.py sources-smoke --memory 8g
+    python3 run_grid.py sources --memory 8g --loaders bigwig+eager bigwig+none
 """
 
 import argparse
@@ -39,13 +46,13 @@ import subprocess
 import sys
 import time
 
+from loaders import LOADERS, PAIRINGS, REFERENCES, loader_name
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 IMAGE = "quadrat-bambench"
 ASSAYS = ["five_prime", "midpoint", "span", "spliced"]
-# Copied rather than imported from bam_reader: this script runs on the host,
-# where quadrat need not be installed, and bam_reader imports it.
-LOADERS = ["pileup", "dynamic_cached", "dynamic"]
-REFERENCES = ["bam", "polarsbio"]
+LOADERS = list(LOADERS)
+REFERENCES = list(REFERENCES)
 GRIDS = {
     "smoke": dict(
         assays=["five_prime", "spliced"], channels=[1, 4], vcpus=[1, 4], workers=[0, 2]
@@ -65,7 +72,7 @@ GRIDS = {
         workers=[],
         peaks=[5000, 10000, 20000, 40000],
     ),
-    # The three alignment modes on one grid: one epochs cell per mode.
+    # The three named loaders on one grid: one epochs cell per loader.
     "modes-smoke": dict(
         assays=["five_prime", "spliced"],
         channels=[2],
@@ -79,6 +86,23 @@ GRIDS = {
         vcpus=[4],
         workers=[0, 4],
         epochs=True,
+    ),
+    # Every pairing of a source and a cache on one grid, likewise.
+    "sources-smoke": dict(
+        assays=["five_prime", "spliced"],
+        channels=[2],
+        vcpus=[2],
+        workers=[2],
+        epochs=True,
+        loaders=PAIRINGS,
+    ),
+    "sources": dict(
+        assays=ASSAYS,
+        channels=[1, 4, 16],
+        vcpus=[4],
+        workers=[0, 4],
+        epochs=True,
+        loaders=PAIRINGS,
     ),
 }
 
@@ -110,7 +134,8 @@ def run_cell(args, name, vcpus, work, cell_args, dataset):
             data = json.load(f)
         if "outcome" in data:
             return data
-    container = "qbam-" + name
+    # Docker allows no ``+`` in a container's name, and a loader's has one.
+    container = "qbam-" + name.replace("+", "-")
     cmd = [
         "run",
         "--name",
@@ -227,9 +252,10 @@ def main(argv=None):
         "--loaders",
         nargs="*",
         default=None,
-        choices=LOADERS + REFERENCES,
-        help="default: the three modes on a modes grid, every loader otherwise "
-        "(dynamic_cached runs on the modes grids alone)",
+        type=loader_name,
+        help="default: the grid's own on a modes or sources grid, every named "
+        "loader and reference otherwise (only pileup, dynamic and the "
+        "references have drain cells)",
     )
     # Named volumes, on the Docker VM's own disk: a bind mount from macOS goes
     # through virtiofs, which would distort the file reads being measured.
@@ -244,7 +270,7 @@ def main(argv=None):
     p.add_argument(
         "--work",
         default="qbam-work",
-        help="volume for the pileup loader's tracks and cache, and the cached mode's stores",
+        help="volume for a whole source's tracks, the window cache and an on_draw cache's stores",
     )
     p.add_argument("--memory", default="32g")
     p.add_argument(
@@ -258,8 +284,9 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args(argv)
     if args.loaders is None:
-        args.loaders = (
-            LOADERS if GRIDS[args.grid].get("epochs") else LOADERS + REFERENCES
+        args.loaders = GRIDS[args.grid].get(
+            "loaders",
+            LOADERS if GRIDS[args.grid].get("epochs") else LOADERS + REFERENCES,
         )
 
     for assay, channels, vcpus, workers, peaks in series(args.grid):

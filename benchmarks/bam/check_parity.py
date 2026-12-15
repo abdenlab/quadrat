@@ -1,14 +1,16 @@
 #!/usr/bin/env python
-"""Check that the three alignment modes draw the same batches, byte for byte.
+"""Check that every source and cache choice draws the same batches, byte for byte.
 
-For each assay, builds quadrat's loader over the first --channels BAMs in
-each of the three alignment modes, with one seed and fresh directories, and
-compares the first --batches batches of two epochs, every tensor's bytes.
-The second epoch is where the cached mode serves from its store the windows
-the first drew; the peaks it serves from the store from the first epoch on,
-the totals having read them before it.
+For each assay, builds quadrat's loader over the first --channels BAMs as
+each of --loaders (by default every pairing of a ``whole`` or ``regions``
+source with a cache of ``eager``, ``on_draw`` or ``none``, as bam_reader.py
+names them), with one seed and fresh directories, and compares the first
+--batches batches of two epochs, every tensor's bytes, against the first
+loader's. The second epoch is where an on_draw cache serves from its store
+the windows the first drew; the peaks it serves from the store from the
+first epoch on, the totals having read them before it.
 Exits non-zero on any difference; run it before the grid, which does not
-run it itself, so no grid is timed on modes that disagree.
+run it itself, so no grid is timed on loaders that disagree.
 
 With --reference bam (pysam) or polarsbio, also holds the pileup's window cache
 against that reference reader draw for draw over epoch 0's plan, mirrored
@@ -24,14 +26,17 @@ import shutil
 import time
 
 import numpy
-from bam_reader import (
-    LOADERS,
-    REFERENCES,
-    assay_inputs,
-    build_loader,
-    load_dataset,
-    reference_reader,
-)
+from bam_reader import assay_inputs, build_loader, load_dataset, reference_reader
+from loaders import CACHES, REFERENCES, loader_name
+
+#: The loaders compared by default: both ways of piling the BAMs up, under
+#: every cache choice, the default loader first.
+PARITY_LOADERS = ["pileup"] + [
+    "{}+{}".format(source, cache)
+    for source in ("whole", "regions")
+    for cache in CACHES
+    if (source, cache) != ("whole", "eager")
+]
 
 
 def stream(loader, batches, epochs=2):
@@ -46,56 +51,58 @@ def stream(loader, batches, epochs=2):
     return out
 
 
-def check(ds, assay, channels, batches, work):
+def check(ds, assay, channels, batches, work, loaders):
     streams = {}
-    for mode in LOADERS:
-        root = os.path.join(work, "parity-{}-{}".format(assay, mode))
+    for name in loaders:
+        root = os.path.join(work, "parity-{}-{}".format(assay, name))
         shutil.rmtree(root, ignore_errors=True)
         t0 = time.perf_counter()
-        loader = build_loader(
+        built_loader = build_loader(
             ds,
             assay,
             channels,
             num_workers=0,
-            mode=mode,
+            loader=name,
             cache_dir=os.path.join(root, "cache"),
             track_dir=os.path.join(root, "tracks"),
         )
         built = time.perf_counter() - t0
         t0 = time.perf_counter()
-        streams[mode] = stream(loader, batches)
+        streams[name] = stream(built_loader, batches)
         drawn = time.perf_counter() - t0
         print(
             "{:<11} {:<15} built in {:6.1f}s, {} batches drawn in {:6.1f}s, "
             "{} peaks, {} negatives".format(
                 assay,
-                mode,
+                name,
                 built,
-                len(streams[mode]),
+                len(streams[name]),
                 drawn,
-                loader.dataset.n_peaks,
-                loader.dataset.n_negatives,
+                built_loader.dataset.n_peaks,
+                built_loader.dataset.n_negatives,
             ),
             flush=True,
         )
         shutil.rmtree(root, ignore_errors=True)
-    want = streams["pileup"]
-    for mode in LOADERS[1:]:
-        got = streams[mode]
+    want = streams[loaders[0]]
+    for name in loaders[1:]:
+        got = streams[name]
         if len(got) != len(want):
             raise SystemExit(
-                "{}: {} drew {} batches, pileup {}".format(
-                    assay, mode, len(got), len(want)
+                "{}: {} drew {} batches, {} {}".format(
+                    assay, name, len(got), loaders[0], len(want)
                 )
             )
         for n, (a, b) in enumerate(zip(want, got)):
             if a != b:
                 raise SystemExit(
-                    "{}: {} batch {} differs from pileup's".format(assay, mode, n)
+                    "{}: {} batch {} differs from {}'s".format(
+                        assay, name, n, loaders[0]
+                    )
                 )
     print(
-        "{:<11} ok  {} batches over 2 epochs, byte-identical in all three modes".format(
-            assay, len(want)
+        "{:<11} ok  {} batches over 2 epochs, byte-identical in all {} loaders".format(
+            assay, len(want), len(loaders)
         ),
         flush=True,
     )
@@ -112,7 +119,7 @@ def check_reference(ds, assay, channels, draws, work, kind):
         assay,
         channels,
         num_workers=0,
-        mode="pileup",
+        loader="pileup",
         cache_dir=os.path.join(root, "cache"),
         track_dir=os.path.join(root, "tracks"),
     )
@@ -192,12 +199,19 @@ def main(argv=None):
     p.add_argument("--assays", nargs="*", default=None)
     p.add_argument("--channels", type=int, default=2)
     p.add_argument("--batches", type=int, default=40, help="per epoch")
+    p.add_argument(
+        "--loaders",
+        nargs="+",
+        type=loader_name,
+        default=PARITY_LOADERS,
+        help="the loaders compared, each against the first; default: %(default)s",
+    )
     p.add_argument("--reference", choices=["none", *REFERENCES], default="none")
     p.add_argument("--draws", type=int, default=2000, help="per reference check")
     args = p.parse_args(argv)
     ds = load_dataset(args.data)
     for assay in args.assays or list(ds["assays"]):
-        check(ds, assay, args.channels, args.batches, args.work)
+        check(ds, assay, args.channels, args.batches, args.work, args.loaders)
         if args.reference != "none":
             kind = reference_reader(args.reference)
             check_reference(ds, assay, args.channels, args.draws, args.work, kind)
