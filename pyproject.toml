@@ -58,12 +58,12 @@ dependencies = [
 ]
 
 # The engine. polars-bio reads the alignments and giql transpiles the
-# interval joins, so anything that joins intervals needs this extra,
-# e.g., the pileup's aggregate, the window cache's grouping, or the
-# exclusion of windows by region. Reading a track or a reference by
-# coordinate joins nothing, and the base install does it one window at
-# a time. polars and pyfaidx are base dependencies because the
-# per-window readers need them.
+# interval joins, so anything that reads alignments or joins intervals
+# needs this extra, e.g., the pileup's aggregate, or the exclusion of
+# windows by region. Reading a track, a bigWig or a reference joins
+# nothing, by coordinate or grouped by window, and the base install
+# does it. polars and pyfaidx are base dependencies because the
+# readers of tracks and of the reference need them.
 [project.optional-dependencies]
 pileup = [
     "polars-bio>=0.35.1",

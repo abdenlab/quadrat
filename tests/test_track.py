@@ -32,7 +32,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from quadrat import Aggregate, EngineOptionWarning, stores, tables
+from quadrat import Aggregate, EngineOptionWarning, sources, tables
 from quadrat import pileup as pileup_pkg
 from quadrat.pileup import track
 from quadrat.pileup.aggregate import DEFAULT_EXCLUDE_FLAGS
@@ -1075,7 +1075,7 @@ def test_pileup_alignments_should_read_a_clipped_span_as_depth_inside_its_contig
     )
 
     # Assert
-    store = stores.TrackStore(paths)
+    store = sources.TrackStore(paths)
     depth = oracle_depth(
         overhang_corpus.bams,
         TWO_CONTIGS,

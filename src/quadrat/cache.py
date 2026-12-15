@@ -1,29 +1,31 @@
 """The sparse window cache, the grouping that fills it, and its entries on disk.
 
 Provides `WindowSignalCache`, `group_track` that produces the arrays a
-cache holds within a memory budget, `window_group_sums` for
-per-window totals over the same rows, the
-functions that key, write and read a persisted entry, `window_cache`
-that reads an entry or builds it, `joint_windows` that lays peaks and
-negatives out as one window set, `resolve_memory_budget` that resolves
-the bytes a process may use, `resolve_residency` that resolves where a
-cache whose size nothing weighs keeps its arrays, `default_cache_dir` and `make_scratch_dir`
+cache holds within a memory budget, `window_group_sums`,
+`source_totals` and `pooled_totals` for per-window totals of the same
+sources, the functions that key, write and read a persisted entry,
+`window_cache` that reads an entry or builds it, `joint_windows` that
+lays peaks and negatives out as one window set,
+`resolve_memory_budget` that resolves the bytes a process may use,
+`resolve_residency` that resolves where a cache whose size nothing
+weighs keeps its arrays, `default_cache_dir` and `make_scratch_dir`
 that decide where entries and scratch directories go, `hash_reference`
-and `file_stamp` that a key folds a reference and a file in with,
-`owned_scratch_dir` that makes a scratch directory reaped at exit,
-`SiteReader`, the reader interface every reader of a window's sites
-answers through, and `require_windows`, `require_index`,
-`require_perm`, `channel_groups`, `track_list`, `window_columns`, `coverage_sites`,
-`count_sites`, `rows_window_totals` and `scatter_sites`, the argument checks, the
-window decomposition, the counts, coverage and totals a window holds, and
-the draw this package's readers of window sets share.
+that a key folds a reference in with, `owned_scratch_dir` that makes a
+scratch directory reaped at exit, `SiteReader`, the reader interface
+every reader of a window's sites answers through, and
+`require_windows`, `require_index`, `require_perm`, `channel_groups`,
+`window_columns` and `scatter_sites`, the argument checks, the window
+decomposition and the draw this package's readers of window sets
+share.
+
+Every channel is read through a `quadrat.sources.SignalSource`; nothing
+here knows what a source reads from.
 
 Everything here is package-internal: no name carries a ``# public``
 marker and none is re-exported from `quadrat`.
 """
 
 import atexit
-import collections.abc
 import contextlib
 import dataclasses
 import functools
@@ -33,39 +35,35 @@ import multiprocessing
 import os
 import re
 import shutil
-import sys
 import tempfile
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import numpy
 
 from quadrat._engine import (
-    TRACK_TABLE,
-    WINDOWS_TABLE,
     fspath_or_none,
     import_on_first_use,
     item_list,
     n_cpus,
-    registered_frames,
     require_integer,
-    transpile_intervals,
 )
 from quadrat.pileup.plan import memory_budget_and_source
 from quadrat.rules import as_exclusions, as_jitter
-from quadrat.stores import (
-    BIGWIG_CHUNK_BYTES,
-    ProcessLocalHandles,
-    SequenceStore,
-    bigwig_windows,
-    chrom_track,
-    coverage_levels,
-    coverage_runs,
-    open_track,
+from quadrat.sources import (
+    SITE_DTYPES,
+    SignalSource,
+    SourceStack,
+    as_source,
+    as_sources,
+    by_contig,
+    framed_key,
+    leaves,
+    path_key,
+    site_order,
+    track_list,
 )
+from quadrat.stores import BIGWIG_CHUNK_BYTES, ProcessLocalHandles, SequenceStore
 from quadrat.tables import (
-    BIGWIG,
-    COUNTS,
-    COVERAGE_DELTAS,
     MANIFEST_VERSION,
     commit_directory,
     read_manifest,
@@ -145,32 +143,29 @@ _ARRAY_NAMES = tuple(name for name, _, _ in _ARRAY_WIDTHS)
 
 _NPY_HEADER_BYTES = 128
 
-#: The widths `group_track` holds a site at between grouping and
-#: filling the result: window index, offset, value and channel, the
-#: last three being the widths ``pos``, ``val`` and ``chan`` are
-#: written at.
-_SITE_DTYPES = (numpy.int64, numpy.int32, numpy.float32, numpy.int16)
+#: The most sources that set ``concurrent`` a grouping or a total reads
+#: at once. Either reads fewer where its budget or the cores this
+#: process may use hold fewer, as `_build_sizes` fits them; what each
+#: holds while it reads is in `group_track`'s docstring.
+_READS_AT_ONCE = 8
 
-#: The most bigWig channels a grouping or a total reads at once. Either
-#: reads fewer where its budget or the cores this process may use hold
-#: fewer, as `_build_sizes` fits them; what each holds while it
-#: reads is in `group_track`'s docstring.
-_BIGWIG_CHANNELS_AT_ONCE = 8
+#: The most threads one of those reads is given. A reader's buffers
+#: grow with its threads, as figwig's do, up to 256 decompressed data
+#: blocks a thread, so sizing this to the cores left over would let
+#: them grow with the machine; capped, they are bounded by these two
+#: constants rather than by the core count.
+_THREADS_PER_READ = 8
 
-#: The most threads figwig decodes one channel's reads on. figwig holds
-#: up to 256 decompressed data blocks per thread, so sizing this to the
-#: cores left over would let its buffers grow with the machine; capped,
-#: they are bounded by these two constants rather than by the core count.
-_FIGWIG_THREADS_PER_CHANNEL = 8
+#: How many sources that set ``concurrent`` a grouping or a total reads
+#: before it releases them; `_concurrent_groups` says why they are read
+#: a group at a time.
+_SOURCES_PER_GROUP = 32
 
-#: How many bigWig channels a grouping or a total opens readers for at
-#: a time; `_bigwig_groups` says why readers are made a group at a time.
-_BIGWIG_CHANNELS_PER_GROUP = 32
-
-#: What one bigWig channel holds while it reads, besides its sites: a
-#: chunk, its mask at a quarter of its size, and figwig's buffers, as
-#: `group_track` itemises them.
-_BIGWIG_READ_BYTES = BIGWIG_CHUNK_BYTES * 5 // 4 + (64 << 20)
+#: What one read of a source that sets ``concurrent`` is allowed to
+#: hold, besides its sites: for a bigWig, a chunk, its mask at a
+#: quarter of its size, and figwig's buffers, as `group_track` itemises
+#: them.
+_CONCURRENT_READ_BYTES = BIGWIG_CHUNK_BYTES * 5 // 4 + (64 << 20)
 
 #: The share of the memory budget a grouping holds, whether
 #: `window_cache` is given the budget or reads it. The rest is the
@@ -192,11 +187,6 @@ _UNKNOWN_BUDGET_BYTES = 4 << 30
 #: what its build held.
 _RESIDENT_SHARE = _BUILD_SHARE
 
-#: The most rows `rows_window_totals` gathers at once for a channel of
-#: counts, over the windows it totals together: 32 MiB of ``float64``
-#: weights and about twice that of ``int64`` indices.
-_TOTALS_ROWS = 1 << 22
-
 #: The exit hook `owned_scratch_dir` registered for each scratch
 #: directory this process owns, by path, so a directory removed early
 #: drops its hook rather than leaving it registered until exit. A live
@@ -213,6 +203,14 @@ _ORDERING_BYTES_PER_SITE = 42
 #: The bytes `_open_array` writes zeros in where it cannot allocate a
 #: file's blocks without writing them.
 _ZERO_FILL_BYTES = 1 << 20
+
+#: The refusal of an input a key cannot hold.
+_NO_KEY = (
+    "a persisted window cache is keyed by files, so every item "
+    "of `{}` must be a str, bytes or os.PathLike; got {}. An "
+    "input held in memory has no key: pass cache_dir=False to "
+    "build without an entry."
+)
 
 #: The bounds a control is grouped over, i.e., the input window, where
 #: `group_track` defaults to the output window a signal is grouped
@@ -251,7 +249,7 @@ class SiteReader(ProcessLocalHandles):
     answers `windows` and `window` from them, the reader interface
     `quadrat.dataset.LocusDataset` reads signal through.
     `WindowSignalCache` slices its arrays, and `quadrat.dynamic`'s
-    readers pile up or keep their windows' sites.
+    readers read their windows' sites from their sources, or keep them.
 
     Handles a subclass opens are kept per process, as
     `quadrat.stores.ProcessLocalHandles` keeps them.
@@ -263,7 +261,7 @@ class SiteReader(ProcessLocalHandles):
         The form `quadrat.dataset.LocusDataset` reads a fetch through:
         every draw's window is read in one call to ``read_sites``, so a
         reader that reads several windows for the cost of one, as
-        `quadrat.dynamic.AlignmentWindows` does, is read once a fetch.
+        `quadrat.managed.AlignmentRegions` does, is read once a fetch.
         ``perm`` is checked once for the call and applied to the
         mirrored draws alone, each draw read as `window` states.
 
@@ -467,16 +465,14 @@ class WindowSignalCache(SiteReader):
     ):
         """Group ``tracks`` over ``windows`` and hold the result.
 
-        The grouping is `group_track`'s, and as it states may need the
-        ``pileup`` extra and is unsupported concurrently in one process.
-        A mapped cache's arrays are grouped straight into its scratch
+        The grouping is `group_track`'s. A mapped cache's arrays are grouped straight into its scratch
         directory, the files `write_cache_arrays` writes for the same
         arrays, and never held, and the directory lives as long as
         `from_arrays` states a scratch directory does; an in-memory
         cache holds what `group_track` answers.
 
         :param windows: As `group_track` takes it.
-        :param tracks: One track per channel, in channel order, as
+        :param tracks: One entry per source, in channel order, as
             `group_track` takes them.
         :param bound_columns: The window's start and end column names.
         :param residency: ``"memory"``, ``"mapped"``, or ``None`` to
@@ -499,11 +495,11 @@ class WindowSignalCache(SiteReader):
         """
 
         residency = resolve_residency(residency)
-        tracks = _checked_tracks("WindowSignalCache.build", "tracks", tracks)
+        sources = _checked_sources("WindowSignalCache.build", "tracks", tracks)
         require_windows("WindowSignalCache.build", windows)
         budget = _checked_budget(budget)
         return _built_cache(
-            windows, _open_frames(tracks), bound_columns, residency, scratch_dir, budget
+            windows, sources, bound_columns, residency, scratch_dir, budget
         )[0]
 
     @classmethod
@@ -705,8 +701,8 @@ class _GroupingReport(object):
     #: The bytes the grouping was sized to.
     budget: int
 
-    #: How many bigWig channels were read at once, fitted to the budget
-    #: and the cores; ``0`` where no channel is a bigWig.
+    #: How many sources that set ``concurrent`` were read at once,
+    #: fitted to the budget and the cores; ``0`` where there is none.
     channels_at_once: int
 
     #: The sites a run was flushed at.
@@ -715,7 +711,7 @@ class _GroupingReport(object):
     #: The most sites a block was sized to hold.
     block_sites: int
 
-    #: How many groups the bigWig channels were read in.
+    #: How many groups those sources were read in.
     channel_groups: int
 
     #: How many runs were spilled.
@@ -732,7 +728,7 @@ class _Spill(object):
     """Hold runs of ordered sites in files in a scratch directory, and merge them into the result.
 
     A run is one contig's sites for some of its channels, every site of
-    a channel on the contig in the one run, ordered as `_site_order`
+    a channel on the contig in the one run, ordered as `quadrat.sources.site_order`
     orders them. Its offsets, values and channels are appended to three
     files at the widths the result keeps, and the cumulative count of
     its sites per window on the contig to a fourth, from which the
@@ -750,7 +746,7 @@ class _Spill(object):
 
     #: The files a run is appended to, by name and dtype: the three
     #: site columns at the widths the result keeps, and the bounds.
-    _FILES = tuple(zip(("offset", "value", "chan"), _SITE_DTYPES[1:])) + (
+    _FILES = tuple(zip(("offset", "value", "chan"), SITE_DTYPES[1:])) + (
         ("bounds", numpy.int64),
     )
 
@@ -797,8 +793,8 @@ class _Spill(object):
         emptied here, so the caller's list lets go of the sites before
         any of them is put in order. ``rows`` are the contig's window
         rows, ascending. ``ties`` says whether two of the sites may
-        share a window, an offset and a channel, which only a channel of
-        counts can make.
+        share a window, an offset and a channel, which a source that
+        sets ``distinct`` promises its own do not.
         """
 
         chrom = str(chrom)
@@ -858,7 +854,7 @@ class _Spill(object):
 
         .. rubric:: Implementation notes
 
-        A block is ordered by a stable sort on `_site_order`'s key with
+        A block is ordered by a stable sort on `quadrat.sources.site_order`'s key with
         no check for ties, because sites sharing a key are of one
         channel, and so of one run, which ordered them by value; the
         stable sort keeps that order.
@@ -871,7 +867,7 @@ class _Spill(object):
             numpy.save(os.path.join(self._directory, "offsets.npy"), offsets)
             outputs = [
                 _open_array(os.path.join(self._directory, name + ".npy"), dtype, total)
-                for name, dtype in zip(_ARRAY_NAMES[1:], _SITE_DTYPES[1:])
+                for name, dtype in zip(_ARRAY_NAMES[1:], SITE_DTYPES[1:])
             ]
             offset_column, value_column, chan_column, bounds = self._columns()
 
@@ -942,7 +938,7 @@ class _Spill(object):
         """Order one block's sites and write each to its slot in ``outputs``.
 
         A block drawn from one run is in order already, since a run was
-        put in `_site_order`'s order and a block is consecutive windows
+        put in `quadrat.sources.site_order`'s order and a block is consecutive windows
         of it, so it is written as it is.
         """
 
@@ -989,9 +985,9 @@ def default_cache_dir(kind="windows"):
     reference, which grow with the positions its alignments cover. The
     key holds the package's version, so each release piles every
     specification up again and leaves the earlier entries in place.
-    The stores a cached dynamic loader keeps, as
+    The stores a loader filling its cache as it draws keeps, as
     `quadrat.dynamic.FilledWindows` keeps them, sit beside the window
-    entries, one per key `quadrat.dynamic.AlignmentWindows.key` states,
+    entries, one per key `quadrat.dynamic.SourceWindows.key` states,
     and grow with the windows drawn; their key holds the version too.
     There is no eviction, no age limit and no size cap, deliberately:
     a retention policy for someone else's disk is the caller's to set,
@@ -1007,8 +1003,8 @@ def default_cache_dir(kind="windows"):
     entries with it.
 
     :param kind: ``"windows"`` for window cache entries, and the
-        cached dynamic loader's stores, or ``"tracks"`` for managed
-        track entries.
+        stores of a loader filling its cache as it draws, or
+        ``"tracks"`` for managed track entries.
     :returns: The directory, as a `str`. It is not created.
     :raises ValueError: if ``kind`` is neither.
     """
@@ -1134,20 +1130,27 @@ def window_cache_key(
     ``signals`` and ``controls`` is part of the identity because it is
     the channel axis.
 
-    Every input is a file, and one held in memory, whether a locus
-    set, an exclusion list or a track, is refused rather than keyed.
-    A single file, a Parquet table or a bigWig, is keyed by its path
-    and its size and modification time, not its bytes, so one rewritten
-    in place to the same size within the same modification time is not
+    Every locus set and exclusion list is a file, and one held in
+    memory is refused rather than keyed. A channel is keyed as its
+    source keys it, as `quadrat.sources.SignalSource.key` states, and a
+    source with no key, a track held in memory among them, is refused.
+    Each source's key is folded in as `quadrat.sources.framed_key`
+    frames it. A path is keyed as `quadrat.sources.path_key` keys it,
+    without being opened: a single file, a Parquet file or a bigWig, by
+    its path and its size and modification time, and a track directory
+    by its path, its record and the size and modification time of every
+    Parquet file in it, never by their bytes. So a file rewritten in
+    place to the same size within the same modification time is not
     noticed; give a rewritten file a new name or a new modification
     time.
 
     The reference is folded in as `hash_reference` states, indexed
     first.
 
-    :param signals: The signal tracks, in channel order, as
-        `track_list` takes them, each a path. A single path is refused
-        rather than read as one track.
+    :param signals: The signal channels, in channel order, as
+        `quadrat.sources.track_list` takes them, each a path or a
+        `quadrat.sources.SignalSource`, prepared. A single path is
+        refused rather than read as one track.
     :param sequences: The reference, as a `str`, `bytes` or
         `os.PathLike`, indexed as stated above.
     :param peaks: The peak locus file, as a `str`, `bytes` or
@@ -1184,9 +1187,11 @@ def window_cache_key(
         from the same inputs over different windows are different
         entries.
     :returns: The key, as a hex `str`.
-    :raises TypeError: if ``sequences`` is not a path; if a locus set,
-        an exclusion list or a track is given as anything but a path; if
-        ``signals`` or ``controls`` is anything `track_list` refuses; or
+    :raises TypeError: if ``sequences`` is not a path; if a locus set
+        or an exclusion list is given as anything but a path; if a
+        channel is neither a path nor a source with a key; if
+        ``signals`` or ``controls`` is anything
+        `quadrat.sources.track_list` refuses; or
         for a ``max_jitter`` `quadrat.rules.as_jitter` refuses by type.
     :raises ValueError: for a ``max_jitter`` `quadrat.rules.as_jitter`
         refuses by value.
@@ -1261,8 +1266,9 @@ def window_cache_key(
     for label, tracks in (("signals", signals), ("controls", controls)):
         digest.update(label.encode())
         listed = [] if tracks is None else track_list("window_cache_key", label, tracks)
-        for path in _key_paths(label, listed):
-            _hash_track(digest, path)
+        for track in listed:
+            for key in _channel_keys(label, track):
+                digest.update(framed_key(key).encode())
 
     return digest.hexdigest()
 
@@ -1307,22 +1313,6 @@ def hash_reference(digest, reference):
     # reference is a repr naming no file, and every absent index
     # hashes alike, so two genomes would collide.
     _hash_file(digest, reference + ".fai")
-
-
-def file_stamp(path):
-    """Return a file's size and modification time, as the text a key folds in.
-
-    What a key holds for a file it does not hash by content, as
-    `window_cache_key` holds a track's Parquet files.
-
-    :param path: The file, as a `str`.
-    :returns: ``"<size>:<mtime_ns>"``.
-    :raises OSError: if the file cannot be stat'd, `FileNotFoundError`
-        included.
-    """
-
-    info = os.stat(path)
-    return "{}:{}".format(info.st_size, info.st_mtime_ns)
 
 
 def read_window_cache(cache_dir, key, residency=None):
@@ -1539,9 +1529,8 @@ def window_cache(
     The signals are grouped over each window's ``bound_columns`` and
     the controls over its ``in_start`` and ``in_end``.
 
-    A hit needs nothing of the ``pileup`` extra. A build needs it where
-    `group_track` states it does, and is unsupported concurrently in
-    one process, as `group_track` states.
+    A hit reads no source. A build needs whatever its sources' reads
+    need, the ``pileup`` extra included where one states it does.
 
     Whatever ``windows_factory`` raises on a build propagates, and so
     does whatever `group_track` raises for the tracks -- a track that
@@ -1555,7 +1544,7 @@ def window_cache(
         the columns `quadrat.loci.load_windows` returns, and whatever
         the caller wants back from a build. Called once, and only where
         no entry is read.
-    :param signals: One track per signal channel, in channel order, as
+    :param signals: One entry per signal source, in channel order, as
         `group_track` takes them. Read only where no entry is.
     :param controls: The same for the controls, or ``None``.
     :param cache_dir: The directory holding entries, or ``None`` for
@@ -1569,8 +1558,8 @@ def window_cache(
     :param verbose: Whether to print where the caches are held and why,
         on a hit and on a build; and whether a build prints, for the
         signals and for the controls, the budget its grouping was sized
-        to and how it split the work: the bigWig channels read at once
-        and the groups they were read in, the runs spilled, the sites a
+        to and how it split the work: the sources read at once, where
+        any sets ``concurrent``, and the groups they were read in, the runs spilled, the sites a
         run is flushed at and the bytes the runs took, and the blocks
         merged and the sites a block is sized to. A run or a block may
         hold more than that, as `group_track` states.
@@ -1652,27 +1641,25 @@ def window_cache(
     if controls is not None:
         kinds.append(("control", controls, _CONTROL_BOUND_COLUMNS))
     kinds = [
-        (
-            kind,
-            _open_frames(_checked_tracks("window_cache", kind + "s", tracks)),
-            columns,
-        )
+        (kind, _checked_sources("window_cache", kind + "s", tracks), columns)
         for kind, tracks, columns in kinds
     ]
 
     reports = {}
     if key is not None:
 
-        def into(kind, frames, columns):
+        def into(kind, sources, columns):
             def fill(directory):
                 meta, reports[kind] = _group_into(
-                    directory, joint, frames, columns, budget
+                    directory, joint, sources, columns, budget
                 )
                 return meta
 
             return fill
 
-        fills = [(kind, into(kind, frames, columns)) for kind, frames, columns in kinds]
+        fills = [
+            (kind, into(kind, sources, columns)) for kind, sources, columns in kinds
+        ]
         if _commit_entry(cache_dir, key, peak_windows, negative_windows, fills):
             entry = read_window_cache(cache_dir, key, residency="mapped")
             if entry is not None:
@@ -1681,9 +1668,9 @@ def window_cache(
                 return entry[:2] + held(*entry[2:], owned=False) + (report,)
 
     caches = []
-    for kind, frames, columns in kinds:
+    for kind, sources, columns in kinds:
         cache, reports[kind] = _built_cache(
-            joint, frames, columns, "mapped", scratch_dir, budget
+            joint, sources, columns, "mapped", scratch_dir, budget
         )
         caches.append(cache)
     if verbose:
@@ -1871,174 +1858,6 @@ def scatter_sites(pos, val, chan, n_channels, jitter, length, reverse_complement
     return out
 
 
-def coverage_sites(read, scale, rows, starts, ends, channel):
-    """Return a contig's coverage at every base of its windows where it is not zero.
-
-    ``read`` is the contig's deltas as `quadrat.stores.chrom_track`
-    answers them, or any part of them that holds every record reaching
-    the windows, as `quadrat.dynamic` reads it, which sums to the same
-    coverage there; ``scale`` the track's, ``rows`` the windows on the
-    contig, indexing ``starts`` and ``ends``, and ``channel`` the
-    channel they are. Answers ``(index, offset, value, chan)`` at
-    `_SITE_DTYPES`, one entry per site: the window's row, the base's
-    offset from the window's start, the coverage there, and
-    ``channel``. Needs nothing the ``pileup`` extra installs.
-
-    .. rubric:: Implementation notes
-
-    The offsets are built by a running sum in ``int32`` rather than as
-    ``int64`` ramps less each run's start: every site steps one past
-    the last, and a run's first site steps from the previous run's last
-    offset to its own, so the sum at every site is that site's offset,
-    which a window's width bounds. One four-byte array a site replaces
-    three eight-byte ones.
-    """
-
-    positions, deltas = read
-    lo_bound = starts[rows]
-    window, left, right, level = coverage_runs(
-        positions, coverage_levels(deltas, scale), lo_bound, ends[rows]
-    )
-    # Only the covered runs become bases, which is what bounds the
-    # transient by the result rather than by every base of every window.
-    covered = level != 0
-    window, left, right, level = (
-        window[covered],
-        left[covered],
-        right[covered],
-        level[covered],
-    )
-    width = right - left
-    first = left - lo_bound[window]
-    offset = numpy.ones(int(width.sum()), dtype=numpy.int32)
-    if len(width):
-        heads = numpy.cumsum(width) - width
-        offset[heads] = first - numpy.concatenate(([0], first[:-1] + width[:-1] - 1))
-        numpy.cumsum(offset, dtype=numpy.int32, out=offset)
-    index_dtype, _, value_dtype, chan_dtype = _SITE_DTYPES
-    return (
-        numpy.repeat(rows[window].astype(index_dtype, copy=False), width),
-        offset,
-        numpy.repeat(level.astype(value_dtype), width),
-        numpy.full(len(offset), channel, dtype=chan_dtype),
-    )
-
-
-def count_sites(read, rows, starts, ends, channel):
-    """Return the counts a contig's rows put in each of its windows, as sites.
-
-    ``read`` is the contig's rows as `quadrat.stores.chrom_track`
-    answers them, or any part of them that holds every row inside the
-    windows, as `quadrat.dynamic` reads it; ``rows`` the windows on the
-    contig, indexing ``starts`` and ``ends``, and ``channel`` the
-    channel they are. Answers ``(index, offset, value, chan)`` at
-    `_SITE_DTYPES`, as `coverage_sites` does: every row inside a
-    window, at its offset from the window's start, its value cast to
-    ``float32`` as `group_track` holds a count. Needs nothing the
-    ``pileup`` extra installs.
-
-    .. rubric:: Implementation notes
-
-    `group_track` places a track's counts in their windows with an
-    interval join over a whole contig's rows, spilled to fit a memory
-    budget: machinery sized for a build, which costs a query plan a
-    call. A read places a fetch's windows' rows, already in memory and
-    ascending, so two searches a window do it, the ones
-    `rows_window_totals` makes, and the sites are the ones the join
-    answers, as the parity tests against the cache pin.
-    """
-
-    positions, values = read
-    lo, widths = _rows_inside(positions, starts[rows], ends[rows])
-    take = _taken(lo, widths)
-    index_dtype, offset_dtype, value_dtype, chan_dtype = _SITE_DTYPES
-    return (
-        numpy.repeat(rows.astype(index_dtype, copy=False), widths),
-        (positions[take] - numpy.repeat(starts[rows], widths)).astype(offset_dtype),
-        values[take].astype(value_dtype),
-        numpy.full(len(take), channel, dtype=chan_dtype),
-    )
-
-
-def rows_window_totals(read, signal, scale, starts, ends, chunk_rows=_TOTALS_ROWS):
-    """Return one channel's total over each of a contig's windows ``[starts, ends)``.
-
-    ``read`` is the contig's rows as `quadrat.stores.chrom_track`
-    answers them, or any part of them that holds every row inside the
-    windows and, for coverage, every record reaching them, as
-    `quadrat.dynamic` reads it: either answers the same totals, to the
-    bit. For counts, the sums run over the same rows in the same order.
-    For coverage, the level a window starts at is the same: the deltas
-    are whole numbers summed exactly before they are scaled, as
-    `quadrat.stores.coverage_levels` states, so those of records ending
-    before the window cancel to nothing and the rest are the same. A
-    channel of counts is totalled as the values of its rows inside each
-    window, added in position order; one of coverage as each run's
-    level times its width, the runs `quadrat.stores.coverage_runs` cuts.
-    Both in ``float64``. Needs nothing the ``pileup`` extra installs.
-
-    :param read: ``(positions, values)``, positions ascending.
-    :param signal: The track's signal, `quadrat.tables.COUNTS` or
-        `quadrat.tables.COVERAGE_DELTAS`.
-    :param scale: The track's ``scale``, applied to coverage.
-    :param starts: Each window's first base, as an ``int64`` array.
-    :param ends: Each window's end, likewise.
-    :param chunk_rows: The most rows of counts gathered at once, over
-        the windows totalled together, where no one window holds more;
-        the totals are the same whatever it is.
-    :returns: A ``float64`` array as long as ``starts``.
-    :raises ValueError: for any other signal.
-
-    .. rubric:: Implementation notes
-
-    A count total is a sum over the window's own rows rather than a
-    difference of prefix sums over the contig, so a reader of part of a
-    contig totals a window exactly as a reader of all of it does; a
-    difference of prefix sums depends on every row before the window,
-    and with fractional values its last bit does too. `numpy.bincount`
-    adds each bin's weights one after another in input order. The
-    windows are totalled a run of them at a time, holding at most
-    ``chunk_rows`` rows between them where no one window holds more,
-    so overlapping windows that hold a row many times over cost memory
-    in proportion to the chunk and not to the contig; each window's sum
-    is the same whatever chunk it falls in.
-    """
-
-    positions, values = read
-    if signal == COVERAGE_DELTAS:
-        window, left, right, level = coverage_runs(
-            positions, coverage_levels(values, scale), starts, ends
-        )
-        return numpy.bincount(
-            window, weights=level * (right - left), minlength=len(starts)
-        )
-    if signal != COUNTS:
-        raise ValueError("A channel read as {!r} has no rows to total.".format(signal))
-    values = numpy.asarray(values, dtype=numpy.float64)
-    lo, widths = _rows_inside(positions, starts, ends)
-    totals = numpy.zeros(len(starts), dtype=numpy.float64)
-    ahead = numpy.cumsum(widths)
-    first = 0
-    while first < len(starts):
-        # At least one window a chunk, however many rows it holds.
-        last = max(
-            first + 1,
-            int(
-                numpy.searchsorted(
-                    ahead, ahead[first] - widths[first] + chunk_rows, side="right"
-                )
-            ),
-        )
-        part = widths[first:last]
-        totals[first:last] = numpy.bincount(
-            numpy.repeat(numpy.arange(last - first), part),
-            weights=values[_taken(lo[first:last], part)],
-            minlength=last - first,
-        )
-        first = last
-    return totals
-
-
 def channel_groups(channel_group_sizes, n_channels, label="channels"):
     """Return the group each channel pools into, refusing sizes that do not cover the channels.
 
@@ -2064,75 +1883,6 @@ def channel_groups(channel_group_sizes, n_channels, label="channels"):
     return group_of
 
 
-def track_list(caller, label, tracks):
-    """Return a one-track-per-channel argument as a list, refusing a single track.
-
-    The elements are not looked at: each is refused or read by
-    `quadrat.stores.open_track` when it is opened.
-
-    :param caller: The name of the function the tracks were given to,
-        for the message.
-    :param label: The name of the argument they were given as.
-    :param tracks: A sequence of tracks, one per channel, in channel
-        order: a `list`, a `tuple`, or any other iterable that yields
-        its elements in an order of its own, a generator included. It
-        is walked once.
-    :returns: The tracks, as a `list`.
-    :raises TypeError: if ``tracks`` is itself a path, i.e., a `str`,
-        `bytes` or `os.PathLike`; itself a frame, polars or pandas; or
-        a `set`, a `frozenset` or a mapping, none of which states the
-        order its tracks are in.
-
-    .. rubric:: Implementation notes
-
-    This is where a track argument's answer to a single item is
-    decided, and it is the opposite of a locus argument's, for the
-    reason `quadrat._engine.item_list` gives. Tracks are taken as any
-    ordered iterable, and how many there are is the channel axis of everything
-    read from them, so one track is written ``[track]``, as
-    `quadrat.stores.TrackStore` also requires. It has to be refused by
-    type rather than left to fail, because every single track walks as
-    something: a path a character at a time, each character then
-    looked up as a track of its own, and a frame a column at a time.
-
-    A pandas frame is told by `sys.modules`, since one cannot have been
-    passed in without pandas already imported, and importing it here
-    would charge every grouping for a library it does not use.
-
-    A set is refused because it would be accepted otherwise and walk
-    in an order that changes between processes with the hash seed, so
-    the channel axis, the track an index names and the cache key would
-    all change with it and nothing would raise. A mapping walks as its
-    keys, which drops the tracks if they are its values.
-    """
-
-    polars = import_on_first_use("polars")
-    if fspath_or_none(tracks) is not None or isinstance(
-        tracks, (polars.DataFrame, polars.LazyFrame)
-    ):
-        raise TypeError(
-            "{} reads one track per channel: `{}` must be a sequence of "
-            "tracks, not a single one. Pass a one-element list for one "
-            "channel.".format(caller, label)
-        )
-    pandas = sys.modules.get("pandas")
-    if pandas is not None and isinstance(tracks, pandas.DataFrame):
-        raise TypeError(
-            "{} reads one track per channel: `{}` must be a sequence of "
-            "tracks, and a pandas DataFrame is neither that nor a track. "
-            "Pass a list of track paths or polars frames.".format(caller, label)
-        )
-    if isinstance(tracks, (set, frozenset, collections.abc.Mapping)):
-        raise TypeError(
-            "{} reads one track per channel, and the order of `{}` is the "
-            "channel axis: a {} states no order for its tracks. Pass a "
-            "list or a tuple in channel order.".format(
-                caller, label, type(tracks).__name__
-            )
-        )
-    return list(tracks)
-
-
 def window_columns(windows, bound_columns):
     """Return a window set's bounds, and its rows grouped by contig.
 
@@ -2145,8 +1895,8 @@ def window_columns(windows, bound_columns):
     :param bound_columns: Its start and end column names.
     :returns: ``(starts, ends, groups)``. ``starts`` and ``ends`` are
         ``int64`` over every window. ``groups`` pairs each contig with
-        the ascending row indices on it, in ascending order of contig
-        name, and is empty for an empty frame.
+        the ascending row indices on it, as
+        `quadrat.sources.by_contig` answers them.
 
     .. rubric:: Implementation notes
 
@@ -2155,13 +1905,8 @@ def window_columns(windows, bound_columns):
     Rust instead of one Python call per window -- about five times
     faster at every size measured.
 
-    The grouping is one stable ``argsort`` with the runs sliced out of
-    it, rather than a scan of the whole column per distinct contig.
-    That trades O(windows x contigs) for O(windows log windows): a
-    little slower at a two-dozen-contig locus set and nine times
-    faster at three hundred, which is the direction a scaffold-bearing
-    reference goes. The sort is stable, so the indices inside a run
-    stay ascending without re-sorting them.
+    The grouping is `quadrat.sources.by_contig`'s, which a source
+    splits a read by too.
     """
 
     lo_column, hi_column = bound_columns
@@ -2169,19 +1914,7 @@ def window_columns(windows, bound_columns):
     starts = numpy.asarray(windows[lo_column], dtype=numpy.int64)
     ends = numpy.asarray(windows[hi_column], dtype=numpy.int64)
 
-    if len(chroms) == 0:
-        return starts, ends, []
-
-    order = numpy.argsort(chroms, kind="stable")
-    ordered = chroms[order]
-    edges = numpy.flatnonzero(
-        numpy.concatenate(([True], ordered[1:] != ordered[:-1], [True]))
-    )
-    groups = [
-        (ordered[edges[index]], order[edges[index] : edges[index + 1]])
-        for index in range(len(edges) - 1)
-    ]
-    return starts, ends, groups
+    return starts, ends, by_contig(chroms)
 
 
 def group_track(
@@ -2192,41 +1925,28 @@ def group_track(
     scratch_dir=None,
     budget=None,
 ):
-    """Group every track's rows by the window they fall inside.
+    """Group every channel's sites by the window they fall inside.
 
     Keeps only what the windows cover, which is the point: the windows
     are known before any signal is read, so a locus set that touches a
-    quarter of the genome reads a quarter of the rows. A position
+    quarter of the genome reads a quarter of the signal. A position
     covered by two overlapping windows is stored once per window, and
     that duplication is the price of a read that needs no search.
 
-    Each channel is grouped as its track's kind says: a table as its
-    ``signal`` says, as `quadrat.read_manifest` states, or a bigWig. A
-    channel of counts holds a row per recorded position inside a window.
-    A channel of coverage deltas holds a row per base inside a window
-    where the coverage is not zero, the row's value being that coverage
-    as `quadrat.stores.coverage_levels` sums it, so it reads back as
-    per-base coverage like any other row. Coverage is therefore dense
-    inside a covered window: a channel of it costs up to one row per
-    base of every window, at the 10 bytes a row the result holds, so the
-    result is bounded by the windows times their width times the
-    channels of coverage, where counts are bounded by the positions
-    recorded. That is more than a dense ``float32`` array of the same
-    coverage would hold. Size a window set with coverage channels by
-    that bound rather than by the rows its tracks hold; a
-    `SiteReader.window` draw scatters every row of its window, so
-    it slows in the same proportion.
-
-    A bigWig channel holds a row per base inside a window whose
-    ``float32`` value is not all zero bits -- so a ``-0.0`` is a row,
-    and scatters back to the bytes a dense read holds -- and what that
-    costs is the bigWig's. One of 5' counts, as ``figwig bam2bw`` writes
-    for an ATAC experiment, is as sparse as the counts track of the same
-    reads. One of coverage or fold-change is dense inside its windows
-    and is bounded as a channel of coverage deltas is. Each read scans
-    the bigWig's whole index, so windows of many widths, or on many
-    contigs, cost many reads; `quadrat.stores.bigwig_windows` states how
-    many and what each costs.
+    Each channel is read through its `quadrat.sources.SignalSource`,
+    one `quadrat.sources.SignalSource.sites` of each source for the
+    windows on each contig, and holds a row per site the source
+    answers. What a site is, and so what a channel costs, is the
+    source's to state: `quadrat.sources.TrackSource` for a table of
+    counts, which is as sparse as the positions recorded, and for one
+    of coverage deltas, which is dense inside a covered window;
+    `quadrat.sources.BigWigSource` for a bigWig, which is as dense as
+    its values. A dense channel costs up to one row per base of every
+    window, at the 10 bytes a row the result holds, which is more than
+    a dense ``float32`` array of the same values would. Size a window
+    set with dense channels by that bound rather than by what its
+    sources hold; a `SiteReader.window` draw scatters every row of its
+    window, so it slows in the same proportion.
 
     **What a grouping holds is fitted to ``budget`` rather than to the
     result**, apart from the result itself, which this returns in
@@ -2234,9 +1954,10 @@ def group_track(
     read and merged into the result from there, so the disk holds about
     10 bytes a site beside the result while it works, and that is
     removed before this returns. Three things are fitted to the budget,
-    as `_build_sizes` sizes them. The bigWig channels read at once are
-    as many as half of it holds, up to eight and no more than the cores
-    this process may use, and at least one, each holding a chunk of
+    as `_build_sizes` sizes them. The sources that set ``concurrent``,
+    as a bigWig's does, are read as many at once as half of it holds,
+    up to eight and no more than the cores this process may use, and at
+    least one, each allowed what a bigWig's read holds: a chunk of
     dense ``float32`` as `quadrat.stores.bigwig_windows` bounds it,
     typically 64 MiB, a mask of a quarter of it, and figwig's buffers
     for its reads, about 64 MiB at the 32 KiB blocks ENCODE's bigWigs
@@ -2245,37 +1966,33 @@ def group_track(
     the budget where they leave less, and a block is sized to the whole
     budget, both at the cost a site has while it is put in order.
 
-    What is not fitted to it is these. A channel's sites on a contig
-    are read whole, at 26 bytes a site while a chunk of them is found
-    and 18 once found (about 400 MiB for a dense bigWig's channel over
+    What is not fitted to it is these. A source's sites on a contig
+    are read whole, at 26 bytes a site while a part of them is placed
+    and 18 once placed (about 400 MiB for a dense bigWig's channel over
     16,000 windows of 1,000 bases on one contig), so they are the
-    smallest unit a run takes, and as many of them as bigWig channels
-    are read at once, and one more, are held at a time. A channel of
-    coverage deltas reads its contig's delta rows whole, however few
-    sites its windows hold: 16 bytes a row held by polars as
-    `quadrat.stores.chrom_track` reads them, and 16 a row of numpy
-    while `quadrat.stores.coverage_levels` sums them, so 100 one-base
-    windows over a contig of 400,000 deltas peak at 6.4 MB of numpy
-    against at most 3,600 bytes for their sites. The first join of the
-    channels of counts on a contig is sized as though each row made one
-    site, so where windows overlap it can hand a run as many times its
-    size as a row has windows over it, and the join engine holds
-    buffers of its own beside it. A block takes at least one window, so
-    one window's sites over every channel are the smallest unit the
-    merge takes. A group's readers keep their data indexes, 32 bytes a
-    data block each, from each reader's first read until the group is
-    done: about 6.4 MB a reader for a bigWig of 200,000 blocks, for each
-    of a group's 32. And where the scratch directory is a tmpfs, the
-    spill, and a result written beside it, are memory. Below about 192
-    MiB, a budget with a bigWig channel is exceeded by one read's
-    buffers, the smallest run and the sites waiting to join it.
+    smallest unit a run takes, and as many of them as sources are read
+    at once, and one more, are held at a time. What a source holds
+    while it reads is its own: a table reads its contig's rows whole,
+    however few sites its windows hold, 16 bytes a row held by polars
+    as `quadrat.stores.chrom_track` reads them, and for coverage 16 a
+    row of numpy while `quadrat.stores.coverage_levels` sums them, so
+    100 one-base windows over a contig of 400,000 deltas peak at 6.4 MB
+    of numpy against at most 3,600 bytes for their sites. A block takes
+    at least one window, so one window's sites over every channel are
+    the smallest unit the merge takes. A source keeps what it opened
+    until its group is done, as `_concurrent_groups` states: for a
+    bigWig its data index, 32 bytes a data block, about 6.4 MB for one
+    of 200,000 blocks, for each of a group's 32. And where the scratch
+    directory is a tmpfs, the spill, and a result written beside it,
+    are memory. Below about 192 MiB, a budget with a bigWig channel is
+    exceeded by one read's buffers, the smallest run and the sites
+    waiting to join it.
 
-    Needs the ``pileup`` extra, which installs the engine a channel of
-    counts is joined on, wherever a channel is of counts; channels of
-    coverage deltas and bigWigs are grouped without it. This is the one
-    statement of when a read of tracks needs the extra, which the
-    callers point to. Concurrent calls in one process are unsupported;
-    `quadrat._engine` says why.
+    Needs whatever its sources' reads need and nothing else: a table or
+    a bigWig is grouped on the base install, and a source that needs
+    the ``pileup`` extra states that it does. This is the one statement
+    of when a read of tracks needs the extra, which the callers point
+    to.
 
     :param windows: A `polars.DataFrame` carrying ``chrom`` and the
         two columns ``bound_columns`` names, one row per window. Row
@@ -2283,9 +2000,10 @@ def group_track(
         by. Refused by type: a frame of another library groups
         correctly here and then cannot be persisted, so every read of
         its entry would be a miss.
-    :param tracks: One track per channel, in channel order, as
-        `track_list` takes them, each of any shape
-        `quadrat.stores.open_track` accepts.
+    :param tracks: One entry per source, in channel order, as
+        `quadrat.sources.track_list` takes them, each of any shape
+        `quadrat.sources.as_source` accepts: a source, already
+        prepared, or shorthand for one.
     :param bound_columns: The window's start and end column names.
         The signal is grouped over the output window and a control over
         the wider input window, which is the whole of why this is a
@@ -2316,26 +2034,25 @@ def group_track(
         rows arrive in. Within a slice, rows are ordered by offset, then
         channel, then value.
 
-        ``n_channels`` is returned because the arrays cannot recover
-        it: a trailing channel with no rows in any window leaves no
-        trace in ``chan``.
+        ``n_channels`` is the sources' channels together, returned
+        because the arrays cannot recover it: a trailing channel with
+        no rows in any window leaves no trace in ``chan``.
     :raises TypeError: if ``windows`` is not a `polars.DataFrame`, if
         ``tracks`` is a single track or an unordered collection of
         them, if a track is of no shape a track can take, or if
         ``budget`` is not an integer as
         `quadrat._engine.require_integer` takes one.
     :raises ValueError: if there are more channels than ``int16`` can
-        index, for a track `quadrat.stores.open_track` refuses or a
+        index, for a track `quadrat.sources.as_source` refuses or a
         bigWig figwig cannot read, if ``budget`` is less than one, or,
         where ``budget`` is ``None``, where
         `quadrat.pileup.plan.memory_budget` raises.
     :raises FileNotFoundError: if a track path does not exist, or
         ``scratch_dir`` names a directory that does not, as
         `make_scratch_dir` states.
-    :raises OSError: for a track `quadrat.stores.open_track` cannot read,
+    :raises OSError: for a track `quadrat.sources.as_source` cannot read,
         or if the scratch directory cannot be made or written.
-    :raises ImportError: if a channel is of counts and the ``pileup``
-        extra is not installed.
+    :raises: also whatever a source's read raises.
 
     .. rubric:: Implementation notes
 
@@ -2346,46 +2063,23 @@ def group_track(
     write, which is 4.3x faster at ten channels and the difference
     between the read being linear in channel count or not.
 
-    One GIQL ``INTERSECTS`` join per contig, covering every channel of
-    counts where the sites their rows on the contig make fit a run, as
-    below, and as few as fit where they do not: each channel's rows on
-    the contig are stacked into one
-    frame, and the channel is carried through the join as a projected
-    column (`_signal_sql` says why that costs the join nothing). The join
-    returns ``(window index, offset within the window, value,
-    channel)``, which is the grouped form already, so the engine does
-    the work this would otherwise do with two ``searchsorted`` calls
-    per window. For 68 channels over 24 contigs that is 24 joins rather
-    than 1,632, and the count is what matters: a query's cost is
-    dominated by planning rather than by binding, so the rows per query
-    do not.
+    A source answers the sites, and nothing here turns rows or dense
+    values into them: `quadrat.sources.count_sites` places a table's
+    counts by two searches a window over the contig's ascending rows,
+    `quadrat.sources.coverage_sites` expands only the runs of a
+    window whose coverage is not zero, and
+    `quadrat.sources.BigWigSource.read` takes the bases of each dense
+    chunk that are sites. One implementation of each, which a read at a
+    draw and a build of a cache both go through, so the two cannot
+    disagree.
 
-    The join is the one implementation of the grouping of counts. Two
-    implementations of one function agreeing is a thing to test rather
-    than a thing to have. `window_group_sums` reads the same rows
-    another way, for the reason its own notes give.
-
-    A channel of coverage deltas does not go through the join, because
-    its rows are not the sites: the sites are bases, and a base between
-    two deltas has no row to intersect. Its contig is read whole and
-    summed once, each window is cut into runs of constant coverage by
-    `quadrat.stores.coverage_runs`, and only the runs whose coverage is
-    not zero are expanded to bases, straight into the narrow site
-    columns, so the transient is the result's own sites rather than
-    every base of every window.
-
-    A bigWig channel goes through neither, because its values sit
-    behind an index that answers windows rather than rows. figwig reads
-    each window's per-base values, in dense ``float32`` chunks of a
-    bounded size (`quadrat.stores.bigwig_windows`), and every base that
-    is a row, as stated above, becomes a site (`_bigwig_sites`). The
-    bigWig channels are taken `_BIGWIG_CHANNELS_PER_GROUP` to a group,
-    every contig of one group read before the next group, several reads
-    at once on one pool (`_spill_bigwigs`). Every track is opened, and
-    so verified, before anything is read, but a bigWig is then held as
-    its path, its reader made for its group and let go after it
-    (`_bigwig_groups`), so the readers held follow the group and not the
-    channel count.
+    The sources that do not set ``concurrent`` are read one after
+    another, contig by contig (`_spill_serial`). Those that do are
+    taken `_SOURCES_PER_GROUP` to a group, every contig of one group
+    read before the next group, several reads at once on one pool
+    (`_spill_concurrent`), and released after it, so what a source
+    holds open follows the group and not the channel count. Every
+    source is opened, and so verified, before anything is read.
 
     The grouping runs in two passes. The first reads, and its unit is a
     run: some of one contig's channels' sites, every site of a channel
@@ -2409,9 +2103,10 @@ def group_track(
     the four-key sort takes 2.6 s and the one-key sort 1.0 s, and sites
     that arrive near their order, as a coverage channel's do, sort
     faster still. The value is a key only where two sites share the
-    other three, i.e., where a channel of counts records a position
-    twice on the contig, and those sites take the four-key sort, as do
-    sites whose packed key would not fit in 64 bits (`_site_order`).
+    other three, e.g., where a channel of counts records a position
+    twice on the contig, which a source that sets ``distinct`` promises
+    not to answer, and those sites take the four-key sort, as do
+    sites whose packed key would not fit in 64 bits (`quadrat.sources.site_order`).
     A block's sort keeps the order a run gave such sites
     (`_Spill.merge`), so the arrays are those one sort over the
     contig's every site would make, however many runs and blocks the
@@ -2420,7 +2115,7 @@ def group_track(
     A site is held at 18 bytes while it waits to be ordered: an
     ``int64`` window index, an ``int32`` offset, a ``float32`` value and
     an ``int16`` channel, the widths every site is narrowed to as it
-    leaves the join or the expansion. Ordering adds the sort's key and
+    is placed. Ordering adds the sort's key and
     permutation, the ordered index, and one column at a time of the
     ordered copy, and the most that measures at is
     `_ORDERING_BYTES_PER_SITE`. The spill keeps 10 bytes a site, the
@@ -2429,11 +2124,11 @@ def group_track(
     than holding.
     """
 
-    tracks = _checked_tracks("group_track", "tracks", tracks)
+    sources = _checked_sources("group_track", "tracks", tracks)
     require_windows("group_track", windows)
     budget = _checked_budget(budget)
     cache, _ = _built_cache(
-        windows, _open_frames(tracks), bound_columns, "memory", scratch_dir, budget
+        windows, sources, bound_columns, "memory", scratch_dir, budget
     )
     return (*cache._arrays(), cache.n_channels)
 
@@ -2452,9 +2147,12 @@ def window_group_sums(
     batch, so a locus's total does not depend on how the windows were
     batched.
 
-    A channel's total over a window is what its rows in that window's
-    slice of a `group_track` read add up to, whichever its track's
-    ``signal``. Needs nothing the ``pileup`` extra installs.
+    A channel's total over a window is what its source's
+    `quadrat.sources.SignalSource.totals` answers, as `source_totals`
+    reads them, pooled as `pooled_totals` pools them. For a table and
+    for a bigWig that is what the window's sites add up to, taken from
+    the values as they are stored. Needs whatever the sources' reads
+    need, as `group_track` states.
 
     On a channel of coverage deltas that total is the area under the
     window's coverage, i.e., its per-base coverage summed, rather than
@@ -2477,42 +2175,36 @@ def window_group_sums(
     coverage deltas does.
 
     Each window's totals are added in a fixed order whatever order the
-    reads finish in, so they do not depend on the machine: its bigWig
-    channels in channel order, then its other channels in channel
-    order. bigWig channels are read as many at once as a build by
-    `window_cache` reads over the same tracks for the same resolved
-    budget, each read
-    holding the buffers `group_track` lists for one; their readers
-    are made `_BIGWIG_CHANNELS_PER_GROUP` channels at a time, and a
-    group's totals over every window are held until its every read is
-    in.
+    reads finish in, so they do not depend on the machine, as
+    `pooled_totals` states the order.
 
     :param windows: A `polars.DataFrame` carrying ``chrom`` and the
         two columns ``bound_columns`` names, one row per window.
-    :param tracks: One track per channel, in channel order, as
+    :param tracks: One entry per source, in channel order, as
         `group_track` takes them.
     :param channel_group_sizes: How many consecutive channels each
         group pools, in group order. Must sum to the channel count.
     :param bound_columns: The window's start and end column names, as
         `group_track` takes them.
     :param memory_budget: The bytes this process may use, as
-        `resolve_memory_budget` resolves it for one rank; it decides
-        only how many bigWig channels are read at once, never the
-        totals, so a smaller budget reads fewer at once and takes
-        longer.
+        `source_totals` takes it, which decides only how many sources
+        are read at once, never the totals, so a smaller budget reads
+        fewer at once and takes longer.
     :returns: A `torch.Tensor` of shape ``(len(windows),
         len(channel_group_sizes))`` and dtype ``float32``.
     :raises ValueError: if ``channel_group_sizes`` does not sum to
         the channel count, if ``memory_budget`` is less than one, where
         it is ``None`` and `quadrat.pileup.plan.memory_budget` raises,
-        or for a track `quadrat.stores.open_track` refuses or a bigWig
+        or for a track `quadrat.sources.as_source` refuses or a bigWig
         figwig cannot read.
     :raises TypeError: if ``tracks`` is a single track or an unordered
         collection of them, if a track is of no shape a track can
         take, or if ``memory_budget`` is not an integer as
         `quadrat._engine.require_integer` takes one.
     :raises FileNotFoundError: if a track path does not exist.
-    :raises OSError: for a track `quadrat.stores.open_track` cannot read.
+    :raises OSError: for a track `quadrat.sources.as_source` cannot read.
+    :raises: whatever a source's ``totals`` raises, as `source_totals`
+        states.
 
     .. rubric:: Implementation notes
 
@@ -2528,113 +2220,162 @@ def window_group_sums(
     for the axis it pools, because `group_track` groups by window
     instead.
 
-    A second reader of the same rows as `group_track`, kept because
-    the two are reachable from different installs rather than because
-    the arithmetic differs. This one touches ``polars`` and ``torch``,
-    both base dependencies; `group_track` joins a channel of counts
-    through ``giql`` and ``polars_bio``, which are exactly what the
-    ``pileup`` extra installs. So a caller who only has the base
-    install can total any window set, and can group one only where no
-    channel is of counts, which is the distinct reason this exists and
-    the exemption from the rule its sibling's notes state.
-
-    The per-contig sort is not incidental. The searches below need
-    positions ascending, and a track read whole rather than per contig
-    arrives in whatever order its files are globbed in; `chrom_track`
-    sorts what arrives out of order.
-
-    Each contig's rows are read once per channel and every window is
-    answered from them, by `rows_window_totals`: counts as the values of
-    the window's own rows, found by a search at both of its bounds, and
-    coverage from the levels `coverage_levels` sums, each window cut
-    into runs of constant coverage by `quadrat.stores.coverage_runs` and
-    totalled as each run's level times its width. Nothing per base is
-    built, so a coverage channel costs about what a channel of counts
-    with the same rows does. What a reader of only the windows' regions
-    must hold to total them to the same bit, `rows_window_totals`
-    states.
-
-    A bigWig channel is the exception: it has no rows to sum, so it is
-    totalled by reading every base of every window through
-    `quadrat.stores.bigwig_windows` and summing each window's row. That
-    costs a read of the windows, as grouping them does, rather than the
-    searches a track takes, and values inside one window cancel as
-    ``float64`` sums do. The windows are decoded again for each total
-    asked of them and to group them, where a track's totals are searched;
-    measured, a total is a small part of a grouping -- 0.07 s against
-    3.86 s for 8 channels over 8,000 windows -- so the reads are not
-    shared. What each read costs is as `quadrat.stores.bigwig_windows`
-    states.
+    A source totals a window without listing its sites wherever it
+    can, which is why this is not a sum over a grouping: a table of
+    counts totals a window from the values of its own rows, found by a
+    search at both of its bounds, and one of coverage from each run's
+    level times its width, as `quadrat.sources.rows_window_totals`
+    states, so nothing per base is built and a coverage channel costs
+    about what a channel of counts with the same rows does. A bigWig
+    has no rows to sum, and is totalled by reading every base of every
+    window, as `quadrat.sources.BigWigSource` states: a read of the
+    windows, as grouping them is. The windows are decoded again for
+    each total asked of them and to group them; measured, a total is a
+    small part of a grouping -- 0.07 s against 3.86 s for 8 channels
+    over 8,000 windows -- so the reads are not shared.
     """
 
-    polars = import_on_first_use("polars")
     torch = import_on_first_use("torch")
-    tracks = track_list("window_group_sums", "tracks", tracks)
+    sources = as_sources("window_group_sums", "tracks", tracks)
     n_windows = len(windows)
-    totals = numpy.zeros((n_windows, len(channel_group_sizes)), dtype=numpy.float64)
 
     # Checked above the empty-window return: an inconsistent grouping
     # is the caller's mistake whether or not there is a window to apply
     # it to, and refusing it only sometimes is worse than either answer.
-    group_of = channel_groups(channel_group_sizes, len(tracks), "tracks")
+    channel_groups(
+        channel_group_sizes, sum(source.n_channels for source in sources), "tracks"
+    )
 
     # Ahead of the empty answer, so a budget is refused whether or not
     # there is a window to total.
-    budget = _grouping_budget(resolve_memory_budget(memory_budget))
+    resolve_memory_budget(memory_budget)
     if n_windows == 0:
-        return torch.from_numpy(totals.astype(numpy.float32))
+        return torch.from_numpy(
+            numpy.zeros((0, len(channel_group_sizes)), dtype=numpy.float32)
+        )
 
+    return pooled_totals(
+        source_totals(windows, sources, bound_columns, memory_budget=memory_budget),
+        sources,
+        channel_group_sizes,
+    )
+
+
+def source_totals(
+    windows, sources, bound_columns=("sig_start", "sig_end"), *, memory_budget=None
+):
+    """Return every channel's total over every window, as the sources' ``totals`` answer them.
+
+    The sources that set ``concurrent`` are read as many at once as a
+    grouping reads over the same sources for the same resolved budget,
+    `_SOURCES_PER_GROUP` of them opened at a time and released after,
+    and the rest one after another, contig by contig, and released at
+    the end. A stack is read as the sources it holds. The order the
+    reads finish in decides nothing: every total is placed by its
+    window and its channel.
+
+    :param windows: The window frame, as `group_track` takes it.
+    :param sources: The `quadrat.sources.SignalSource` of each channel
+        or channels, in channel order, prepared.
+    :param bound_columns: The window's start and end column names.
+    :param memory_budget: The bytes this process may use, as
+        `resolve_memory_budget` resolves it for one rank; it decides
+        only how many sources are read at once, never the totals.
+    :returns: A ``float64`` array of shape ``(len(windows), channels)``.
+    :raises TypeError: if ``memory_budget`` is not an integer as
+        `quadrat._engine.require_integer` takes one.
+    :raises ValueError: if ``memory_budget`` is less than one, or where
+        it is ``None`` and `quadrat.pileup.plan.memory_budget` raises.
+    :raises: whatever a source's ``totals`` raises.
+    """
+
+    sources = leaves(sources)
+    totals = numpy.zeros(
+        (len(windows), sum(source.n_channels for source in sources)),
+        dtype=numpy.float64,
+    )
     starts, ends, groups = window_columns(windows, bound_columns)
-
-    # Resolved once per track, before any contig, so a directory is
-    # verified complete, and verified once rather than once per contig.
-    frames = _open_frames(tracks)
+    serial, concurrent = _serial_and_concurrent(sources)
     channels_at_once = _build_sizes(
-        budget, sum(1 for _, signal, _ in frames if signal == BIGWIG)
+        _grouping_budget(resolve_memory_budget(memory_budget)), len(concurrent)
     )[1]
 
-    # The bigWig channels first, group by group, and then the tables, in
-    # the order the docstring states; within a group, every read is in
-    # before any is added.
-    with contextlib.closing(_bigwig_groups(frames)) as each_group:
+    def place(rows, first, source, read):
+        totals[rows, first : first + source.n_channels] = numpy.asarray(read).reshape(
+            len(rows), source.n_channels
+        )
+
+    with contextlib.closing(_concurrent_groups(concurrent)) as each_group:
         for group in each_group:
-            channels = [channel for channel, _ in group]
             items = [
-                ((at, channel), reader)
-                for at in range(len(groups))
-                for channel, reader in group
+                ((contig, member), source)
+                for contig in range(len(groups))
+                for member, (_, source) in enumerate(group)
             ]
-            del group
-            with _bigwig_channel_reads(items, channels_at_once) as read:
+            with _concurrent_reads(items, channels_at_once) as read:
                 del items
-                held = dict(
-                    read(
-                        lambda key, reader, threads: _bigwig_totals(
-                            reader, *groups[key[0]], starts, ends, threads
-                        )
+                for (contig, member), total in read(
+                    lambda key, source, threads: source.totals(
+                        numpy.repeat(groups[key[0]][0], len(groups[key[0]][1])),
+                        starts[groups[key[0]][1]],
+                        ends[groups[key[0]][1]],
+                        threads=threads,
                     )
-                )
-            # The read holds the group's readers; let go before the next
-            # group's are made.
+                ):
+                    place(groups[contig][1], *group[member], total)
+            # The read holds the group's sources; let go before the
+            # next group's are read.
             del read
-            for at in range(len(groups)):
-                for channel in channels:
-                    for chunk, total in held.pop((at, channel)):
-                        totals[chunk, group_of[channel]] += total
 
-    for chrom, rows in groups:
-        lo, hi = starts[rows], ends[rows]
-        for channel, (frame, signal, scale) in enumerate(frames):
-            if signal == BIGWIG:
-                continue
-            read = chrom_track(frame.filter(polars.col("chrom") == str(chrom)))
-            if read is None:
-                continue
-            totals[rows, group_of[channel]] += rows_window_totals(
-                read, signal, scale, lo, hi
-            )
+    try:
+        for chrom, rows in groups:
+            chroms = numpy.repeat(chrom, len(rows))
+            for first, source in serial:
+                place(
+                    rows, first, source, source.totals(chroms, starts[rows], ends[rows])
+                )
+    finally:
+        for _, source in serial:
+            source.release()
 
-    return torch.from_numpy(totals.astype(numpy.float32))
+    return totals
+
+
+def pooled_totals(totals, sources, channel_group_sizes):
+    """Return per-channel totals pooled into channel groups, as the loader's filters weigh them.
+
+    Each group's channels are added in ``float64`` in one fixed order,
+    whatever read them and in whatever order: the channels of the
+    sources that set ``concurrent`` first, in channel order, then the
+    rest in channel order. The result is answered as ``float32``.
+
+    :param totals: A ``float64`` array of shape ``(windows, channels)``,
+        as `source_totals` answers it.
+    :param sources: The sources the channels are read from, in channel
+        order, a stack counting as the sources it holds.
+    :param channel_group_sizes: How many consecutive channels each
+        group pools, in group order, summing to the channel count.
+    :returns: A `torch.Tensor` of shape ``(windows,
+        len(channel_group_sizes))`` and dtype ``float32``.
+    :raises ValueError: as `channel_groups` raises.
+
+    .. rubric:: Implementation notes
+
+    The order is the one totals have always been added in, a bigWig's
+    before a table's, kept so a total is the same to the bit as it was
+    when each kind was read by code of its own; a sum of three or more
+    channels in one group can differ in its last bit with the order.
+    """
+
+    torch = import_on_first_use("torch")
+    sources = leaves(sources)
+    group_of = channel_groups(channel_group_sizes, totals.shape[1], "tracks")
+    pooled = numpy.zeros((len(totals), len(channel_group_sizes)), dtype=numpy.float64)
+    for members in _serial_and_concurrent(sources)[::-1]:
+        for first, source in members:
+            for channel in range(first, first + source.n_channels):
+                pooled[:, group_of[channel]] += totals[:, channel]
+    return torch.from_numpy(pooled.astype(numpy.float32))
 
 
 def resolve_memory_budget(memory_budget=None, world_size=None, *, verbose=False):
@@ -2755,27 +2496,8 @@ def resolve_residency(residency=None):
     return residency
 
 
-def _rows_inside(positions, starts, ends):
-    """Where each window's rows begin in ascending ``positions``, and how many it holds.
-
-    Answers ``(lo, widths)``, one each per window ``[starts, ends)``.
-    """
-
-    lo = numpy.searchsorted(positions, starts, side="left")
-    hi = numpy.searchsorted(positions, ends, side="left")
-    return lo, numpy.maximum(hi - lo, 0)
-
-
-def _taken(lo, widths):
-    """The indices of every row `_rows_inside` places, window by window, each window's ascending."""
-
-    return numpy.arange(int(widths.sum()), dtype=numpy.int64) + numpy.repeat(
-        lo - (numpy.cumsum(widths) - widths), widths
-    )
-
-
-def _built_cache(windows, frames, bound_columns, residency, scratch_dir, budget):
-    """Group opened ``frames`` into a cache held where the resolved ``residency`` says, with its report.
+def _built_cache(windows, sources, bound_columns, residency, scratch_dir, budget):
+    """Group ``sources`` into a cache held where the resolved ``residency`` says, with its report.
 
     ``residency`` is a member of `RESIDENCIES`, already resolved. Either
     groups straight into a scratch directory `owned_scratch_dir` makes,
@@ -2786,31 +2508,73 @@ def _built_cache(windows, frames, bound_columns, residency, scratch_dir, budget)
     """
 
     with _unwrapped_writes(), owned_scratch_dir(scratch_dir) as root:
-        meta, report = _group_into(root, windows, frames, bound_columns, budget)
+        meta, report = _group_into(root, windows, sources, bound_columns, budget)
     cache = WindowSignalCache(mapped_dir=root, n_channels=meta["n_channels"], meta=meta)
     if residency == "memory":
         cache = _loaded(cache, owned=True)
     return cache, report
 
 
-def _checked_tracks(caller, label, tracks):
-    """Refuse a grouping's tracks as `group_track` refuses them, and answer them as a list.
+def _checked_sources(caller, label, tracks):
+    """Read a grouping's tracks as sources, refusing them as `group_track` refuses them.
 
     ``caller`` and ``label`` name the function and the argument for the
-    message. Opens nothing; `_open_frames` does.
+    message. Every track is opened, and so verified, as
+    `quadrat.sources.as_source` opens it, before anything is read, and
+    a stack is answered as its `quadrat.sources.leaves`.
     """
 
-    tracks = track_list(caller, label, tracks)
-    # Checked before any scan, because the limit belongs to the layout
-    # and no input is worth reading once it is exceeded.
-    if len(tracks) > numpy.iinfo(numpy.int16).max:
-        raise ValueError(
-            "more channels than the grouped layout's channel index can "
-            "hold: {} against a limit of {}.".format(
-                len(tracks), numpy.iinfo(numpy.int16).max
+    def within_limit(n_channels):
+        limit = numpy.iinfo(numpy.int16).max
+        if n_channels > limit:
+            raise ValueError(
+                "more channels than the grouped layout's channel index can "
+                "hold: {} against a limit of {}.".format(n_channels, limit)
             )
-        )
-    return tracks
+
+    tracks = track_list(caller, label, tracks)
+    # Checked before a track is opened, each entry being a channel at
+    # least, and again once the sources say how many they are: the
+    # limit belongs to the layout, and no input is worth reading once
+    # it is exceeded.
+    within_limit(len(tracks))
+    sources = leaves(as_source(track) for track in tracks)
+    within_limit(sum(source.n_channels for source in sources))
+    return sources
+
+
+def _concurrent_groups(concurrent):
+    """Yield the sources read several at once, `_SOURCES_PER_GROUP` at a time, releasing each group after it.
+
+    ``concurrent`` is as `_serial_and_concurrent` answers it. A source
+    keeps what it opens from its first read on, so a group's sources
+    are released as soon as the next group is asked for, or the
+    generator is closed, however its consumer left: what is held open
+    follows the group and not the channel count.
+    """
+
+    for at in range(0, len(concurrent), _SOURCES_PER_GROUP):
+        group = concurrent[at : at + _SOURCES_PER_GROUP]
+        try:
+            yield group
+        finally:
+            for _, source in group:
+                source.release()
+
+
+def _serial_and_concurrent(sources):
+    """Split sources into those read one at a time and those read several at once.
+
+    Answers ``(serial, concurrent)``, each a `list` of ``(first
+    channel, source)`` in channel order, as
+    `quadrat.sources.SourceStack.members` pairs them.
+    """
+
+    members = SourceStack(sources).members()
+    return (
+        [member for member in members if not member[1].concurrent],
+        [member for member in members if member[1].concurrent],
+    )
 
 
 def _checked_budget(budget, name="budget", what="a grouping is sized to"):
@@ -3013,33 +2777,14 @@ def _bytes_text(count):
     return "{:,} byte{}".format(count, "" if count == 1 else "s")
 
 
-def _open_frames(tracks):
-    """Open every track as `quadrat.stores.open_track` opens it, holding a bigWig as its path.
-
-    Every track is opened, and so verified, before anything is read. A
-    bigWig's reader is dropped as soon as it has been verified, and its
-    path kept in its place, or ``None`` for one holding no data, so no
-    reader is held before its group is read; `_bigwig_groups` opens it
-    again then.
-    """
-
-    frames = []
-    for track in tracks:
-        reader, signal, scale = open_track(track)
-        if signal == BIGWIG and reader is not None:
-            reader = reader.path
-        frames.append((reader, signal, scale))
-    return frames
-
-
-def _group_into(directory, windows, frames, bound_columns, budget):
-    """Group opened ``frames`` over ``windows`` straight into four array files, and answer ``(meta, report)``.
+def _group_into(directory, windows, sources, bound_columns, budget):
+    """Group ``sources`` over ``windows`` straight into four array files, and answer ``(meta, report)``.
 
     The grouping `group_track` states, written as ``offsets.npy``,
     ``pos.npy``, ``val.npy`` and ``chan.npy`` into ``directory``, an
     existing directory -- the files `write_cache_arrays` writes for the
-    same arrays, byte for byte -- rather than held. ``frames`` are as
-    `_open_frames` answers them and ``budget`` as `_checked_budget`
+    same arrays, byte for byte -- rather than held. ``sources`` are as
+    `_checked_sources` answers them and ``budget`` as `_checked_budget`
     does. What it holds while it works is fitted to ``budget``, as
     `group_track` states, and what it spills on the way is a scratch
     directory inside ``directory``, removed before this returns, whether
@@ -3049,17 +2794,19 @@ def _group_into(directory, windows, frames, bound_columns, budget):
     """
 
     starts, ends, groups = window_columns(windows, bound_columns)
+    n_channels = sum(source.n_channels for source in sources)
+    serial, concurrent = _serial_and_concurrent(sources)
     budget, channels_at_once, run_sites, block_sites = _build_sizes(
-        budget, sum(1 for _, signal, _ in frames if signal == BIGWIG)
+        budget, len(concurrent)
     )
     # The widest window bounds every offset, which is what lets one
-    # integer key order sites; see `_site_order`.
+    # integer key order sites; see `quadrat.sources.site_order`.
     width = max(1, int((ends - starts).max())) if len(windows) else 1
 
-    with _Spill(directory, len(windows), width, len(frames), run_sites) as spill:
-        _spill_tracks(spill, frames, groups, starts, ends)
-        channel_groups = _spill_bigwigs(
-            spill, frames, groups, starts, ends, channels_at_once
+    with _Spill(directory, len(windows), width, n_channels, run_sites) as spill:
+        _spill_serial(spill, serial, groups, starts, ends)
+        channel_groups = _spill_concurrent(
+            spill, concurrent, groups, starts, ends, channels_at_once
         )
         blocks = spill.merge(block_sites)
 
@@ -3073,7 +2820,7 @@ def _group_into(directory, windows, frames, bound_columns, budget):
         blocks=blocks,
         spilled_bytes=spill.spilled_bytes,
     )
-    return _array_counts(len(frames), len(windows), int(spill.counts.sum())), report
+    return _array_counts(n_channels, len(windows), int(spill.counts.sum())), report
 
 
 def _array_counts(n_channels, n_windows, n_sites):
@@ -3171,7 +2918,7 @@ def _print_reports(reports):
         budget = _bytes_text(report.budget)
         bigwigs = ""
         if report.channels_at_once:
-            bigwigs = "bigWig channels read {} at a time in {}, ".format(
+            bigwigs = "channels read {} at a time in {}, ".format(
                 report.channels_at_once, counted(report.channel_groups, "group")
             )
         print(
@@ -3229,62 +2976,30 @@ def _writing(faults=OSError):
         raise _CacheWriteError(str(error)) from error
 
 
-def _bigwig_groups(frames):
-    """Yield the bigWig channels of ``frames``, a group at a time, each with a reader opened for it.
-
-    ``frames`` are every channel's ``(reader, signal, scale)``, as
-    `_open_frames` answers them, a bigWig's reader being its path. The
-    bigWig channels are taken `_BIGWIG_CHANNELS_PER_GROUP` at a time, in
-    channel order, and each group is yielded as ``(channel, reader)``
-    pairs, the reader a `figwig.BigWigReader` made for the group, or
-    ``None`` for a bigWig holding no data. A reader keeps its file's
-    chromosome tree from its making and its data index from its first
-    read on, so a group's readers are let go
-    as soon as the next group is asked for, and no more than one
-    group's are ever held. A reader is made straight from figwig rather
-    than through `quadrat.stores.open_track`, whose check walks the
-    file's whole index: `_open_frames` made that check before anything
-    was read, and walking it again for every group is the cost holding
-    a reader per group exists to avoid.
-    """
-
-    figwig = None
-    bigwigs = [
-        (channel, frame[0]) for channel, frame in enumerate(frames) if frame[1] == BIGWIG
-    ]
-    for at in range(0, len(bigwigs), _BIGWIG_CHANNELS_PER_GROUP):
-        if figwig is None:
-            figwig = import_on_first_use("figwig")
-        group = [
-            (channel, None if path is None else figwig.BigWigReader(path))
-            for channel, path in bigwigs[at : at + _BIGWIG_CHANNELS_PER_GROUP]
-        ]
-        yield group
-        del group
-
-
 @contextlib.contextmanager
-def _bigwig_channel_reads(items, channels_at_once):
-    """Yield a function mapping a read over bigWig reads, ``channels_at_once`` of them at a time.
+def _concurrent_reads(items, channels_at_once):
+    """Yield a function mapping a read over sources' reads, ``channels_at_once`` of them at a time.
 
-    ``items`` are ``(key, reader)`` pairs, the reader as `_bigwig_groups`
-    answers it and the key whatever the caller needs back to place the
-    result. The function takes ``read(key, reader, threads)`` and answers
+    ``items`` are ``(key, source)`` pairs, the source a
+    `quadrat.sources.SignalSource` that sets ``concurrent`` and the key
+    whatever the caller needs back to place the result. The function
+    takes ``read(key, source, threads)`` and answers
     an iterator of ``(key, result)`` in the order the reads finish. A
     read is started only as an earlier one finishes, so no more than
     ``channels_at_once`` reads are running and one more result is held.
     The reads run on one pool that lives as long as the context, up to
     ``channels_at_once`` at once and no more than the cores this process
-    may use, each decoding on its share of those cores, up to
-    `_FIGWIG_THREADS_PER_CHANNEL`. With one read at a time no pool is
-    started, and a read still decodes on up to
-    `_FIGWIG_THREADS_PER_CHANNEL` threads.
+    may use, each given its share of those cores as its ``threads``, up
+    to `_THREADS_PER_READ`. With one read at a time no pool is
+    started, and a read is still given up to `_THREADS_PER_READ`
+    threads.
 
     .. rubric:: Implementation notes
 
-    Threads, not processes, because what a channel's read spends its
+    Threads, not processes, because what a bigWig's read spends its
     time on, i.e., figwig's decoding and `numpy`'s scans and copies, runs
-    without the GIL, and a thread shares the windows and the readers a
+    without the GIL, which is what a source that sets ``concurrent``
+    says of its own, and a thread shares the windows and the sources a
     process would have to be sent. Reading channels one after another
     held a 36-channel build to about 1.5 cores of a 256-core machine:
     one channel of one contig is too few of figwig's batches to spread.
@@ -3309,7 +3024,7 @@ def _bigwig_channel_reads(items, channels_at_once):
     items = list(items)
     cores = n_cpus()
     workers = max(1, min(len(items), channels_at_once, cores))
-    threads = max(1, min(_FIGWIG_THREADS_PER_CHANNEL, cores // workers))
+    threads = max(1, min(_THREADS_PER_READ, cores // workers))
 
     if workers == 1:
         yield lambda read: ((key, read(key, reader, threads)) for key, reader in items)
@@ -3343,35 +3058,6 @@ def _bigwig_channel_reads(items, channels_at_once):
         yield finished
 
 
-def _site_order(index, offset, value, channel_of, width, n_channels, ties):
-    """Return the permutation that puts sites in the order `group_track` keeps.
-
-    By window index, then offset, then channel, then value; see
-    `group_track`'s notes for why one key does most of it. ``width``
-    bounds every offset and ``n_channels`` every channel, and ``ties``
-    says whether two sites may share a window, an offset and a channel
-    -- which only a channel of counts recording a position twice makes,
-    and which leaves the value to order them -- so the sorted key is
-    checked for a tie only then. Needs nothing the ``pileup`` extra
-    installs.
-    """
-
-    if (int(index.max()) + 1) * width * n_channels >= 2**63:
-        return numpy.lexsort((value, channel_of, offset, index))
-    key = index.astype(numpy.int64)
-    key *= width
-    key += offset
-    key *= n_channels
-    key += channel_of
-    order = numpy.argsort(key, kind="stable")
-    if ties:
-        key = key[order]
-        if bool((key[1:] == key[:-1]).any()):
-            del key, order
-            return numpy.lexsort((value, channel_of, offset, index))
-    return order
-
-
 def _ordered(parts, width, n_channels, ties):
     """Concatenate sites and put them in order: ``(index, order, columns)``.
 
@@ -3379,7 +3065,7 @@ def _ordered(parts, width, n_channels, ties):
     once they are concatenated so the caller's list lets go of them too.
     Answers the window indices already ordered, the permutation, and the
     other three columns unordered, for the caller to take through the
-    permutation one at a time. ``ties`` is as `_site_order` takes it.
+    permutation one at a time. ``ties`` is as `quadrat.sources.site_order` takes it.
     """
 
     if len(parts) == 1:
@@ -3389,15 +3075,16 @@ def _ordered(parts, width, n_channels, ties):
             numpy.concatenate([part[column] for part in parts]) for column in range(4)
         )
     parts.clear()
-    order = _site_order(index, offset, value, channel_of, width, n_channels, ties)
+    order = site_order(index, offset, value, channel_of, width, n_channels, ties)
     return index[order], order, (offset, value, channel_of)
 
 
-def _build_sizes(budget, n_bigwigs):
+def _build_sizes(budget, n_concurrent):
     """Return ``(budget, channels_at_once, run_sites, block_sites)``, the sizes `group_track` states.
 
     ``budget`` is a checked budget or ``None``, which resolves as
-    `group_track` states. A read holds `_BIGWIG_READ_BYTES`, and a site
+    `group_track` states, and ``n_concurrent`` how many sources set
+    ``concurrent``. A read holds `_CONCURRENT_READ_BYTES`, and a site
     `_ORDERING_BYTES_PER_SITE` while it is put in order. What the reads
     leave is halved for a run because the other half holds the
     channels' sites read and waiting to join it; a block takes the whole
@@ -3407,146 +3094,114 @@ def _build_sizes(budget, n_bigwigs):
     if budget is None:
         budget = _grouping_budget(resolve_memory_budget())
     channels_at_once = 0
-    if n_bigwigs:
+    if n_concurrent:
         channels_at_once = max(
             1,
             min(
-                n_bigwigs,
-                _BIGWIG_CHANNELS_AT_ONCE,
+                n_concurrent,
+                _READS_AT_ONCE,
                 n_cpus(),
-                budget // (2 * _BIGWIG_READ_BYTES),
+                budget // (2 * _CONCURRENT_READ_BYTES),
             ),
         )
-    rest = max(budget - channels_at_once * _BIGWIG_READ_BYTES, budget // 4)
+    rest = max(budget - channels_at_once * _CONCURRENT_READ_BYTES, budget // 4)
     run_sites = max(1, rest // (2 * _ORDERING_BYTES_PER_SITE))
     block_sites = max(1, budget // _ORDERING_BYTES_PER_SITE)
     return budget, channels_at_once, run_sites, block_sites
 
 
-def _spill_tracks(spill, frames, groups, starts, ends):
-    """Spill every channel that is a table, contig by contig, as `group_track` groups it.
+def _placed(parts, rows, first):
+    """A source's site parts as a grouping holds them: by window row, at the source's channels.
 
-    Every channel of counts on a contig goes through one join where the
-    sites their rows make fit a run, and through as few as fit where
-    they do not; a channel of coverage deltas is expanded on its own.
-    Each contig ends in a flush, so no run spans two.
-
-    .. rubric:: Implementation notes
-
-    A join answers a site per row per window covering it, so rows are
-    weighed by the most sites a row has made in a join on the contig so
-    far, one until there has been one; overlapping windows otherwise
-    hand a run several times the sites it was sized to.
+    ``parts`` are as `quadrat.sources.SignalSource.sites` answers them
+    for the windows ``rows``, and ``first`` the channel the source's
+    first channel is. Each part's window is turned from its place in
+    the request into its row, in a new array, beside which the part it
+    was read as is let go.
     """
 
-    polars = import_on_first_use("polars")
-    # Transpiled only for a channel of counts; see `group_track`.
-    sql = _signal_sql() if any(signal == COUNTS for _, signal, _ in frames) else None
-
-    def joined(chrom, rows, rowsets):
-        rowset = rowsets[0] if len(rowsets) == 1 else polars.concat(rowsets)
-        placed = polars.DataFrame(
-            {
-                "idx": rows.astype(numpy.int64),
-                "chrom": numpy.repeat(str(chrom), len(rows)),
-                "wstart": starts[rows],
-                "wend": ends[rows],
-            },
-            schema={
-                "idx": polars.Int64,
-                "chrom": polars.Utf8,
-                "wstart": polars.Int64,
-                "wend": polars.Int64,
-            },
-        )
-        with registered_frames({WINDOWS_TABLE: placed, TRACK_TABLE: rowset}) as pb:
-            hits = pb.sql(sql).collect()
-        # Narrowed as they leave the join, so every copy is made at the
-        # widths the result keeps.
-        return [
-            tuple(
-                hits[column].to_numpy().astype(dtype, copy=False)
-                for column, dtype in zip(
-                    ("idx", "offset", "value", "chan"), _SITE_DTYPES
-                )
+    index_dtype, offset_dtype, value_dtype, chan_dtype = SITE_DTYPES
+    placed = []
+    while parts:
+        index, offset, value, chan = parts.pop(0)
+        chan = numpy.asarray(chan)
+        placed.append(
+            (
+                rows.astype(index_dtype, copy=False)[numpy.asarray(index)],
+                numpy.asarray(offset).astype(offset_dtype, copy=False),
+                numpy.asarray(value).astype(value_dtype, copy=False),
+                (chan + first if first else chan).astype(chan_dtype, copy=False),
             )
-        ]
-
-    for chrom, rows in groups:
-        rowsets, held, spread = [], 0, 1.0
-        for channel, (frame, signal, scale) in enumerate(frames):
-            if signal == BIGWIG:
-                continue
-            on_contig = frame.filter(polars.col("chrom") == str(chrom))
-            if signal == COVERAGE_DELTAS:
-                read = chrom_track(on_contig)
-                if read is not None:
-                    spill.add(
-                        chrom,
-                        rows,
-                        [coverage_sites(read, scale, rows, starts, ends, channel)],
-                    )
-                continue
-            rowset = on_contig.select(
-                polars.col("chrom").cast(polars.Utf8),
-                polars.col("pos").cast(polars.Int64).alias("cstart"),
-                (polars.col("pos").cast(polars.Int64) + 1).alias("cend"),
-                polars.col("value").cast(polars.Float64),
-                polars.lit(channel, dtype=polars.Int16).alias("chan"),
-            ).collect()
-            # Skipped rather than concatenated; an empty part adds a copy
-            # and a pass and nothing else.
-            if rowset.height:
-                rowsets.append(rowset)
-                held += rowset.height
-            if held * spread >= spill.run_sites:
-                hits = joined(chrom, rows, rowsets)
-                spread = max(spread, len(hits[0][0]) / held)
-                # `add` empties ``hits``, so the join's sites are let go
-                # before they are put in order.
-                spill.add(chrom, rows, hits, ties=True)
-                rowsets, held = [], 0
-        if rowsets:
-            spill.add(chrom, rows, joined(chrom, rows, rowsets), ties=True)
-        spill.flush(chrom)
+        )
+    return placed
 
 
-def _spill_bigwigs(spill, frames, groups, starts, ends, channels_at_once):
-    """Spill the bigWig channels group by group, and return how many groups there were.
+def _spill_serial(spill, serial, groups, starts, ends):
+    """Spill the sources read one at a time, contig by contig, as `group_track` groups them.
 
-    A group's reads are every contig of every channel in it, started in
-    contig order and taken as they finish, so the pool does not drain
-    between contigs; each channel's sites on a contig join that contig's
-    run as soon as they are read, and a contig is flushed once its last
-    channel is in. `_bigwig_groups` lets each group's readers go after
-    it.
+    Each source's sites on a contig are read whole and join the
+    contig's run, and each contig ends in a flush, so no run spans two.
+    The sources are released at the end.
     """
 
-    rows_of = {str(chrom): rows for chrom, rows in groups}
+    try:
+        for chrom, rows in groups:
+            chroms = numpy.repeat(chrom, len(rows))
+            for first, source in serial:
+                parts = source.sites(chroms, starts[rows], ends[rows])
+                spill.add(
+                    chrom, rows, _placed(parts, rows, first), ties=not source.distinct
+                )
+            spill.flush(chrom)
+    finally:
+        for _, source in serial:
+            source.release()
+
+
+def _spill_concurrent(spill, concurrent, groups, starts, ends, channels_at_once):
+    """Spill the sources read several at once, group by group, and return how many groups there were.
+
+    A group's reads are every contig of every source in it, started in
+    contig order and taken as they finish, so the pool does not drain
+    between contigs; each source's sites on a contig join that contig's
+    run as soon as they are read, and a contig is flushed once its last
+    source is in. `_concurrent_groups` releases each group's sources
+    after it.
+    """
+
+    rows_of = dict(groups)
     channel_groups = 0
-    with contextlib.closing(_bigwig_groups(frames)) as each_group:
+    with contextlib.closing(_concurrent_groups(concurrent)) as each_group:
         for group in each_group:
             waiting = {chrom: len(group) for chrom in rows_of}
             items = [
-                ((chrom, channel), reader)
+                ((chrom, member), source)
                 for chrom in rows_of
-                for channel, reader in group
+                for member, (_, source) in enumerate(group)
             ]
-            del group
-            with _bigwig_channel_reads(items, channels_at_once) as read:
+            with _concurrent_reads(items, channels_at_once) as read:
                 del items
-                for (chrom, _), sites in read(
-                    lambda key, reader, threads: _bigwig_sites(
-                        reader, key[0], rows_of[key[0]], starts, ends, key[1], threads
+                for (chrom, member), sites in read(
+                    lambda key, source, threads: _placed(
+                        source.sites(
+                            numpy.repeat(key[0], len(rows_of[key[0]])),
+                            starts[rows_of[key[0]]],
+                            ends[rows_of[key[0]]],
+                            threads=threads,
+                        ),
+                        rows_of[key[0]],
+                        group[key[1]][0],
                     )
                 ):
-                    spill.add(chrom, rows_of[chrom], sites)
+                    spill.add(
+                        chrom, rows_of[chrom], sites, ties=not group[member][1].distinct
+                    )
                     del sites
                     waiting[chrom] -= 1
                     if not waiting[chrom]:
                         spill.flush(chrom)
-            # The read holds the group's readers; let go before the next
-            # group's are made.
+            # The read holds the group's sources; let go before the
+            # next group's are read.
             del read
             channel_groups += 1
     return channel_groups
@@ -3584,68 +3239,12 @@ def _open_array(path, dtype, length):
     return array
 
 
-def _bigwig_sites(reader, chrom, rows, starts, ends, channel, threads):
-    """Return a contig's bigWig values at every base of its windows that is a site.
-
-    The bigWig counterpart of `coverage_sites`: a list of ``(index,
-    offset, value, chan)`` at `_SITE_DTYPES`, one tuple per chunk
-    `quadrat.stores.bigwig_windows` reads, each holding one entry per
-    site, and empty where no window on the contig holds one. A site is
-    a base `group_track` states is a row. Needs nothing the ``pileup``
-    extra installs.
-
-    .. rubric:: Implementation notes
-
-    A chunk's sites are found as flat positions, one ``int64`` a site,
-    and turned into the window in place -- ``mode="clip"`` lets
-    `numpy.ndarray.take` write into the array it reads, which the
-    default mode buffers, and every position is in range by
-    construction -- so beside the chunk
-    the transient is that array, the offset taken from it, and the
-    narrowed columns, about 26 bytes a site. The chunk is released as
-    soon as its sites are taken, so the next is not read beside it.
-    """
-
-    index_dtype, offset_dtype, value_dtype, chan_dtype = _SITE_DTYPES
-    parts = []
-    for chunk, values in bigwig_windows(reader, chrom, rows, starts, ends, threads):
-        width = values.shape[1]
-        flat = numpy.flatnonzero(values.view(numpy.uint32))
-        value = values.reshape(-1)[flat].astype(value_dtype, copy=False)
-        del values
-        if not len(flat):
-            continue
-        offset = (flat % width).astype(offset_dtype)
-        flat //= width
-        index = chunk.astype(index_dtype, copy=False).take(flat, out=flat, mode="clip")
-        parts.append(
-            (index, offset, value, numpy.full(len(flat), channel, dtype=chan_dtype))
-        )
-    return parts
-
-
-def _bigwig_totals(reader, chrom, rows, starts, ends, threads):
-    """Return a contig's bigWig totals over its windows, as ``(rows, totals)`` a chunk.
-
-    Each window's per-base values summed in ``float64``, one entry per
-    chunk `quadrat.stores.bigwig_windows` reads. The chunk is released
-    as soon as it is summed, so the next is not read beside it. Needs
-    nothing the ``pileup`` extra installs.
-    """
-
-    totals = []
-    for chunk, values in bigwig_windows(reader, chrom, rows, starts, ends, threads):
-        totals.append((chunk, values.sum(axis=1, dtype=numpy.float64)))
-        del values
-    return totals
-
-
 def _key_paths(label, items):
     """A key's file argument, already a list of items, as a list of path strings.
 
     :param label: The name of the argument, for the message.
     :param items: The argument's items, as `quadrat._engine.item_list`
-        or `track_list` answers them.
+        answers them.
     :raises TypeError: if an item is anything but a path.
     """
 
@@ -3653,14 +3252,30 @@ def _key_paths(label, items):
     for item in items:
         path = fspath_or_none(item)
         if path is None:
-            raise TypeError(
-                "a persisted window cache is keyed by files, so every item "
-                "of `{}` must be a str, bytes or os.PathLike; got {}. An "
-                "input held in memory has no key: pass cache_dir=False to "
-                "build without an entry.".format(label, type(item).__name__)
-            )
+            raise TypeError(_NO_KEY.format(label, type(item).__name__))
         paths.append(path)
     return paths
+
+
+def _channel_keys(label, track):
+    """What a key folds in for one entry of ``signals`` or ``controls``, a key per source.
+
+    A path is keyed as `quadrat.sources.path_key` keys it, whatever is
+    at it and without opening it; a `quadrat.sources.SignalSource` by
+    its ``key``, and a stack by the key of each source it holds, as
+    `quadrat.sources.leaves` answers them, so a stack keys as its
+    sources do given one by one.
+
+    :raises TypeError: for a source that has no key, or anything that
+        is neither a path nor a source.
+    """
+
+    path = fspath_or_none(track)
+    if path is not None:
+        return [path_key(path)]
+    if isinstance(track, SignalSource):
+        return [source.key() for source in leaves([track])]
+    raise TypeError(_NO_KEY.format(label, type(track).__name__))
 
 
 def _threshold(value):
@@ -3835,37 +3450,6 @@ def _hash_file(digest, path):
         digest.update(b"<absent>")
 
 
-def _hash_track(digest, path):
-    """Fold a track's identity into ``digest``, without reading its rows.
-
-    Why the record and a stat rather than the bytes is `window_cache_key`'s
-    to say; this is the mechanism.
-    """
-
-    digest.update(os.path.abspath(path).encode())
-    if os.path.isfile(path):
-        # A single file has no record; see `window_cache_key`.
-        digest.update("<file>:{}".format(file_stamp(path)).encode())
-        return
-    manifest = read_manifest(path)
-    digest.update(
-        json.dumps(manifest, sort_keys=True).encode()
-        if manifest is not None
-        else b"<no manifest>"
-    )
-    try:
-        entries = sorted(os.listdir(path))
-    except OSError:
-        digest.update(b"<unreadable>")
-        return
-    for name in entries:
-        if not name.endswith(".parquet"):
-            continue
-        digest.update(
-            "{}:{}".format(name, file_stamp(os.path.join(path, name))).encode()
-        )
-
-
 def _reap_scratch(root, owner_pid):
     """Remove a scratch directory, in the process that made it and nowhere else.
 
@@ -3886,27 +3470,3 @@ def _reap_scratch(root, owner_pid):
     if os.getpid() != owner_pid:
         return
     shutil.rmtree(root, ignore_errors=True)
-
-
-@functools.cache
-def _signal_sql():
-    """Return the grouping join, transpiled once per process.
-
-    Once per process because the query never varies: the contig varies
-    by what is registered under the two table names, not by the text,
-    and the channel is a column the join carries through rather than a
-    thing the text knows about.
-
-    ``chan`` is projected rather than joined on. giql rewrites the
-    ``ON`` clause and leaves the select list alone, so an extra column
-    costs the join nothing and saves registering one frame per channel
-    per contig.
-    """
-
-    return transpile_intervals(
-        "SELECT w.idx, c.cstart - w.wstart AS offset, c.value, "
-        "c.chan FROM {} AS w JOIN {} AS c ON w.interval "
-        "INTERSECTS c.interval".format(WINDOWS_TABLE, TRACK_TABLE),
-        (WINDOWS_TABLE, "wstart", "wend"),
-        (TRACK_TABLE, "cstart", "cend"),
-    )

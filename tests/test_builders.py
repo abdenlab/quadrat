@@ -23,7 +23,6 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import quadrat
-from quadrat import stores
 from tests import (
     FILE_BACKED,
     THREE_CONTIGS,
@@ -1907,12 +1906,12 @@ def test_write_flat_track_should_write_a_track_the_package_reads(tmp_path):
     """
 
     # Arrange
-    pytest.importorskip("polars")
+    polars = pytest.importorskip("polars")
     rows = [("chr1", 12, 3.0), ("chr2", 5, 2.0), ("chr1", 10, 1.0)]
     written = builders.write_flat_track(str(tmp_path / "read.parquet"), rows)
 
     # Act
-    table = stores.open_track(written)[0].collect()
+    table = polars.read_parquet(written)
 
     # Assert
     assert sorted(table.select("chrom", "pos", "value").rows()) == sorted(rows)
@@ -2031,6 +2030,7 @@ def test_write_bigwig_and_track_should_write_the_same_values_twice(tmp_path):
     """
 
     # Arrange
+    polars = pytest.importorskip("polars")
     rows = [("chr1", 2, 4.0), ("chr1", 6, 9, 1.5)]
 
     # Act
@@ -2038,7 +2038,7 @@ def test_write_bigwig_and_track_should_write_the_same_values_twice(tmp_path):
 
     # Assert
     dense = [0.0] * 12
-    for _, pos, value in stores.open_track(track)[0].collect().rows():
+    for _, pos, value in polars.read_parquet(os.path.join(track, "*.parquet")).rows():
         dense[pos] += value
     assert figwig.BigWigReader(bigwig).read(["chr1"], [0], 12)[0].tolist() == dense
     assert sum(dense) > 0

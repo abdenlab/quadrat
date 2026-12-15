@@ -9,10 +9,10 @@ just ahead of the cache, whose `adopt` tests arrange with them.
 The contract running through all three is that the grouped form
 describes the same signal a coordinate read describes. So the central
 assertion is a cross-check rather than a golden array: densify what
-the grouping returns and compare it against `quadrat.stores.TrackStore`,
-window by window. One path reads a contig at a time through polars,
-the other groups through the engine, and agreement is a statement
-about both.
+the grouping returns and compare it against `quadrat.sources.TrackStore`,
+window by window. One path scatters each source's sites by coordinate,
+the other spills and merges them by window, and agreement is a
+statement about both.
 
 The store is the oracle, rather than a second writer of the same
 layout, because two writers can share a mistake and agree on it; a
@@ -61,7 +61,7 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 import quadrat
-from quadrat import cache, stores
+from quadrat import cache, sources, stores
 from quadrat.pileup import plan
 from quadrat.rules import Exclusion, Jitter
 from tests import (
@@ -92,8 +92,8 @@ CHANNEL_1 = [("chr1", 11, 5.0)]
 # Rows sitting exactly on a window's bounds. The span is half-open, so
 # the row at the start is grouped and the row at the end is not, and no
 # row in the channels above touches an edge of any window the suite
-# asks for -- which leaves the interval join and both of
-# `window_group_sums`' searches free to move a base unnoticed.
+# asks for -- which leaves the grouping's two searches and both of
+# `window_group_sums`' free to move a base unnoticed.
 EDGE_ROWS = [("chr1", 8, 11.0), ("chr1", 12, 3.0), ("chr1", 16, 13.0)]
 
 
@@ -473,11 +473,35 @@ def dense_enough_bigwigs(tmp_path_factory):
     return bigwigs, windows
 
 
+class SerialSource(sources.SignalSource):
+    """A one-channel source that is read one at a time and holds nothing."""
+
+    @property
+    def n_channels(self):
+        return 1
+
+
+class KeyedSource(SerialSource):
+    """A one-channel source stating the key it was given."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def key(self):
+        return self.name
+
+
+class ConcurrentSource(SerialSource):
+    """A one-channel source that may be read beside others."""
+
+    concurrent = True
+
+
 #: The line `window_cache` prints for a grouping when ``verbose``.
 REPORT_LINE = re.compile(
     r"Grouped the (?P<kind>\w+) channels to a budget of "
     r"(?P<budget>[\d.,]+ (?:GiB|MiB|bytes?)): "
-    r"(?:bigWig channels read (?P<channels_at_once>\d+) at a time in "
+    r"(?:channels read (?P<channels_at_once>\d+) at a time in "
     r"(?P<channel_groups>[\d,]+) groups?, )?(?P<runs>[\d,]+) runs? flushed at "
     r"(?P<run_sites>[\d,]+) sites? \((?P<spilled>[\d.]+) MiB spilled\), merged "
     r"in (?P<blocks>[\d,]+) blocks? sized to (?P<block_sites>[\d,]+) sites?"
@@ -700,118 +724,6 @@ def test_require_windows_should_raise_type_error_naming_the_caller_and_the_type(
         TypeError, match=r"^reader takes a polars DataFrame of windows\. Got DataFrame\."
     ):
         cache.require_windows("reader", windows)
-
-
-@pytest.mark.parametrize(
-    "collection", [list, tuple, iter], ids=["list", "tuple", "iter"]
-)
-def test_track_list_should_answer_an_ordered_iterable_as_a_list_in_order(collection):
-    """Test what an ordered collection of tracks is normalised to.
-
-    Given:
-        Two track paths in a list, a tuple or an iterator.
-    When:
-        They are normalised.
-    Then:
-        It should answer a list holding both, in the order given.
-    """
-
-    # Act
-    tracks = cache.track_list("reader", "tracks", collection(["a.parquet", "b.parquet"]))
-
-    # Assert
-    assert tracks == ["a.parquet", "b.parquet"]
-
-
-@pytest.mark.parametrize(
-    "single",
-    [
-        "a.parquet",
-        b"a.parquet",
-        pathlib.Path("a.parquet"),
-        builders.track_rows_frame([]),
-        builders.track_rows_frame([]).lazy(),
-    ],
-    ids=["str", "bytes", "path", "frame", "lazy"],
-)
-def test_track_list_should_raise_type_error_for_a_single_track(single):
-    """Test the refusal of one track given where a collection is taken.
-
-    Given:
-        One track, as a path of any shape or as a polars frame, eager
-        or lazy, with the function and argument it was given to.
-    When:
-        It is normalised.
-    Then:
-        It should raise `TypeError` naming the function and the
-        argument and saying to pass a one-element list.
-    """
-
-    # Act & assert
-    with pytest.raises(
-        TypeError,
-        match=r"^reader reads one track per channel: `signals` must be a "
-        r"sequence of tracks, not a single one\. Pass a one-element list",
-    ):
-        cache.track_list("reader", "signals", single)
-
-
-def test_track_list_should_raise_type_error_for_a_pandas_frame():
-    """Test the refusal of a frame of another library given as the tracks.
-
-    Given:
-        A pandas frame carrying a track's three columns.
-    When:
-        It is normalised.
-    Then:
-        It should raise `TypeError` naming the function, the argument
-        and the frame, rather than answer its column names as tracks.
-    """
-
-    # Arrange
-    pandas = pytest.importorskip("pandas")
-    held = pandas.DataFrame({"chrom": ["chr1"], "pos": [5], "value": [1.0]})
-
-    # Act & assert
-    with pytest.raises(
-        TypeError,
-        match=r"^reader reads one track per channel: `signals` must be a "
-        r"sequence of tracks, and a pandas DataFrame is neither",
-    ):
-        cache.track_list("reader", "signals", held)
-
-
-@pytest.mark.parametrize(
-    "unordered",
-    [
-        {"a.parquet", "b.parquet"},
-        frozenset(["a.parquet", "b.parquet"]),
-        {"a.parquet": 0, "b.parquet": 1},
-    ],
-    ids=["set", "frozenset", "dict"],
-)
-def test_track_list_should_raise_type_error_for_an_unordered_collection(unordered):
-    """Test the refusal of tracks in a collection that states no order.
-
-    Given:
-        Two track paths in a set, a frozenset, or as the keys of a
-        mapping.
-    When:
-        They are normalised.
-    Then:
-        It should raise `TypeError` naming the function, the argument
-        and the type, and saying the order of the tracks is the
-        channel axis.
-    """
-
-    # Act & assert
-    with pytest.raises(
-        TypeError,
-        match=r"^reader reads one track per channel, and the order of "
-        r"`signals` is the channel axis: a (set|frozenset|dict) states no "
-        r"order",
-    ):
-        cache.track_list("reader", "signals", unordered)
 
 
 def test_window_columns_should_group_interleaved_rows_by_contig_name():
@@ -1267,7 +1179,7 @@ def test_group_track_should_densify_to_what_a_coordinate_read_returns(tracks):
 
     # Arrange
     windows = window_frame([("chr1", 8, 16), ("chr2", 0, 8), ("chr1", 395, 405)])
-    store = stores.TrackStore(tracks)
+    store = sources.TrackStore(tracks)
 
     # Act
     dense = densify(cache.group_track(windows, tracks), windows)
@@ -1599,7 +1511,7 @@ def test_group_track_should_read_a_track_it_is_handed_in_memory(tracks):
 
     # Arrange
     windows = window_frame([("chr1", 8, 16)])
-    held = stores.open_track(tracks[0])[0].collect()
+    held = polars.read_parquet(os.path.join(tracks[0], "*.parquet"))
 
     # Act
     from_disk = cache.group_track(windows, [tracks[0]])
@@ -1796,7 +1708,7 @@ def test_group_track_should_densify_to_the_reader_for_any_window_set(tracks, spa
 
     # Arrange
     windows = window_frame([("chr1", min(a, b), max(a, b)) for a, b in spans])
-    store = stores.TrackStore(tracks)
+    store = sources.TrackStore(tracks)
 
     # Act
     dense = densify(cache.group_track(windows, tracks), windows)
@@ -2010,47 +1922,6 @@ def test_group_track_should_release_the_tables_it_registers(tracks):
     assert quadrat_tables(pb) == before
 
 
-def test_group_track_should_release_the_tables_it_registered_when_a_later_one_is_refused(
-    mocker, tracks
-):
-    """Test that a registration refused partway through still unwinds.
-
-    Given:
-        An engine that binds the first frame a grouping registers and
-        refuses the second.
-    When:
-        A window set is grouped.
-    Then:
-        It should propagate the refusal, and the tables bound under the
-        package's ``quadrat_`` prefix should be exactly those bound
-        before it ran, so the frame that did land is not left readable
-        under a name the next query registers.
-    """
-
-    # Arrange
-    pb = pytest.importorskip("polars_bio")
-    windows = window_frame([("chr1", 8, 16)])
-    before = quadrat_tables(pb)
-    register = pb.from_polars
-    calls = []
-
-    def refuse_the_second(name, registered):
-        calls.append(name)
-        if len(calls) == 2:
-            raise OSError("the provider refused this frame")
-        return register(name, registered)
-
-    mocker.patch.object(pb, "from_polars", side_effect=refuse_the_second)
-
-    # Act
-    with pytest.raises(OSError, match="refused this frame"):
-        cache.group_track(windows, tracks)
-
-    # Assert
-    assert len(calls) == 2
-    assert quadrat_tables(pb) == before
-
-
 @pytest.mark.packaging
 def test_group_track_should_leave_the_multiprocessing_start_method_unchosen():
     """Test whether a grouping settles a process-global choice.
@@ -2096,63 +1967,6 @@ def test_group_track_should_leave_the_multiprocessing_start_method_unchosen():
 
     # Assert
     assert result.stdout.strip() == "None"
-
-
-@settings(deadline=None, max_examples=100)
-@given(
-    positions=st.lists(st.integers(0, 500), max_size=60, unique=True),
-    windows=st.lists(
-        st.tuples(st.integers(0, 500), st.integers(0, 200)), min_size=1, max_size=20
-    ),
-    limit=st.integers(1, 40),
-    data=st.data(),
-)
-def test_rows_window_totals_should_total_counts_alike_whatever_rows_a_chunk_holds(
-    positions, windows, limit, data
-):
-    """Test that a count total does not depend on how the windows are chunked.
-
-    Given:
-        Rows of fractional counts and overlapping windows over them.
-    When:
-        The windows are totalled with a chunk of every row at once and
-        with a chunk of a handful of rows.
-    Then:
-        The totals should be equal to the bit, and each the sum of the
-        window's own rows in position order.
-    """
-
-    # Arrange
-    positions = numpy.array(sorted(positions), dtype=numpy.int64)
-    values = numpy.array(
-        data.draw(
-            st.lists(
-                st.floats(-1e6, 1e6, allow_nan=False),
-                min_size=len(positions),
-                max_size=len(positions),
-            )
-        ),
-        dtype=numpy.float64,
-    )
-    starts = numpy.array([start for start, _ in windows], dtype=numpy.int64)
-    ends = starts + numpy.array([width for _, width in windows], dtype=numpy.int64)
-    expected = numpy.zeros(len(starts), dtype=numpy.float64)
-    for window, (lo, hi) in enumerate(zip(starts, ends)):
-        # One addition after another, as `sum` no longer adds floats.
-        for value in values[(positions >= lo) & (positions < hi)]:
-            expected[window] += value
-
-    # Act
-    whole = cache.rows_window_totals(
-        (positions, values), cache.COUNTS, 1.0, starts, ends
-    )
-    chunked = cache.rows_window_totals(
-        (positions, values), cache.COUNTS, 1.0, starts, ends, chunk_rows=limit
-    )
-
-    # Assert
-    assert whole.tobytes() == chunked.tobytes()
-    assert whole.tobytes() == expected.tobytes()
 
 
 def test_window_group_sums_should_total_each_group_over_its_channels(tracks):
@@ -3197,7 +3011,7 @@ def test_group_track_should_group_counts_and_coverage_channels_side_by_side(
     dense = densify(cache.group_track(windows, [corpus.tracks[0], deltas]), windows)
 
     # Assert
-    store = stores.TrackStore([corpus.tracks[0], deltas])
+    store = sources.TrackStore([corpus.tracks[0], deltas])
     for index, (chrom, start, end) in enumerate(windows.iter_rows()):
         numpy.testing.assert_array_equal(
             dense[index], store.window(chrom, start, end).numpy()
@@ -3533,6 +3347,254 @@ def test_window_group_sums_should_add_bigwig_channels_before_the_other_channels(
 
     # Assert
     assert totals.tolist() == [[1.0]]
+
+
+def test_source_totals_should_answer_each_channels_total_beside_the_others(tracks):
+    """Test the per-channel totals a pooled total is made of.
+
+    Given:
+        Two tracks as sources, and two windows.
+    When:
+        Their totals are read.
+    Then:
+        It should answer one ``float64`` column per channel, in channel
+        order, which pooled into one group are what
+        `window_group_sums` answers.
+    """
+
+    # Arrange
+    windows = window_frame([("chr1", 8, 16), ("chr2", 0, 8)])
+    read = [sources.as_source(track) for track in tracks]
+
+    # Act
+    totals = cache.source_totals(windows, read)
+
+    # Assert
+    assert totals.dtype == numpy.float64
+    assert totals.shape == (2, 2)
+    assert totals.sum(axis=1).tolist() == [9.0, 2.0]
+    assert (
+        cache.pooled_totals(totals, read, [2]).tolist()
+        == cache.window_group_sums(windows, tracks, [2]).tolist()
+    )
+
+
+def test_source_totals_should_lay_a_wide_source_over_its_own_channels(tracks):
+    """Test the totals of a source of several channels beside another.
+
+    Given:
+        A stack of two tracks followed by the first track again.
+    When:
+        Their totals are read.
+    Then:
+        The stack should fill the first two columns and the single
+        track the third, each as the track alone totals.
+    """
+
+    # Arrange
+    windows = window_frame([("chr1", 8, 16), ("chr2", 0, 8)])
+    alone = [sources.as_source(track) for track in tracks]
+    wide = [sources.SourceStack(alone), alone[0]]
+
+    # Act
+    totals = cache.source_totals(windows, wide)
+
+    # Assert
+    expected = cache.source_totals(windows, alone)
+    assert totals.tobytes() == expected[:, [0, 1, 0]].tobytes()
+
+
+def test_source_totals_should_refuse_a_budget_below_one(tracks):
+    """Test that the totals refuse a budget they cannot size reads to.
+
+    Given:
+        Sources, windows and a memory budget of zero.
+    When:
+        Their totals are read.
+    Then:
+        It should raise `ValueError`.
+    """
+
+    # Arrange
+    windows = window_frame([("chr1", 8, 16)])
+    read = [sources.as_source(track) for track in tracks]
+
+    # Act & assert
+    with pytest.raises(ValueError, match="memory_budget .* must be at least 1, got 0"):
+        cache.source_totals(windows, read, memory_budget=0)
+
+
+def test_pooled_totals_should_add_concurrent_sources_before_the_others():
+    """Test the one order a group's channels are added in.
+
+    Given:
+        Three channels in one group whose totals add to different
+        values in different orders, the last a source that sets
+        ``concurrent``; and the same totals from three sources that do
+        not.
+    When:
+        Each is pooled.
+    Then:
+        The concurrent source's channel should be added first and the
+        others after it in channel order, which gives another total
+        than plain channel order does.
+    """
+
+    # Arrange
+    totals = numpy.array([[1e16, 1.0, -1e16]], dtype=numpy.float64)
+    last_concurrent = [SerialSource(), SerialSource(), ConcurrentSource()]
+    none_concurrent = [SerialSource(), SerialSource(), SerialSource()]
+
+    # Act
+    pooled = cache.pooled_totals(totals, last_concurrent, [3])
+    in_channel_order = cache.pooled_totals(totals, none_concurrent, [3])
+
+    # Assert
+    assert pooled.dtype == torch.float32
+    assert pooled.tolist() == [[1.0]]
+    assert in_channel_order.tolist() == [[0.0]]
+
+
+def test_pooled_totals_should_refuse_sizes_that_miss_a_channel():
+    """Test that pooling refuses a grouping that does not cover the channels.
+
+    Given:
+        Totals of two channels and group sizes summing to three.
+    When:
+        They are pooled.
+    Then:
+        It should raise `ValueError`.
+    """
+
+    # Arrange
+    totals = numpy.zeros((1, 2), dtype=numpy.float64)
+
+    # Act & assert
+    with pytest.raises(ValueError, match="sums to 3"):
+        cache.pooled_totals(totals, [SerialSource(), SerialSource()], [3])
+
+
+def test_group_track_should_group_a_source_as_the_track_it_reads(tracks):
+    """Test that a source and the shorthand for it group alike.
+
+    Given:
+        Tracks given as paths, as sources, and as one stack of them.
+    When:
+        Each is grouped over the same windows.
+    Then:
+        All three should produce the same arrays and the same channel
+        count.
+    """
+
+    # Arrange
+    windows = window_frame([("chr1", 8, 16), ("chr2", 0, 8)])
+    read = [sources.as_source(track) for track in tracks]
+
+    # Act
+    by_path = cache.group_track(windows, tracks)
+    by_source = cache.group_track(windows, read)
+    by_stack = cache.group_track(windows, [sources.SourceStack(read)])
+
+    # Assert
+    for grouped in (by_source, by_stack):
+        assert grouped[4] == by_path[4]
+        for mine, theirs in zip(grouped[:4], by_path[:4]):
+            assert mine.tobytes() == theirs.tobytes()
+
+
+def test_group_track_should_count_a_wide_sources_channels_against_the_limit(tracks):
+    """Test the channel limit where a source makes several channels.
+
+    Given:
+        A list of stacks, fewer entries than the channel index holds
+        and more channels than it does.
+    When:
+        They are grouped.
+    Then:
+        It should raise `ValueError` naming the limit.
+    """
+
+    # Arrange
+    windows = window_frame([("chr1", 8, 16)])
+    stack = sources.SourceStack([sources.as_source(track) for track in tracks])
+    limit = numpy.iinfo(numpy.int16).max
+
+    # Act & assert
+    with pytest.raises(ValueError, match="more channels than"):
+        cache.group_track(windows, [stack] * (limit // 2 + 1))
+
+
+def test_window_cache_key_should_key_a_source_as_the_path_it_reads(tracks, tmp_path):
+    """Test that a source and the shorthand for it key alike.
+
+    Given:
+        Tracks given as paths, and as the sources of those paths.
+    When:
+        Each is keyed with the same other arguments.
+    Then:
+        The keys should be equal, so an entry built from one is found
+        by the other.
+    """
+
+    # Arrange
+    reference = builders.write_fasta(str(tmp_path / "ref.fa"), {"chr1": 64, "chr2": 64})
+    read = [sources.as_source(track) for track in tracks]
+
+    # Act
+    by_path = cache.window_cache_key(tracks, reference, None, None)
+    by_source = cache.window_cache_key(read, reference, None, None)
+    by_stack = cache.window_cache_key([sources.SourceStack(read)], reference, None, None)
+
+    # Assert
+    assert by_path == by_source == by_stack
+
+
+def test_window_cache_key_should_tell_apart_keys_that_join_to_one_text(tmp_path):
+    """Test that one source's key cannot run into the next's.
+
+    Given:
+        Two lists of two sources whose keys are different and join to
+        the same text.
+    When:
+        A window cache over each is keyed.
+    Then:
+        The keys should differ, so neither list is served the other's
+        entry.
+    """
+
+    # Arrange
+    reference = builders.write_fasta(str(tmp_path / "ref.fa"), {"chr1": 64, "chr2": 64})
+    first = [KeyedSource("run1"), KeyedSource("0-ctl")]
+    second = [KeyedSource("run10"), KeyedSource("-ctl")]
+
+    # Act
+    keys = [
+        cache.window_cache_key(named, reference, None, None) for named in (first, second)
+    ]
+
+    # Assert
+    assert keys[0] != keys[1]
+
+
+def test_window_cache_key_should_raise_type_error_for_a_source_with_no_key(
+    tracks, tmp_path
+):
+    """Test that a source stating no key cannot be persisted.
+
+    Given:
+        A source that does not define ``key``.
+    When:
+        A window cache over it is keyed.
+    Then:
+        It should raise `TypeError` naming ``cache_dir=False``.
+    """
+
+    # Arrange
+    reference = builders.write_fasta(str(tmp_path / "ref.fa"), {"chr1": 64, "chr2": 64})
+
+    # Act & assert
+    with pytest.raises(TypeError, match="cache_dir=False"):
+        cache.window_cache_key([SerialSource()], reference, None, None)
 
 
 def test_group_track_should_group_more_bigwigs_than_one_group_of_readers(
@@ -5163,7 +5225,7 @@ class TestWindowSignalCache:
 
         # Arrange
         windows = window_frame([("chr1", 8, 16), ("chr2", 0, 8), ("chr1", 396, 404)])
-        store = stores.TrackStore(tracks)
+        store = sources.TrackStore(tracks)
 
         # Act
         built = cache.WindowSignalCache.build(windows, tracks, residency=residency)
@@ -5205,7 +5267,7 @@ class TestWindowSignalCache:
         ]
         starts = sorted({(chrom, max(0, pos - span // 2)) for chrom, pos in rows})
         windows = window_frame([(chrom, start, start + span) for chrom, start in starts])
-        store = stores.TrackStore(tracks)
+        store = sources.TrackStore(tracks)
         built = cache.WindowSignalCache.build(windows, tracks, residency=residency)
 
         # Act
@@ -6155,73 +6217,6 @@ def test_hash_reference_should_change_with_the_contigs(tmp_path):
 
     # Assert
     assert digests[0] != digests[1]
-
-
-def test_file_stamp_should_answer_the_size_and_modification_time(tmp_path):
-    """Test the text a key holds for a file it does not hash.
-
-    Given:
-        A file of five bytes.
-    When:
-        Its stamp is taken.
-    Then:
-        It should be the size and the nanosecond modification time,
-        colon-separated.
-    """
-
-    # Arrange
-    path = tmp_path / "f"
-    path.write_bytes(b"12345")
-    info = os.stat(path)
-
-    # Act
-    stamp = cache.file_stamp(str(path))
-
-    # Assert
-    assert stamp == "5:{}".format(info.st_mtime_ns)
-
-
-def test_file_stamp_should_change_with_the_size(tmp_path):
-    """Test that a rewritten file stamps differently.
-
-    Given:
-        A file of five bytes, stamped, then rewritten with six and its
-        modification time set back to what it was.
-    When:
-        It is stamped again.
-    Then:
-        The two stamps should differ.
-    """
-
-    # Arrange
-    path = tmp_path / "f"
-    path.write_bytes(b"12345")
-    info = os.stat(path)
-    before = cache.file_stamp(str(path))
-    path.write_bytes(b"123456")
-    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
-
-    # Act
-    after = cache.file_stamp(str(path))
-
-    # Assert
-    assert after != before
-
-
-def test_file_stamp_should_raise_file_not_found_error_for_a_missing_file(tmp_path):
-    """Test the refusal of a file that does not exist.
-
-    Given:
-        A path with nothing at it.
-    When:
-        Its stamp is taken.
-    Then:
-        It should raise `FileNotFoundError`.
-    """
-
-    # Act & assert
-    with pytest.raises(FileNotFoundError):
-        cache.file_stamp(str(tmp_path / "absent"))
 
 
 def test_window_cache_key_should_answer_the_same_key_for_the_same_inputs(tmp_path):

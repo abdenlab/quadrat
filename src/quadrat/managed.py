@@ -1,20 +1,17 @@
-"""Tracks the training loader piles up itself, from the alignments it is given.
+"""Alignments as a signal source: piled up whole into tracks, or by region as asked.
 
-Provides `Alignments`, a channel stated as the alignments it is piled
-up from rather than as a track; `alignment_groups`, which splits a track
-specification into its groups and refuses a stranded `Alignments`
-grouped with anything else; `managed_tracks`, which piles one up
-into an entry keyed by what decides its contents, or finds the entry
-already there; `alignments_key`, that key; `resolve_alignments`,
-which replaces every `Alignments` in a track specification by the
-tracks it piles up into; and `managed_track_dir_factory`, which makes
-a scratch directory for the entries where they are not to persist.
+Provides `Alignments`, the source of channels stated as the alignments
+they are piled up from; `PILE_UPS`, the ways it piles them up;
+`AlignmentRegions`, the source it is read through where it piles up by
+region, and `EngineRegions`, the default reader behind that one;
+`managed_tracks`, which piles an `Alignments` up whole into an entry
+keyed by what decides its contents, or finds the entry already there;
+and `alignments_key`, that key.
 
 Everything here is package-internal: no name carries a ``# public``
 marker and none is re-exported from `quadrat`.
 """
 
-import contextlib
 import dataclasses
 import fcntl
 import hashlib
@@ -23,18 +20,54 @@ import os
 import shutil
 from importlib.metadata import version
 
-from quadrat._engine import fspath_or_none, item_list
-from quadrat.alignments import bam_index_path
-from quadrat.cache import file_stamp, hash_reference, make_scratch_dir
+import numpy
+
+from quadrat._engine import (
+    SIZES_TABLE,
+    engine,
+    exclusive_pileup,
+    fspath_or_none,
+    import_on_first_use,
+    item_list,
+    registered_frames,
+)
+from quadrat.alignments import (
+    bam_contigs,
+    bam_index_path,
+    deregister_alignments,
+    register_alignments,
+)
+from quadrat.cache import default_cache_dir, hash_reference, owned_scratch_dir
 from quadrat.pileup import Aggregate, pileup_alignments
+from quadrat.pileup.sql import pileup_sql, record_filters
+from quadrat.pileup.track import (
+    chrom_sizes_frame,
+    skipped_records,
+    skipped_reference_error,
+)
+from quadrat.reference import chrom_lengths
+from quadrat.sources import (
+    SignalSource,
+    SourceStack,
+    TrackSource,
+    by_contig,
+    file_stamp,
+    rows_answer,
+)
 from quadrat.tables import (
     MANIFEST_VERSION,
     commit_directory,
     read_manifest,
     require_complete,
     stage_directory,
+    strand_slices,
     track_paths,
 )
+
+#: How an `Alignments` piles its alignments up: whole, once, into
+#: tracks it then reads, the default; or by region, at each read, over
+#: the windows the read asks for.
+PILE_UPS = ("whole", "regions")
 
 #: Folded into every key first, so a managed track key can never equal
 #: a key minted for anything else from the same bytes.
@@ -45,37 +78,100 @@ _KEY_DOMAIN = b"quadrat-managed-tracks"
 #: two entries apart.
 _TRACK_NAME = "channel"
 
+#: The refusal of an `Alignments` used where a prepared source is.
+_UNPREPARED = (
+    "An Alignments is read through the source its prepare(sequences) "
+    "answers, which has the reference it is piled up against; {} was {} "
+    "itself."
+)
+
+#: The most regions one query of `EngineRegions` reads, over all the
+#: alignments of its channel; its notes give the figures that set it.
+_REGIONS_PER_QUERY = 256
+
 
 @dataclasses.dataclass(frozen=True)
-class Alignments:
-    """A channel stated as the alignments it is piled up from.
+class Alignments(SignalSource):
+    """The source of a channel stated as the alignments it is piled up from.
 
-    `quadrat.loader.build_training_loader` accepts one wherever it
-    accepts a track, and piles it up with `quadrat.pileup_alignments`
-    before it reads it, as `managed_tracks` states. An unstranded
-    ``aggregate`` makes one channel. A stranded one makes two, the
-    ``+`` channel then the ``-`` one, and is a group of its own, so a
-    mirrored draw swaps them as it swaps a stranded pair of tracks;
-    `resolve_alignments` refuses one given inside a group of more.
+    An unstranded ``aggregate`` makes one channel. A stranded one makes
+    two, the ``+`` channel then the ``-`` one, and is a group of its
+    own, so a mirrored draw swaps them as it swaps a stranded pair of
+    tracks. Several paths are pooled into the same channel or channels.
+
+    **How it is piled up** is ``pile_up``'s to say, and nothing that
+    reads the source can tell which it was: either answers the same
+    sites and the same totals, to the bit.
+
+    ``"whole"``
+        Every alignment is piled up genome-wide by
+        `quadrat.pileup_alignments`, once, into tracks kept under
+        ``track_dir``, as `managed_tracks` states, or found there from
+        an earlier run, and the source reads those tracks as
+        `quadrat.sources.TrackSource` reads one. The cost is paid
+        before the first read, in proportion to the records.
+    ``"regions"``
+        Nothing is piled up ahead and nothing is written. Each read
+        piles up the regions of the windows it is asked for, through
+        ``reader``, as `AlignmentRegions` states. The cost is paid at
+        every read, in proportion to the windows.
+
+    Needs the ``pileup`` extra: under ``"whole"`` wherever its tracks
+    are not already under ``track_dir``, as `quadrat.pileup_alignments`
+    does, and under ``"regions"`` wherever its reader does, as
+    `EngineRegions` states for the default.
 
     A value: it compares and hashes by its fields, and every field is
-    validated when it is constructed. It cannot be subclassed: its
-    readers trust its fields as validated, which a subclass could
-    override.
+    validated when it is constructed. It is not itself read: `prepare`
+    answers the source that is. It cannot be subclassed: its readers
+    trust its fields as validated, which a subclass could override.
 
     :param paths: The alignments, BAM or SAM, as one path or a `list`
         or `tuple` of them, each a `str`, `bytes` or `os.PathLike`.
-        Several are pooled into the same channel or channels, as
-        `quadrat.pileup_alignments` pools them. Held as a `tuple` of
-        `str`.
+        Held as a `tuple` of `str`.
     :param aggregate: What the pileup counts, as a `quadrat.Aggregate`.
+    :param pile_up: One of `PILE_UPS`, as above.
+    :param reader: What reads the alignments' regions under
+        ``"regions"``: a callable taking this `Alignments` and the
+        reference and answering an object whose ``pile_up(chroms,
+        starts, ends)`` answers as `EngineRegions.pile_up` does, or
+        ``None`` for `EngineRegions`, which reads with polars-bio
+        through this package's engine. The callable and the object
+        it answers are both copied into every loader worker that reads
+        the source, so both must pickle, a callable by reference as a
+        class or a module-level function does. What the object opens
+        it keeps per process, as `quadrat.stores.ProcessLocalHandles`
+        keeps a reader's, and drops in a ``release()`` where it has
+        one, which the source's own release calls. Its batches must
+        hold every window asked for exactly once, which each read
+        checks. The reader is no part of `alignments_key`:
+        every reader answers what the whole pileup holds, so what one
+        filled another may serve.
+    :param track_dir: Where the tracks of ``"whole"`` are kept, as a
+        `str`, `bytes` or `os.PathLike`; ``None`` for
+        ``quadrat.cache.default_cache_dir("tracks")``; or ``False`` for
+        a scratch directory of this process's, as
+        `quadrat.cache.owned_scratch_dir` makes one where
+        ``QUADRAT_SCRATCH_DIR`` or the platform says, a new one at
+        every `prepare`, removed when the process exits. Tracks piled
+        up there are keyed by `alignments_key` rather than by where
+        they are, so a cache of them is found again by a later run.
+        Held as a `str` where it is a path.
     :raises TypeError: if ``paths`` is neither a path nor a `list` or
-        `tuple` of paths, or ``aggregate`` is not a `quadrat.Aggregate`.
-    :raises ValueError: if ``paths`` holds no path.
+        `tuple` of paths, ``aggregate`` is not a `quadrat.Aggregate`,
+        ``reader`` is neither ``None`` nor callable, or ``track_dir``
+        is none of the above.
+    :raises ValueError: if ``paths`` holds no path; if ``pile_up`` is
+        not one of `PILE_UPS`; if a ``reader`` is given under
+        ``"whole"``, which reads no region; or if a ``track_dir`` is
+        given under ``"regions"``, which keeps no track.
     """
 
     paths: object
     aggregate: Aggregate = Aggregate()
+    pile_up: str = "whole"
+    reader: object = None
+    track_dir: object = None
 
     def __init_subclass__(cls, **kwargs):
         raise TypeError(
@@ -101,13 +197,479 @@ class Alignments:
                 "Alignments.aggregate is what the pileup counts, as an "
                 "Aggregate; got {}.".format(type(self.aggregate).__name__)
             )
+        if self.pile_up not in PILE_UPS:
+            raise ValueError(
+                "Alignments.pile_up is one of {}, got {!r}.".format(
+                    ", ".join(repr(choice) for choice in PILE_UPS), self.pile_up
+                )
+            )
+        if self.reader is not None and not callable(self.reader):
+            raise TypeError(
+                "Alignments.reader is called with the Alignments and the "
+                "reference for what reads their regions, so it must be "
+                "callable or None; got {}.".format(type(self.reader).__name__)
+            )
+        track_dir = self.track_dir
+        if track_dir is not None and track_dir is not False:
+            track_dir = fspath_or_none(track_dir)
+            if track_dir is None:
+                raise TypeError(
+                    "Alignments.track_dir is a directory, None or False, got "
+                    "{!r}.".format(self.track_dir)
+                )
+        if self.pile_up == "whole" and self.reader is not None:
+            raise ValueError(
+                "Alignments.reader reads regions, and pile_up='whole' reads "
+                "none: the whole alignments are piled up by this package's "
+                "engine. Give the reader with pile_up='regions'."
+            )
+        if self.pile_up == "regions" and track_dir is not None:
+            raise ValueError(
+                "Alignments.track_dir is where pile_up='whole' keeps its "
+                "tracks, and pile_up='regions' keeps none."
+            )
         object.__setattr__(self, "paths", tuple(paths))
+        object.__setattr__(self, "track_dir", track_dir)
 
     @property
     def n_channels(self):
         """Return how many channels the alignments make: ``1`` unstranded, ``2`` stranded."""
 
         return 1 if self.aggregate.unstranded else 2
+
+    def prepare(self, sequences, *, verbose=False):
+        """Return the source the alignments are read through, piling them up first under ``"whole"``.
+
+        :param sequences: The reference, as `quadrat.pileup_alignments`
+            takes it.
+        :param verbose: Whether a pileup prints its progress, as
+            `quadrat.pileup_alignments` takes ``verbose``.
+        :returns: Under ``"whole"``, a source over the tracks
+            `managed_tracks` answers; under ``"regions"``, an
+            `AlignmentRegions`.
+        :raises TypeError: under ``"regions"``, if what ``reader``
+            answers has no ``pile_up`` to call.
+        :raises: under ``"whole"``, whatever `managed_tracks` raises,
+            or `quadrat.cache.owned_scratch_dir` for a scratch
+            ``track_dir``; under ``"regions"``, whatever the reader
+            raises when it is made, as `EngineRegions` states for the
+            default.
+        """
+
+        if self.pile_up == "regions":
+            reader = (EngineRegions if self.reader is None else self.reader)(
+                self, sequences
+            )
+            if not callable(getattr(reader, "pile_up", None)):
+                raise TypeError(
+                    "Alignments.reader answers what reads the alignments' "
+                    "regions, an object with a pile_up(chroms, starts, ends); "
+                    "it answered a {}.".format(type(reader).__name__)
+                )
+            return AlignmentRegions(self, sequences, reader)
+        scratch = None
+        if self.track_dir is False:
+            # Removed at once where the pileup fails, as
+            # `owned_scratch_dir` states.
+            with owned_scratch_dir() as scratch:
+                tracks = managed_tracks(self, sequences, scratch, verbose=verbose)
+        else:
+            tracks = managed_tracks(
+                self,
+                sequences,
+                default_cache_dir("tracks")
+                if self.track_dir is None
+                else self.track_dir,
+                verbose=verbose,
+            )
+        if scratch is None:
+            sources = [TrackSource(track) for track in tracks]
+        else:
+            key = alignments_key(self, sequences)
+            sources = [
+                _ScratchTrack(track, "{}:{}".format(key, channel))
+                for channel, track in enumerate(tracks)
+            ]
+        return sources[0] if len(sources) == 1 else SourceStack(sources)
+
+    def key(self):
+        """Refuse: an `Alignments` is keyed through what `prepare` answers.
+
+        :raises TypeError: always.
+        """
+
+        raise TypeError(_UNPREPARED.format(self, "keyed"))
+
+    def read(self, chroms, starts, ends, *, threads=1):
+        """Refuse: an `Alignments` is read through what `prepare` answers.
+
+        :raises TypeError: always.
+        """
+
+        raise TypeError(_UNPREPARED.format(self, "read"))
+
+
+class AlignmentRegions(SignalSource):
+    """Read an `Alignments`' channels by piling up the regions each read asks for.
+
+    Each read hands its windows to the reader, which answers, for
+    batches of them, the rows a pileup of the whole alignments holds
+    there; each window's sites and totals are taken from those rows as
+    `quadrat.sources.TrackSource` takes a track's, through
+    `quadrat.sources.rows_answer`. So a window answers what the tracks piled up from the same alignments
+    answer for it, sites and totals, byte for byte.
+
+    Nothing is written and nothing is kept but what the reader keeps.
+    No two sites of a window share a base and a channel, a pileup
+    holding one row a position.
+
+    :param alignments: The `Alignments`.
+    :param sequences: The reference, as `quadrat.pileup_alignments`
+        takes it.
+    :param reader: What reads the regions, as `Alignments` states its
+        ``reader`` answers one.
+    """
+
+    distinct = True
+
+    def __init__(self, alignments, sequences, reader):
+        self.alignments = alignments
+        self.sequences = os.fspath(sequences)
+        self.reader = reader
+        self._local = None
+
+    def __repr__(self):
+        return "AlignmentRegions({!r})".format(self.alignments)
+
+    @property
+    def n_channels(self):
+        """Return the channels the `Alignments` makes."""
+
+        return self.alignments.n_channels
+
+    def key(self):
+        """Return `alignments_key` of the alignments and the reference.
+
+        :raises: whatever `alignments_key` raises.
+        """
+
+        return alignments_key(self.alignments, self.sequences)
+
+    def read(self, chroms, starts, ends, *, threads=1):
+        """Return the windows' sites and totals, as the class states them.
+
+        :raises ValueError: for a record a ``"span"`` aggregate without
+            ``spliced`` refuses, as `quadrat.pileup_alignments` refuses
+            it, where the reader meets one; or if the reader's batches
+            do not hold every window asked for exactly once.
+        """
+
+        return self._read(chroms, starts, ends, True, True)
+
+    def sites(self, chroms, starts, ends, *, threads=1):
+        """Return the windows' sites from the rows piled up, totalling nothing."""
+
+        return self._read(chroms, starts, ends, True, False)[0]
+
+    def totals(self, chroms, starts, ends, *, threads=1):
+        """Return the windows' totals from the rows piled up, building no site."""
+
+        return self._read(chroms, starts, ends, False, True)[1]
+
+    def release(self):
+        """Drop what this process has opened, the reader's included where it has a ``release``."""
+
+        super().release()
+        release = getattr(self.reader, "release", None)
+        if callable(release):
+            release()
+
+    def _read(self, chroms, starts, ends, sites, total):
+        """``(parts, totals)`` as `read` answers them: the parts empty unless ``sites``, the totals zero unless ``total``."""
+
+        chroms = numpy.asarray(chroms, dtype=str)
+        starts = numpy.asarray(starts, dtype=numpy.int64)
+        ends = numpy.asarray(ends, dtype=numpy.int64)
+        aggregate = self.alignments.aggregate
+        totals = numpy.zeros((len(starts), self.n_channels), dtype=numpy.float64)
+        parts = []
+        answered = numpy.zeros(len(starts), dtype=numpy.int64)
+        for asked, piled in self.reader.pile_up(chroms, starts, ends):
+            asked = numpy.asarray(asked, dtype=numpy.int64)
+            numpy.add.at(answered, asked, 1)
+            contigs = by_contig(chroms[asked])
+            for channel, held in enumerate(piled):
+                for chrom, places in contigs:
+                    read = held.get(chrom)
+                    if read is not None:
+                        rows_answer(
+                            read,
+                            aggregate.signal,
+                            aggregate.scale_factor,
+                            asked[places],
+                            starts,
+                            ends,
+                            channel,
+                            parts if sites else None,
+                            totals if total else None,
+                        )
+        if not (answered == 1).all():
+            raise ValueError(
+                "{!r} answered {} of the {} windows it was asked for other "
+                "than once; a reader's batches hold every window exactly "
+                "once.".format(self.reader, int((answered != 1).sum()), len(starts))
+            )
+        return parts, totals
+
+
+class EngineRegions(object):
+    """Read an `Alignments`' regions with polars-bio, through this package's engine.
+
+    The default reader behind `AlignmentRegions`, and the model for
+    another: a reader is made from an `Alignments` and the reference,
+    answers `pile_up`, and is copied into every process that reads.
+
+    **A read.** Each window is widened by how far a record can start
+    from a position it counts at, merged with its neighbours where they
+    meet, and the alignments are piled up over those regions alone, by
+    one query per `_REGIONS_PER_QUERY` regions across the alignments:
+    `quadrat.pileup.sql.pileup_sql` given ``regions``, which reads each
+    region through the alignment's index. It is the query a pileup of
+    the whole alignments runs, over the records whose start lies in a
+    region, so every position inside a window holds what the pileup's
+    track holds there.
+
+    How far a record can start from a position it counts at turns on
+    the longest reference any record the aggregate counts spans on the
+    window's contig. The longest spans are read at the first read, by
+    one pass over the alignments, and kept, so a copy made after it
+    never makes the pass; a read costs in proportion to the records
+    near its windows and to the longest record on each window's contig:
+    one record across a long intron widens every window on its contig
+    by the intron.
+
+    The alignments and the contig sizes are registered into the
+    engine's session for each query and dropped after it, under
+    `quadrat._engine.exclusive_pileup`, waiting for whatever else in
+    the process holds it. Needs the ``pileup`` extra.
+
+    :param alignments: The `Alignments`.
+    :param sequences: The reference, as `quadrat.pileup_alignments`
+        takes it.
+    :raises ValueError: if the aggregate counts midpoints with no
+        ``max_template_length``, so nothing bounds how far from a
+        window a fragment's record can sit; or if an alignment's header
+        cannot be read as a BAM's, which a read by region needs, to
+        know the contigs it may ask for.
+    :raises FileNotFoundError: if an alignment does not exist, or has
+        no index, which a read by region needs.
+
+    .. rubric:: Implementation notes
+
+    Measured over two million records on one 50 Mb contig: a query of
+    16 to 256 regions of 2,400 bases costs 1.0 to 1.5 ms a region, one
+    of 1,024 regions 3.4 ms a region, and one region alone 18 to 60 ms,
+    the cost of a query. A region reaches the index only where both its
+    bounds are on ``start``: ``start < hi AND "end" > lo`` reads the
+    contig from its first base, and an ``OR`` of ranges in one
+    ``WHERE`` reads it whole. That is why the reach is bounded by the
+    longest record rather than taken from each record's end, and why
+    the regions are ``UNION ALL`` branches.
+
+    The midpoint refusal is what makes a read exact: a fragment's
+    midpoint can sit as far from its record as the fragment is long.
+    """
+
+    def __init__(self, alignments, sequences):
+        aggregate = alignments.aggregate
+        if aggregate.position == "midpoint" and aggregate.max_template_length is None:
+            raise ValueError(
+                "Reading midpoints by region needs Aggregate.max_template_length, "
+                "which bounds how far from a window a fragment's record can sit; "
+                "{} gives none. Set it, e.g., to the longest fragment you "
+                "mean to count.".format(alignments)
+            )
+        contigs = []
+        for path in alignments.paths:
+            if not os.path.exists(path):
+                raise FileNotFoundError("No alignment at {!r}.".format(path))
+            if bam_index_path(path) is None:
+                raise FileNotFoundError(
+                    "Reading alignments by region needs an index, and {!r} has "
+                    "none; index it, e.g., with samtools index.".format(path)
+                )
+            names = bam_contigs(path)
+            if names is None:
+                raise ValueError(
+                    "Reading alignments by region needs a BAM whose header "
+                    "names its contigs, and the header of {!r} cannot be read "
+                    "as one.".format(path)
+                )
+            contigs.append(frozenset(names))
+        self.alignments = alignments
+        self._contigs = tuple(contigs)
+        self._lengths = dict(chrom_lengths(os.fspath(sequences)))
+        self._longest = None
+
+    def longest(self):
+        """Return the longest reference a record the aggregate counts spans, per contig.
+
+        Read by one pass over the alignments at the first call, which a
+        first read makes, and kept, as the class states.
+
+        :returns: A `dict` from each contig holding such a record to
+            the span, in bases.
+        """
+
+        if self._longest is None:
+            self._longest = self._scanned_longest()
+        return self._longest
+
+    def pile_up(self, chroms, starts, ends):
+        """Yield the windows asked for, in batches, each with the rows that answer it.
+
+        What `AlignmentRegions` reads through, and so what any reader
+        given as `Alignments`' ``reader`` answers.
+
+        :param chroms: Each window's contig, as an array of `str`.
+        :param starts: Each window's first base, as an ``int64`` array.
+        :param ends: Each window's end, likewise.
+        :returns: An iterator of ``(asked, rows)``. ``asked`` is some of
+            the windows, as their places in the request, every window
+            in exactly one batch. ``rows`` is a `list`, one entry per
+            channel (``+`` then ``-`` where the aggregate is stranded),
+            of a `dict` from contig to ``(positions, values)``:
+            ascending ``int64`` positions and ``float64`` values
+            holding, inside every window of the batch, what a pileup
+            of the whole alignments holds, counts scaled and coverage
+            deltas unscaled, as `quadrat.stores.chrom_track` answers a
+            track's. Rows outside the windows may be held too; for
+            coverage, the deltas of every record reaching a window
+            must be.
+        :raises ValueError: for a record an unspliced ``"span"``
+            refuses, whose start lies in a batch's regions.
+        """
+
+        aggregate = self.alignments.aggregate
+        above = (
+            abs(aggregate.start_shift)
+            + abs(aggregate.end_shift)
+            + (aggregate.max_template_length if aggregate.position == "midpoint" else 0)
+            + 1
+        )
+        longest = self.longest()
+        share = max(1, _REGIONS_PER_QUERY // len(self.alignments.paths))
+        asked, regions = [], []
+        for place in numpy.lexsort((starts, chroms)).tolist():
+            chrom = str(chroms[place])
+            low = max(0, int(starts[place]) - longest.get(chrom, 0) - above)
+            high = int(ends[place]) + above
+            if regions and regions[-1][0] == chrom and low <= regions[-1][2]:
+                regions[-1][2] = max(regions[-1][2], high)
+            else:
+                if len(regions) == share:
+                    yield asked, self._piled(regions)
+                    asked, regions = [], []
+                regions.append([chrom, low, high])
+            asked.append(place)
+        if asked:
+            yield asked, self._piled(regions)
+
+    def _scanned_longest(self):
+        """The spans `longest` keeps, by one pass over each alignment."""
+
+        longest = {}
+        with exclusive_pileup(blocking=True):
+            tables = register_alignments(list(self.alignments.paths))
+            try:
+                for table in tables:
+                    frame = (
+                        engine()
+                        .sql(
+                            'SELECT b.chrom AS chrom, MAX(CAST(b."end" AS BIGINT) '
+                            "- CAST(b.start AS BIGINT)) AS span FROM {} AS b "
+                            "WHERE {} GROUP BY b.chrom".format(
+                                table,
+                                " AND ".join(record_filters(self.alignments.aggregate)),
+                            )
+                        )
+                        .collect()
+                    )
+                    for chrom, span in frame.iter_rows():
+                        if span is not None:
+                            longest[chrom] = max(longest.get(chrom, 0), int(span))
+            finally:
+                deregister_alignments(tables)
+        return longest
+
+    def _piled(self, regions):
+        """Pile the alignments up over disjoint ``[chrom, low, high]`` regions of record starts.
+
+        One query, through `quadrat.pileup.sql.pileup_sql` given
+        ``regions``, with the alignments and the contig sizes registered
+        for this call alone, waiting for the process's pileup slot.
+        Answers the rows `pile_up` yields.
+        """
+
+        polars = import_on_first_use("polars")
+        alignments = self.alignments
+        with (
+            exclusive_pileup(blocking=True),
+            registered_frames({SIZES_TABLE: chrom_sizes_frame(self._lengths)}) as pb,
+        ):
+            tables = register_alignments(list(alignments.paths))
+            try:
+                sql = pileup_sql(
+                    tables,
+                    alignments.aggregate,
+                    regions={
+                        table: [tuple(span) for span in regions if span[0] in names]
+                        for table, names in zip(tables, self._contigs)
+                    },
+                )
+                frame = None if sql is None else pb.sql(sql).collect()
+            finally:
+                deregister_alignments(tables)
+        if frame is None:
+            return [{} for _ in range(alignments.n_channels)]
+        skipped = skipped_records(frame)
+        if skipped is not None:
+            raise skipped_reference_error(
+                *skipped, "no window of {} was read".format(alignments)
+            )
+        return [
+            {
+                chrom: (
+                    rows["pos"].cast(polars.Int64).to_numpy(),
+                    rows["value"].cast(polars.Float64).to_numpy(),
+                )
+                for (chrom,), rows in part.partition_by(
+                    "chrom", as_dict=True, maintain_order=True
+                ).items()
+            }
+            for part in strand_slices(frame, alignments.aggregate.unstranded)
+        ]
+
+
+class _ScratchTrack(TrackSource):
+    """A track piled up into a scratch directory, keyed by what it was piled up from.
+
+    A scratch directory has a new name every time, so the track's path
+    says nothing a later run can find again; what decides its contents
+    is the `alignments_key` of what was piled up, and its channel.
+
+    :param track: The track, as `quadrat.sources.TrackSource` takes it.
+    :param key: The key to answer.
+    """
+
+    def __init__(self, track, key):
+        super().__init__(track)
+        self._key = key
+
+    def key(self):
+        """Return the key the track was given."""
+
+        return self._key
 
 
 def alignments_key(alignments, sequences):
@@ -134,7 +696,7 @@ def alignments_key(alignments, sequences):
 
     .. rubric:: Implementation notes
 
-    An alignment is keyed by `quadrat.cache.file_stamp` rather than by
+    An alignment is keyed by `quadrat.sources.file_stamp` rather than by
     its bytes. An alignment runs to tens of gigabytes, and hashing it
     on every call would cost a large fraction of the pileup the key
     exists to skip; a stat costs microseconds and catches every rewrite
@@ -239,139 +801,6 @@ def managed_tracks(alignments, sequences, track_dir, verbose=False):
             shutil.rmtree(staging, ignore_errors=True)
             raise
     return paths
-
-
-@contextlib.contextmanager
-def managed_track_dir_factory(track_dir, scratch_dir=None):
-    """Yield a factory answering the directory managed track entries go in.
-
-    A directory that is named is answered as it is. Where none is, a
-    scratch directory is made when the factory is first called, and
-    removed with everything in it when the block exits, however it
-    exits, so nothing there persists, and a block that never calls the
-    factory makes nothing. A scratch directory belongs to one process:
-    two processes each make their own, and each piles up its own copy
-    of an entry.
-
-    :param track_dir: The managed track directory, as a `str`, `bytes`
-        or `os.PathLike`, or ``None`` for a scratch directory.
-    :param scratch_dir: Where a scratch directory is made, as
-        `quadrat.cache.make_scratch_dir` takes it.
-    :raises TypeError: on entry, if ``track_dir`` is neither ``None``
-        nor a path.
-
-    The factory raises what `quadrat.cache.make_scratch_dir` raises.
-    """
-
-    named = None
-    if track_dir is not None:
-        named = fspath_or_none(track_dir)
-        if named is None:
-            raise TypeError(
-                "track_dir is a directory or None, got {!r}.".format(track_dir)
-            )
-    made = None
-
-    def track_dir_factory():
-        nonlocal made
-        if named is not None:
-            return named
-        if made is None:
-            made = make_scratch_dir("quadrat-tracks-", scratch_dir)
-        return made
-
-    try:
-        yield track_dir_factory
-    finally:
-        if made is not None:
-            shutil.rmtree(made, ignore_errors=True)
-
-
-def resolve_alignments(specifications, sequences, track_dir_factory, verbose=False):
-    """Return track specifications with every `Alignments` replaced by its tracks.
-
-    Each `Alignments` is answered by `managed_tracks`, in place, and
-    its group grows by the channels it adds beyond one. Every other
-    track is answered unchanged and is not looked at. Every group of
-    every specification is checked before anything is piled up, so a
-    refused specification piles nothing up for any other.
-
-    :param specifications: The specifications, e.g., the signals and
-        the controls, each ``(tracks, group_sizes)`` as
-        `quadrat.groups.normalize_signal_groups` answers them, where
-        ``tracks`` may be ``None``.
-    :param sequences: The reference, as `managed_tracks` takes it.
-    :param track_dir_factory: A zero-argument callable answering the
-        managed track directory, as `managed_track_dir_factory` yields
-        one, called only where there is an `Alignments` to pile up.
-    :param verbose: Reaches `managed_tracks` unchanged.
-    :returns: A `list` of ``(tracks, group_sizes)``, one per
-        specification, in the order and the form they were given.
-    :raises ValueError: if a stranded `Alignments` shares its group
-        with any other track, which would make its two channels part
-        of a larger group that a mirrored draw reverses as a whole.
-    :raises: whatever `managed_tracks` or ``track_dir_factory`` raises,
-        unchanged, with nothing piled up for a later `Alignments`.
-    """
-
-    grouped = [
-        (tracks, group_sizes, alignment_groups(tracks, group_sizes))
-        for tracks, group_sizes in specifications
-    ]
-
-    resolved = []
-    for tracks, group_sizes, groups in grouped:
-        if tracks is None:
-            resolved.append((tracks, group_sizes))
-            continue
-        expanded_tracks = []
-        sizes = []
-        for group in groups:
-            expanded = []
-            for track in group:
-                if isinstance(track, Alignments):
-                    expanded.extend(
-                        managed_tracks(
-                            track, sequences, track_dir_factory(), verbose=verbose
-                        )
-                    )
-                else:
-                    expanded.append(track)
-            expanded_tracks.extend(expanded)
-            sizes.append(len(expanded))
-        resolved.append((expanded_tracks, sizes))
-    return resolved
-
-
-def alignment_groups(tracks, group_sizes):
-    """Return a track specification's groups, refusing a stranded `Alignments` in one of more.
-
-    :param tracks: The tracks, as `quadrat.groups.normalize_signal_groups`
-        answers them, or ``None``.
-    :param group_sizes: The size of each group, likewise.
-    :returns: A `list` of groups, each a `list` of the tracks it holds,
-        in order; empty for ``None``.
-    :raises ValueError: if a stranded `Alignments` shares its group
-        with any other track, which would make its two channels part
-        of a larger group that a mirrored draw reverses as a whole.
-    """
-
-    groups = []
-    position = 0
-    for size in group_sizes if tracks is not None else ():
-        group = list(tracks[position : position + size])
-        position += size
-        if size > 1 and any(
-            isinstance(track, Alignments) and not track.aggregate.unstranded
-            for track in group
-        ):
-            raise ValueError(
-                "a stranded Alignments is a signal group of its own, its + and "
-                "- channels: give it as an entry by itself rather than inside "
-                "a group of {}.".format(size)
-            )
-        groups.append(group)
-    return groups
 
 
 def _is_complete(root, key, paths):

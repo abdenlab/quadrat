@@ -729,7 +729,7 @@ def track_signal(source):
     `BIGWIG`, a format tag rather than a meaning: a bigWig carries no
     record, its values mean what its writer made them, and every reader
     of values dispatches on the tag before it reads one. Its index is
-    not walked here; `require_complete` and `quadrat.stores.open_track`
+    not walked here; `require_complete` and `quadrat.sources.as_source`
     walk and check it. Needs nothing the ``pileup`` extra installs.
 
     :param source: The track, as any shape `require_complete` takes.

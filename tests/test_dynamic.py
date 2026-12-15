@@ -1,25 +1,33 @@
-"""Tests for reading a window's signal straight from its alignments.
+"""Tests for reading a window's signal straight from its sources.
 
-`TestAlignmentWindows` pins the reader: what it refuses when built, how
-far it reaches and what moves its key, its draws against pysam's own
-reading of the same records and, byte for byte, against the window
-cache of a pileup, under any aggregate; its totals against
-`quadrat.cache.window_group_sums`; and its subsets. `TestFilledWindows`
-pins the store: opening, resuming and refusing one; answering what its
-reader answers, totals included; serving filled windows without the
-alignments; mending what a crash leaves; reading a store it cannot
-write or lock; releasing its file; and one store filled by several
-processes at once. A crash, and a store recording other counts, are
-set up through the store's files, whose layout `FilledWindows` states.
-The loader's own use of the readers is pinned in ``tests/test_loader.py``.
-The wait for the engine's pileup slot is set up by holding it through
-the private `quadrat._engine.exclusive_pileup`, there being no public
-route to hold it, as ``tests/test_reference.py`` does.
+`TestSourceWindows` pins the reader. Over alignments piled up by
+region: how far a region reaches, how many regions one query holds and
+what moves the reader's key; its draws against pysam's own reading of
+the same records and, byte for byte, against the window cache of a
+pileup, under any aggregate; its totals against
+`quadrat.cache.window_group_sums`; and its subsets. Over tracks of
+counts, tracks of coverage deltas, bigWigs and a mix of them: its draws
+against the window cache of the same sources and its totals against
+`quadrat.cache.source_totals`, to the bit; and the key a source held in
+memory refuses it. `TestFilledWindows` pins the store: opening,
+resuming and refusing one; answering what its reader answers, totals
+included; serving filled windows without the alignments, the tracks or
+the bigWigs they were read from; mending what a crash leaves; reading a
+store it cannot write or lock; releasing its file; and one store filled
+by several processes at once. A crash, and a store recording other
+counts, are set up through the store's files, whose layout
+`FilledWindows` states. What `quadrat.managed.EngineRegions` refuses of
+an alignment is pinned in ``tests/test_managed.py``, and the loader's
+own use of the readers in ``tests/test_loader.py``. The wait for the
+engine's pileup slot is set up by holding it through the private
+`quadrat._engine.exclusive_pileup`, there being no public route to hold
+it, as ``tests/test_reference.py`` does.
 
 Ordered foundational to derived, the reader before the store built
 over it, so ``pytest -x`` stops at the most fundamental failure.
 """
 
+import dataclasses
 import errno
 import gc
 import glob
@@ -37,7 +45,15 @@ import torch
 from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
-from quadrat import Aggregate, _engine, cache, dynamic, managed, pileup_alignments
+from quadrat import (
+    Aggregate,
+    _engine,
+    cache,
+    dynamic,
+    managed,
+    pileup_alignments,
+    sources,
+)
 from tests import (
     FILE_BACKED,
     TWO_CONTIGS,
@@ -48,6 +64,7 @@ from tests import (
     strand_channels,
     window_frame,
 )
+from tests.test_sources import OWN_SITES, OwnSource, own_dense
 
 #: The template-length ceiling every midpoint aggregate here is given,
 #: above every fragment `builders.write_mixed_pairs` writes.
@@ -100,6 +117,65 @@ WINDOWS = (
 )
 
 
+#: The kinds of file `write_signal_files` writes, as the channels of
+#: each reader the source-agnostic tests read through: one of each kind
+#: alone, and several at once.
+SOURCE_KINDS = {
+    "counts": ("counts",),
+    "coverage": ("coverage",),
+    "bigwig": ("bigwig",),
+    "mixed": ("counts", "bigwig", "coverage", "counts"),
+}
+
+
+def write_signal_files(root):
+    """Write one file of each kind a source reads, over `TWO_CONTIGS`, and return them by kind.
+
+    ``"counts"`` is a track of counts in thirds, every fourth position
+    recorded twice; ``"coverage"`` a track of coverage deltas of
+    overlapping spans, at a scale of a half; ``"bigwig"`` a bigWig of
+    runs of quarters. Every value is drawn from a fixed seed, so every
+    root holds the same values.
+    """
+
+    os.makedirs(root, exist_ok=True)
+    rng = numpy.random.default_rng(40)
+    counts = [
+        (chrom, pos, value / 3)
+        for chrom, pos, value in builders.scattered_rows(TWO_CONTIGS, 40)
+    ]
+    counts = counts + [(chrom, pos, value + 1.0) for chrom, pos, value in counts[::4]]
+    spans = [
+        (chrom, int(lo), int(lo) + int(width))
+        for chrom, size in TWO_CONTIGS.items()
+        for lo, width in zip(
+            rng.integers(0, size - 60, size // 20), rng.integers(1, 60, size // 20)
+        )
+    ]
+    deltas = [(chrom, lo, 1.0) for chrom, lo, _ in spans] + [
+        (chrom, hi, -1.0) for chrom, _, hi in spans
+    ]
+    runs = []
+    for chrom, size in TWO_CONTIGS.items():
+        edges = numpy.unique(rng.integers(0, size, size // 8))
+        for lo, hi in zip(edges[:-1:2], edges[1::2]):
+            runs.append((chrom, int(lo), int(hi), float(rng.integers(1, 9)) / 4))
+    return {
+        "counts": builders.write_track(str(root / "c.track.parquet"), counts),
+        "coverage": builders.write_track(
+            str(root / "d.track.parquet"), deltas, signal="coverage_deltas", scale=0.5
+        ),
+        "bigwig": builders.write_bigwig(str(root / "b.bw"), TWO_CONTIGS, runs),
+    }
+
+
+@pytest.fixture(scope="module")
+def signal_files(tmp_path_factory):
+    """`write_signal_files` written once for the module."""
+
+    return write_signal_files(tmp_path_factory.mktemp("dynamic-signal"))
+
+
 @pytest.fixture(scope="module")
 def pairs(corpus_factory, pysam):
     """An indexed reference over `TWO_CONTIGS` and `builders.write_mixed_pairs` on it."""
@@ -110,15 +186,35 @@ def pairs(corpus_factory, pysam):
     return corpus
 
 
-def reader_over(channels, sequences, windows=WINDOWS):
-    """Return an `AlignmentWindows` over ``(chrom, start, end)`` windows."""
+def windows_over(prepared, windows=WINDOWS):
+    """Return a `SourceWindows` over prepared sources and ``(chrom, start, end)`` windows."""
 
-    return dynamic.AlignmentWindows(
-        channels,
-        sequences,
+    return dynamic.SourceWindows(
+        prepared,
         [chrom for chrom, _, _ in windows],
         [start for _, start, _ in windows],
         [end for _, _, end in windows],
+    )
+
+
+def file_sources(paths):
+    """Return the source of each track or bigWig in ``paths``, a bigWig told by its name."""
+
+    return [
+        sources.BigWigSource(path) if path.endswith(".bw") else sources.TrackSource(path)
+        for path in paths
+    ]
+
+
+def reader_over(channels, sequences, windows=WINDOWS):
+    """Return a `SourceWindows` over `Alignments` channels, each piled up by region."""
+
+    return windows_over(
+        [
+            dataclasses.replace(channel, pile_up="regions").prepare(sequences)
+            for channel in channels
+        ],
+        windows,
     )
 
 
@@ -154,63 +250,8 @@ def fill_every_window(store):
     return store.n_windows
 
 
-class TestAlignmentWindows:
-    """Tests of `quadrat.dynamic.AlignmentWindows`."""
-
-    def test___init___should_raise_for_midpoints_with_no_template_ceiling(self, pairs):
-        """Test that midpoints read per window need a template-length ceiling.
-
-        Given:
-            An aggregate counting midpoints with no ``max_template_length``.
-        When:
-            An `AlignmentWindows` is built over it.
-        Then:
-            It should raise `ValueError` naming ``max_template_length``.
-        """
-
-        # Arrange
-        channel = managed.Alignments(pairs.bams, Aggregate(position="midpoint"))
-
-        # Act & assert
-        with pytest.raises(ValueError, match="max_template_length"):
-            reader_over([channel], pairs.fasta)
-
-    def test___init___should_raise_for_an_alignment_with_no_index(self, pairs, tmp_path):
-        """Test that a read by region needs each alignment's index.
-
-        Given:
-            A copy of an alignment with no index beside it.
-        When:
-            An `AlignmentWindows` is built over it.
-        Then:
-            It should raise `FileNotFoundError` naming the index.
-        """
-
-        # Arrange
-        bare = str(tmp_path / "bare.bam")
-        shutil.copyfile(pairs.bams[0], bare)
-
-        # Act & assert
-        with pytest.raises(FileNotFoundError, match="index"):
-            reader_over([managed.Alignments(bare)], pairs.fasta)
-
-    def test___init___should_raise_for_a_missing_alignment(self, tmp_path):
-        """Test that an alignment that does not exist is refused when the reader is built.
-
-        Given:
-            A path naming no file.
-        When:
-            An `AlignmentWindows` is built over it.
-        Then:
-            It should raise `FileNotFoundError` naming the path.
-        """
-
-        # Arrange
-        missing = str(tmp_path / "missing.bam")
-
-        # Act & assert
-        with pytest.raises(FileNotFoundError, match="missing.bam"):
-            reader_over([managed.Alignments(missing)], str(tmp_path / "genome.fa"))
+class TestSourceWindows:
+    """Tests of `quadrat.dynamic.SourceWindows`."""
 
     def test___init___should_raise_when_its_windows_differ_in_length(self, pairs):
         """Test that windows given as arrays of different lengths are refused.
@@ -218,100 +259,22 @@ class TestAlignmentWindows:
         Given:
             Two contigs, two starts and one end.
         When:
-            An `AlignmentWindows` is built over them.
+            A `SourceWindows` is built over them.
         Then:
-            It should raise `ValueError` naming the counts.
+            It should raise `ValueError` naming `SourceWindows` and the
+            counts.
         """
 
         # Act & assert
-        with pytest.raises(ValueError, match="one contig, start and end per window"):
-            dynamic.AlignmentWindows(
-                [managed.Alignments(pairs.bams)],
-                pairs.fasta,
+        with pytest.raises(
+            ValueError, match="SourceWindows takes one contig, start and end per window"
+        ):
+            dynamic.SourceWindows(
+                [managed.Alignments(pairs.bams, pile_up="regions").prepare(pairs.fasta)],
                 ["chr1", "chr1"],
                 [0, 100],
                 [100],
             )
-
-    def test___init___should_raise_for_an_alignment_that_is_no_bam(
-        self, pairs, tmp_path
-    ):
-        """Test that an indexed file whose header is no BAM's is refused.
-
-        Given:
-            A file of bytes that are no BAM, beside a copy of a real
-            alignment's index.
-        When:
-            An `AlignmentWindows` is built over it.
-        Then:
-            It should raise `ValueError` naming the path.
-        """
-
-        # Arrange
-        garbage = str(tmp_path / "garbage.bam")
-        with open(garbage, "wb") as handle:
-            handle.write(b"not a bam" * 100)
-        shutil.copyfile(pairs.bams[0] + ".bai", garbage + ".bai")
-
-        # Act & assert
-        with pytest.raises(ValueError, match="cannot be read as one"):
-            reader_over([managed.Alignments(garbage)], pairs.fasta)
-
-    def test___init___should_raise_for_a_channel_that_is_no_alignments(self, pairs):
-        """Test that every channel must be an `quadrat.managed.Alignments`.
-
-        Given:
-            A channel given as a bare path.
-        When:
-            An `AlignmentWindows` is built over it.
-        Then:
-            It should raise `TypeError` naming ``Alignments``.
-        """
-
-        # Act & assert
-        with pytest.raises(TypeError, match="Alignments"):
-            reader_over([pairs.bams[0]], pairs.fasta)
-
-    def test_reaches_should_reach_only_as_far_as_the_records_it_counts(
-        self,
-        corpus_factory,
-    ):
-        """Test that a record the aggregate does not count does not widen the regions.
-
-        Given:
-            Short records, and one supplementary record spanning most of
-            the contig, which the default aggregate excludes.
-        When:
-            A reader under the default aggregate, and one that counts
-            supplementary records, are asked how far they reach.
-        Then:
-            The first should reach as far as the short records alone; the
-            second as far as the long one, each one base further, as the
-            reach is stated.
-        """
-
-        # Arrange
-        corpus = corpus_factory(
-            "dynamic-reach",
-            TWO_CONTIGS,
-            n_bams=1,
-            index_fasta=True,
-            reads=(
-                ("a", "chr1", 100, "20M", 0),
-                ("b", "chr1", 300, "20M", 16),
-                ("long", "chr1", 10, "900M", 0x800),
-            ),
-        )
-
-        plain = reader_over([managed.Alignments(corpus.bams)], corpus.fasta)
-        every = reader_over(
-            [managed.Alignments(corpus.bams, Aggregate(exclude_flags=0))], corpus.fasta
-        )
-
-        # Act & assert
-        assert plain.reaches()[0]["chr1"] == (21, 1)
-        assert every.reaches()[0]["chr1"] == (901, 1)
-        assert every.reaches()[0]["chr2"] == (1, 1)
 
     @pytest.mark.parametrize(
         "change",
@@ -369,10 +332,12 @@ class TestAlignmentWindows:
             grouped as two and one, at a whole, a fractional or a negative
             scale, and the tracks a pileup of each writes.
         When:
-            The windows are totalled per group from an `AlignmentWindows`
-            read and by `quadrat.cache.window_group_sums` over the tracks.
+            The windows are totalled per group by
+            `quadrat.cache.pooled_totals` from a `SourceWindows` read and
+            from its totals, and by `quadrat.cache.window_group_sums`
+            over the tracks.
         Then:
-            The two should be equal, tensor for tensor.
+            All three should be equal, tensor for tensor.
         """
 
         # Arrange
@@ -395,66 +360,59 @@ class TestAlignmentWindows:
         rows = range(len(WINDOWS))
 
         # Act
-        actual = dynamic.group_totals(
-            numpy.stack([totals for _, totals in reader.read(rows)]), [2, 1]
+        read = cache.pooled_totals(
+            numpy.stack([totals for _, totals in reader.read(rows)]),
+            reader.source.sources,
+            [2, 1],
+        )
+        totalled = cache.pooled_totals(
+            reader.totals(rows), reader.source.sources, [2, 1]
         )
 
         # Assert
-        assert torch.equal(actual, expected)
+        assert torch.equal(read, expected)
+        assert torch.equal(totalled, expected)
 
-    def test_read_should_read_no_more_regions_a_query_than_its_share(
+    def test_read_should_read_no_more_than_256_regions_a_query(
         self, corpus_factory, mocker
     ):
-        """Test that every channel's query is held to its share of regions.
+        """Test that a read of many windows is split into queries of bounded size.
 
         Given:
-            Two channels over 600 windows 3 kb apart, one beside a record
-            long enough to merge every window into one region, the other's
-            600 regions more than the 256 a query holds.
+            A channel over 600 windows 3 kb apart, no two close enough to
+            merge into one region, so 600 regions: more than the 256 a
+            query holds.
         When:
             Every window is read, with `pileup_sql` spied on.
         Then:
             It should take more than one query, none holding more than 256
-            regions across its tables.
+            regions across its tables, and every window's region should be
+            in one of them.
         """
 
         # Arrange
-        sizes = {"chr1": 2_000_000}
         corpus = corpus_factory(
             "dynamic-share",
-            sizes,
+            {"chr1": 2_000_000},
             n_bams=1,
             index_fasta=True,
             reads=(("a", "chr1", 100, "20M", 0),),
         )
-        header = builders.alignment_header(sizes)
-        long_bam = builders.write_bam(
-            corpus.path("long.bam"),
-            [
-                builders.aligned_read(header, "a", "chr1", 100, "20M"),
-                builders.aligned_read(header, "long", "chr1", 10, "25M1900000N25M"),
-            ],
-            header,
-        )
         windows = [("chr1", 5000 + 3000 * i, 5240 + 3000 * i) for i in range(600)]
-        reader = reader_over(
-            [
-                managed.Alignments(corpus.bams),
-                managed.Alignments(long_bam, Aggregate(position="span", spliced=True)),
-            ],
-            corpus.fasta,
-            windows,
-        )
-        spy = mocker.spy(dynamic, "pileup_sql")
+        reader = reader_over([managed.Alignments(corpus.bams)], corpus.fasta, windows)
+        spy = mocker.spy(managed, "pileup_sql")
 
         # Act
         reader.read(range(len(windows)))
 
         # Assert
+        counts = [
+            sum(len(spans) for spans in call.kwargs["regions"].values())
+            for call in spy.call_args_list
+        ]
         assert spy.call_count > 1
-        for call in spy.call_args_list:
-            regions = call.kwargs["regions"]
-            assert sum(len(spans) for spans in regions.values()) <= 256
+        assert max(counts) <= 256
+        assert sum(counts) == len(windows)
 
     @settings(FILE_BACKED, max_examples=80)
     @given(
@@ -498,7 +456,7 @@ class TestAlignmentWindows:
             negative scale, and any window, jitter, length and orientation
             inside a contig.
         When:
-            The window is read through an `AlignmentWindows`.
+            The window is read through a `SourceWindows`.
         Then:
             It should equal, at every base, what pysam implies for the same
             records on each channel's strand, scaled, flipped and with the
@@ -567,7 +525,7 @@ class TestAlignmentWindows:
             cache built over a set of windows from the tracks a pileup of
             the records writes.
         When:
-            Every window is read through an `AlignmentWindows` over the
+            Every window is read through a `SourceWindows` over the
             same windows at several jitters, plain and mirrored.
         Then:
             Each read should hold the same bytes as the cache's read of
@@ -609,6 +567,150 @@ class TestAlignmentWindows:
             )
             assert read.numpy().tobytes() == want.numpy().tobytes()
 
+    @pytest.mark.parametrize("kinds", SOURCE_KINDS.values(), ids=SOURCE_KINDS.keys())
+    def test_window_should_read_what_the_window_cache_reads_of_any_source(
+        self, signal_files, kinds
+    ):
+        """Test a per-window read of tracks and bigWigs against their window cache.
+
+        Given:
+            A track of counts, a track of coverage deltas, a bigWig, or
+            several of them as the channels of one reader, and the window
+            cache built over a set of windows from the same files.
+        When:
+            Every window is read through a `SourceWindows` over the
+            files' sources at several jitters, plain and mirrored.
+        Then:
+            Each read should hold the same bytes as the cache's read of
+            the same draw.
+        """
+
+        # Arrange
+        paths = [signal_files[kind] for kind in kinds]
+        expected = cache.WindowSignalCache.build(
+            window_frame(WINDOWS), paths, residency="memory"
+        )
+        reader = windows_over(file_sources(paths))
+        draws = [
+            (index, jitter, mirrored)
+            for index in range(len(WINDOWS))
+            for jitter in (0, 17, 40)
+            for mirrored in (False, True)
+        ]
+
+        # Act
+        actual = [
+            reader.window(index, jitter, 200, mirrored)
+            for index, jitter, mirrored in draws
+        ]
+
+        # Assert
+        assert reader.n_channels == len(kinds)
+        assert all(read.any() for read in actual)
+        for (index, jitter, mirrored), read in zip(draws, actual):
+            want = expected.window(index, jitter, 200, mirrored)
+            assert read.numpy().tobytes() == want.numpy().tobytes()
+
+    def test_window_should_read_what_the_window_cache_reads_of_a_callers_own_source(
+        self,
+    ):
+        """Test a per-window read of a caller's own source against its window cache.
+
+        Given:
+            A caller's own source of two channels, answering sites from a
+            mapping in memory and defining nothing but its channels and its
+            read, and windows on two contigs and on one it holds nothing
+            on, one of them overlapping another.
+        When:
+            The windows are grouped into a window cache, and read one by
+            one through a reader of the source itself.
+        Then:
+            Every window should read as the same bytes from both, and as
+            the dense array the mapping implies.
+        """
+
+        # Arrange
+        source = OwnSource(OWN_SITES, 2)
+        windows = [("chr1", 0, 20), ("chr1", 8, 30), ("chr2", 0, 22), ("chr3", 0, 20)]
+        widths = [end - start for _, start, end in windows]
+        reader = dynamic.SourceWindows(
+            [source],
+            [chrom for chrom, _, _ in windows],
+            [start for _, start, _ in windows],
+            [end for _, _, end in windows],
+        )
+
+        # Act
+        cached = cache.WindowSignalCache.from_arrays(
+            cache.group_track(window_frame(windows), [source])
+        )
+        grouped = [
+            cached.window(index, 0, width).numpy() for index, width in enumerate(widths)
+        ]
+        drawn = [
+            reader.window(index, 0, width).numpy() for index, width in enumerate(widths)
+        ]
+
+        # Assert
+        assert cached.n_channels == reader.n_channels == 2
+        for (chrom, start, end), from_cache, from_source in zip(windows, grouped, drawn):
+            assert from_cache.dtype == from_source.dtype == numpy.float32
+            assert from_cache.tobytes() == from_source.tobytes()
+            numpy.testing.assert_array_equal(from_source, own_dense(start, end, chrom))
+
+    @pytest.mark.parametrize("kinds", SOURCE_KINDS.values(), ids=SOURCE_KINDS.keys())
+    def test_totals_should_total_as_source_totals_totals_any_source(
+        self, signal_files, kinds
+    ):
+        """Test a reader's totals of tracks and bigWigs against `source_totals`, to the bit.
+
+        Given:
+            A track of counts in thirds, a track of coverage deltas, a
+            bigWig, or several of them as the channels of one reader.
+        When:
+            Every window is totalled by a `SourceWindows` over the files'
+            sources, through its totals and through a read, the windows
+            asked for out of order.
+        Then:
+            Both should hold the bytes `quadrat.cache.source_totals`
+            answers for the same windows of the same sources.
+        """
+
+        # Arrange
+        paths = [signal_files[kind] for kind in kinds]
+        rows = [3, 5, 0, 4, 1, 2]
+        expected = cache.source_totals(window_frame(WINDOWS), file_sources(paths))[rows]
+        reader = windows_over(file_sources(paths))
+
+        # Act
+        totalled = reader.totals(rows)
+        read = numpy.stack([totals for _, totals in reader.read(rows)])
+
+        # Assert
+        assert totalled.dtype == numpy.float64
+        assert totalled.tobytes() == expected.tobytes()
+        assert read.tobytes() == expected.tobytes()
+
+    def test_key_should_raise_for_a_source_with_no_key(self):
+        """Test that a reader over a source held in memory has no key.
+
+        Given:
+            A reader over a `TrackSource` of an in-memory frame, which has
+            no key.
+        When:
+            The reader's key is taken.
+        Then:
+            It should raise `TypeError`, as the source does.
+        """
+
+        # Arrange
+        frame = builders.track_rows_frame([("chr1", 5, 1.0)])
+        reader = windows_over([sources.TrackSource(frame)])
+
+        # Act & assert
+        with pytest.raises(TypeError, match="has no key"):
+            reader.key()
+
     def test_window_should_read_spliced_coverage_as_the_pileup_does(
         self, spliced_corpus, tmp_path
     ):
@@ -619,7 +721,7 @@ class TestAlignmentWindows:
             ``spliced``, stranded, and the window cache over windows that
             cross their skipped runs.
         When:
-            Each window is read through an `AlignmentWindows`.
+            Each window is read through a `SourceWindows`.
         Then:
             It should hold the same bytes as the cache's read, the skipped
             runs left uncovered.
@@ -842,7 +944,7 @@ class TestAlignmentWindows:
         assert waited
         assert torch.equal(actual[0], expected)
 
-    def test_subset_should_read_the_windows_it_names(self, pairs):
+    def test_subset_should_read_the_windows_it_names_from_the_same_sources(self, pairs):
         """Test a subset of a reader.
 
         Given:
@@ -850,7 +952,8 @@ class TestAlignmentWindows:
         When:
             A subset naming two of them in reverse order is read.
         Then:
-            Its windows should be those two, in that order.
+            Its windows should be those two, in that order, read from the
+            reader's own sources.
         """
 
         # Arrange
@@ -861,6 +964,7 @@ class TestAlignmentWindows:
 
         # Assert
         assert picked.n_windows == 2
+        assert picked.source is reader.source
         assert torch.equal(picked.window(0, 0, 240), reader.window(4, 0, 240))
         assert torch.equal(picked.window(1, 0, 240), reader.window(1, 0, 240))
 
@@ -886,6 +990,29 @@ class TestAlignmentWindows:
         # Act & assert
         with pytest.raises(error):
             reader.subset(rows)
+
+    def test_totals_should_answer_no_row_for_no_window(self, signal_files):
+        """Test totalling no window at all.
+
+        Given:
+            A reader over a source of each kind.
+        When:
+            No window is totalled.
+        Then:
+            It should answer no row and a column per channel, as reading no
+            window answers no entry.
+        """
+
+        # Arrange
+        reader = windows_over(file_sources(signal_files.values()))
+
+        # Act
+        totals = reader.totals([])
+
+        # Assert
+        assert totals.shape == (0, reader.n_channels)
+        assert reader.read([]) == []
+        assert reader.read_sites([]) == []
 
 
 class TestFilledWindows:
@@ -920,6 +1047,27 @@ class TestFilledWindows:
         assert os.path.getsize(os.path.join(second.root, "sites.bin")) == size
         index = numpy.load(os.path.join(second.root, "index.npy"))
         assert (index > 0).sum() == 2
+
+    def test_open_should_raise_for_a_reader_whose_source_has_no_key(self, tmp_path):
+        """Test that a store cannot be filed for a source with no key.
+
+        Given:
+            A reader over a `TrackSource` of an in-memory frame, which has
+            no key.
+        When:
+            A store of its windows is opened.
+        Then:
+            It should raise `TypeError`, and make no store.
+        """
+
+        # Arrange
+        frame = builders.track_rows_frame([("chr1", 5, 1.0)])
+        reader = windows_over([sources.TrackSource(frame)])
+
+        # Act & assert
+        with pytest.raises(TypeError, match="has no key"):
+            dynamic.FilledWindows.open(reader, str(tmp_path / "stores"))
+        assert not (tmp_path / "stores").exists()
 
     def test_open_should_raise_for_a_store_recording_other_counts(self, pairs, tmp_path):
         """Test that a store whose record disagrees with its reader is refused.
@@ -1029,7 +1177,7 @@ class TestFilledWindows:
             max_size=12,
         )
     )
-    def test_window_should_answer_what_alignment_windows_answers(
+    def test_window_should_answer_what_source_windows_answers(
         self, pairs, tmp_path_factory, draws
     ):
         """Test a store's reads against the reader it fills from.
@@ -1106,6 +1254,52 @@ class TestFilledWindows:
         ]
 
         # Assert
+        for left, right in zip(first, again):
+            assert torch.equal(left, right)
+
+    def test_window_should_serve_a_filled_window_without_its_tracks_or_bigwigs(
+        self, tmp_path
+    ):
+        """Test that a filled window of tracks and bigWigs is read from the store alone.
+
+        Given:
+            A store over a track of counts, a bigWig and a track of
+            coverage deltas written for it, every window read once, at
+            several jitters, plain and mirrored.
+        When:
+            The files are deleted and every draw made again through the
+            store, reopened.
+        Then:
+            Each draw should equal the first.
+        """
+
+        # Arrange
+        files = write_signal_files(tmp_path / "signal")
+        paths = [files[kind] for kind in ("counts", "bigwig", "coverage")]
+        store = dynamic.FilledWindows.open(
+            windows_over(file_sources(paths)), str(tmp_path / "stores")
+        )
+        draws = [
+            (index, jitter, mirrored)
+            for index in range(len(WINDOWS))
+            for jitter in (0, 17, 40)
+            for mirrored in (False, True)
+        ]
+        first = [
+            store.window(index, jitter, 200, mirrored)
+            for index, jitter, mirrored in draws
+        ]
+        reopened = dynamic.FilledWindows(store.reader, store.root)
+        shutil.rmtree(tmp_path / "signal")
+
+        # Act
+        again = [
+            reopened.window(index, jitter, 200, mirrored)
+            for index, jitter, mirrored in draws
+        ]
+
+        # Assert
+        assert any(read.any() for read in first)
         for left, right in zip(first, again):
             assert torch.equal(left, right)
 

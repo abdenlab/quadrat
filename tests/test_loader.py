@@ -8,6 +8,13 @@ persisted entry answers the batches a cold build answers; and that the
 emitted stream does not depend on how many workers draw it or on
 whether they survive between epochs.
 
+The stream does not depend on what holds the signal or on when it is
+read either, and that is pinned byte for byte: alignments piled up
+whole or read by region, the tracks piled up from them, a bigWig of
+those tracks and a source of the caller's own, each under every choice
+of ``cache``, are compared with one loader over tracks read into an
+eagerly filled cache.
+
 The golden batch digests hash the tensors a loader emits over a corpus
 built from index arithmetic alone. `GOLDEN_BATCHES` was recorded from
 upstream cherimoya's own `PeakGenerator` at 5729b57 over the same
@@ -27,6 +34,7 @@ fundamental failure.
 """
 
 import copy
+import gc
 import hashlib
 import json
 import math
@@ -51,13 +59,13 @@ from quadrat import (
     Aggregate,
     cache,
     dataset,
-    dynamic,
     groups,
     loader,
     loci,
     managed,
     pileup_alignments,
     sampling,
+    sources,
     stores,
 )
 from quadrat.pileup import plan
@@ -70,6 +78,7 @@ from tests import (
     WORKER_TIMEOUT,
     before_92,
     builders,
+    coverage_from_track,
     dense,
     drain,
     one_hot,
@@ -85,6 +94,14 @@ IN_WINDOW, OUT_WINDOW, MAX_JITTER = 80, 40, 6
 
 
 BATCH_SIZE = 4
+
+
+# The three choices of ``cache``, and what a parametrized test calls
+# each.
+CACHES = ("eager", "on_draw", False)
+
+
+CACHE_IDS = ("eager", "on_draw", "no-cache")
 
 
 PEAKS = builders.intervals("chr1", 400, 3400, 75, 20) + builders.intervals(
@@ -266,6 +283,34 @@ def bigwigs(tmp_path_factory):
 
     return builders.write_bigwigs(
         tmp_path_factory.mktemp("loader-bigwig"), CHROM_SIZES, SIGNAL_ROWS + CONTROL_ROWS
+    )
+
+
+@pytest.fixture(scope="module")
+def pooled(alignment_corpus):
+    """Pile the alignment corpus up unstranded, and write the bigWig of the track's values.
+
+    Returns ``(track, bigwig)``: the 5' counts of both alignments in one
+    channel, as `quadrat.pileup_alignments` writes them, and a bigWig
+    holding the same value at every base, which a bigWig holds exactly,
+    a count being a whole number.
+    """
+
+    corpus = alignment_corpus
+    (track,) = pileup_alignments(
+        corpus.bams,
+        corpus.fasta,
+        corpus.path("pooled"),
+        aggregate=Aggregate(unstranded=True),
+    )
+    values = coverage_from_track([track], corpus.chrom_sizes)
+    rows = [
+        (chrom, int(pos), float(values[chrom][0, pos]))
+        for chrom in corpus.chrom_sizes
+        for pos in numpy.flatnonzero(values[chrom][0])
+    ]
+    return track, builders.write_bigwig(
+        corpus.path("pooled.bw"), corpus.chrom_sizes, rows
     )
 
 
@@ -499,34 +544,133 @@ def direct_dataset(corpus, signals, controls=None):
 
 
 def stream_bytes(batches):
-    """Return every tensor of a drained stream as bytes, in order."""
+    """Return every tensor of a drained stream as bytes, in order.
 
+    Refuses a stream with no batch, or whose tensors hold nothing but
+    zeros, so two streams compared through it cannot agree by both
+    being empty.
+    """
+
+    batches = list(batches)
+    assert batches, "the stream drew no batch"
+    assert any(tensor.any() for batch in batches for tensor in batch), (
+        "every tensor the stream drew is zero"
+    )
     return [
         tensor.contiguous().numpy().tobytes() for batch in batches for tensor in batch
     ]
 
 
-def alignment_arguments(corpus, **overrides):
+def alignment_arguments(corpus, pile_up="whole", **overrides):
     """Return loader arguments reading a corpus's alignments, with ``overrides`` applied.
 
     The signal is the alignments stranded, a group of its own, and the
-    control the same alignments pooled; a count floor of one drops the
-    loci holding nothing.
+    control the same alignments pooled, both piled up as ``pile_up``
+    says; a count floor of one drops the loci holding nothing.
     """
 
     return arguments(
         corpus,
         **dict(
             {
-                "signals": [managed.Alignments(corpus.bams)],
+                "signals": [managed.Alignments(corpus.bams, pile_up=pile_up)],
                 "controls": [
-                    managed.Alignments(corpus.bams, Aggregate(unstranded=True))
+                    managed.Alignments(
+                        corpus.bams, Aggregate(unstranded=True), pile_up=pile_up
+                    )
                 ],
                 "min_counts": 1,
             },
             **overrides,
         ),
     )
+
+
+def source_arguments(corpus, kind, **overrides):
+    """Return loader arguments reading a signal and a control of one kind of source.
+
+    ``"regions"`` is `alignment_arguments` with the alignments read by
+    region. ``"tracks"`` is the corpus's three signal tracks grouped
+    one and two, with the first as the control too, under the same
+    count floor.
+    """
+
+    if kind == "regions":
+        return alignment_arguments(corpus, pile_up="regions", **overrides)
+    return arguments(
+        corpus, **dict({"controls": [corpus.tracks[0]], "min_counts": 1}, **overrides)
+    )
+
+
+def pooled_channel(kind, corpus, pooled):
+    """Return a corpus's pooled 5' counts held as one kind of source.
+
+    ``kind`` is ``"track"`` or ``"bigwig"`` for the paths the `pooled`
+    fixture answers, or one of `quadrat.managed.PILE_UPS` for the
+    alignments themselves, piled up that way.
+    """
+
+    track, bigwig = pooled
+    if kind == "track":
+        return track
+    if kind == "bigwig":
+        return bigwig
+    return managed.Alignments(corpus.bams, Aggregate(unstranded=True), pile_up=kind)
+
+
+def stores_under(root):
+    """Return the directories under ``root`` that are stores of windows filled on draw."""
+
+    return [path for path in root.iterdir() if (path / "store.json").exists()]
+
+
+class HeldSource(sources.SignalSource):
+    """A caller's own source: one channel, answered by a track source it holds, with no key."""
+
+    def __init__(self, track):
+        self.held = sources.TrackSource(track)
+
+    @property
+    def n_channels(self):
+        return 1
+
+    def read(self, chroms, starts, ends, *, threads=1):
+        return self.held.read(chroms, starts, ends, threads=threads)
+
+
+class KeyedSource(HeldSource):
+    """A `HeldSource` that states a key: its own name and the key of the track it holds."""
+
+    def key(self):
+        return "keyed:" + self.held.key()
+
+
+class DeferredSource(sources.SignalSource):
+    """A source that reads nothing itself: `prepare` answers the track source that does.
+
+    ``prepared`` lists the arguments of every call of `prepare`, as
+    ``(sequences, verbose)``.
+    """
+
+    def __init__(self, track):
+        self.track = track
+        self.prepared = []
+
+    @property
+    def n_channels(self):
+        return 1
+
+    def prepare(self, sequences, *, verbose=False):
+        self.prepared.append((sequences, verbose))
+        return sources.TrackSource(self.track)
+
+
+class WidenedSource(DeferredSource):
+    """A source that says it makes one channel and is prepared as a stack of two."""
+
+    def prepare(self, sequences, *, verbose=False):
+        track = super().prepare(sequences, verbose=verbose)
+        return sources.SourceStack([track, track])
 
 
 def recording_loader(n_samples, fetch_size, pin=False):
@@ -3150,24 +3294,36 @@ def test_build_training_loader_should_draw_from_alignments_what_it_draws_from_th
     assert same_batches(drain(piled, n_epochs=1), drain(direct, n_epochs=1))
 
 
-@pytest.mark.parametrize("cached", [True, False], ids=["cache", "no-cache"])
+@pytest.mark.parametrize(
+    ("fill", "cached"),
+    [
+        ("eager", True),
+        ("eager", False),
+        ("on_draw", True),
+        ("on_draw", False),
+        (False, False),
+    ],
+    ids=["eager-kept", "eager-unkept", "on_draw-kept", "on_draw-scratch", "no-cache"],
+)
 def test_build_training_loader_should_draw_from_bigwigs_what_it_draws_from_tracks(
-    corpus, bigwigs, cached, tmp_path
+    corpus, bigwigs, fill, cached, tmp_path
 ):
     """Test that a channel given as a bigWig reads as the track of its values.
 
     Given:
         The corpus's five tracks, as signals grouped one and two and a
-        control pair, and five bigWigs holding the same values in the
-        same grouping, with the window cache in a directory of its own
-        or with no cache.
+        control pair, read into an eagerly filled cache; and five
+        bigWigs holding the same values in the same grouping, under
+        each choice of ``cache``, kept in a directory of its own or
+        not kept.
     When:
         A loader is built from each, with one seed, and two epochs are
         drawn from both.
     Then:
-        The two streams should be equal batch for batch, so the count
-        filters, the outlier mask, the grouping and the mirroring of a
-        pair all read a bigWig as the track of its values.
+        The two streams should hold the same bytes, tensor for tensor,
+        so the count filters, the outlier mask, the grouping and the
+        mirroring of a pair all read a bigWig as the track of its
+        values, whenever its windows are read.
     """
 
     # Arrange
@@ -3192,12 +3348,15 @@ def test_build_training_loader_should_draw_from_bigwigs_what_it_draws_from_track
             controls=[[controls[0], controls[1]]],
             min_counts=1,
             cache_dir=cache_dirs[1],
+            cache=fill,
         )
     )
 
     # Assert
+    assert read.dataset.n_peaks == direct.dataset.n_peaks
+    assert read.dataset.n_negatives == direct.dataset.n_negatives
     assert read.dataset.signal_groups == direct.dataset.signal_groups == (1, 2)
-    assert same_batches(drain(read, n_epochs=2), drain(direct, n_epochs=2))
+    assert stream_bytes(drain(read)) == stream_bytes(drain(direct))
 
 
 def test_build_training_loader_should_read_a_bigwig_beside_tracks_in_one_group(
@@ -3416,60 +3575,100 @@ def test_build_training_loader_should_reuse_piled_up_tracks_across_window_sets(
     assert len([name for name in os.listdir(windows) if "." not in name]) == 2
 
 
-def test_build_training_loader_should_persist_no_track_when_nothing_is_cached(
-    alignment_corpus, tmp_path, monkeypatch, mocker
+@pytest.mark.parametrize("cache_fill", ["eager", False], ids=["eager", "no-cache"])
+def test_build_training_loader_should_pile_up_into_scratch_when_the_source_keeps_no_track(
+    alignment_corpus, tmp_path, monkeypatch, mocker, cache_fill
 ):
-    """Test that a build that persists nothing piles up into its scratch and removes it.
+    """Test that a source told to keep no track piles up into a scratch directory.
 
     Given:
-        A loader built from an `quadrat.managed.Alignments` with
-        ``cache_dir=False`` and a named ``scratch_dir``, its mtime set to
-        the epoch, with ``QUADRAT_SCRATCH_DIR`` and the platform
-        temporary directory each pointed at a directory of their own.
+        An `quadrat.managed.Alignments` with ``track_dir=False``, in a
+        loader that persists nothing, with ``QUADRAT_SCRATCH_DIR`` and
+        the platform temporary directory each pointed at an empty
+        directory of their own; and a loader over the same alignments
+        whose tracks are kept in a named directory.
     When:
-        It is built and drawn from.
+        Each is built and drawn from for one epoch, with an eagerly
+        filled cache and with none.
     Then:
-        The named scratch directory should have been written to and be
-        empty again, the other two should be untouched, and nothing
-        should exist under the cache root.
+        The two streams should be equal batch for batch; the
+        platform's directory should be empty and nothing should exist
+        under the cache root; and ``QUADRAT_SCRATCH_DIR`` should hold
+        one directory, holding one committed entry of tracks, whether
+        or not the loader still reads it.
     """
 
     # Arrange
     corpus = alignment_corpus
-    named, variable, platform = (tmp_path / name for name in ("named", "var", "tmp"))
-    for directory in (named, variable, platform):
+    variable, platform = tmp_path / "var", tmp_path / "tmp"
+    for directory in (variable, platform):
         directory.mkdir()
-        os.utime(directory, ns=(0, 0))
     monkeypatch.setenv("QUADRAT_SCRATCH_DIR", str(variable))
     mocker.patch.object(tempfile, "tempdir", str(platform))
+    shared = arguments(
+        corpus, cache_dir=False, cache_residency="memory", cache=cache_fill
+    )
+    kept = loader.build_training_loader(
+        **dict(
+            shared,
+            signals=[managed.Alignments(corpus.bams, track_dir=tmp_path / "kept")],
+        )
+    )
 
     # Act
     built = loader.build_training_loader(
-        **arguments(
-            corpus,
-            signals=[managed.Alignments(corpus.bams)],
-            cache_dir=False,
-            cache_residency="memory",
-            scratch_dir=str(named),
-        )
+        **dict(shared, signals=[managed.Alignments(corpus.bams, track_dir=False)])
     )
-    drain(built, n_epochs=1)
+    gc.collect()
+    batches = drain(built, n_epochs=1)
 
     # Assert
-    assert named.stat().st_mtime_ns != 0 and list(named.iterdir()) == []
-    for untouched in (variable, platform):
-        assert untouched.stat().st_mtime_ns == 0 and list(untouched.iterdir()) == []
+    assert same_batches(batches, drain(kept, n_epochs=1))
+    assert list(platform.iterdir()) == []
     assert not os.path.exists(os.path.dirname(cache.default_cache_dir("tracks")))
+    (made,) = variable.iterdir()
+    (entry,) = [path for path in made.iterdir() if "." not in path.name]
+    assert (made / (entry.name + ".manifest.json")).is_file()
+
+
+def test_build_training_loader_should_keep_tracks_in_the_default_directory_when_nothing_else_is_cached(
+    alignment_corpus,
+):
+    """Test that turning the window cache off does not move the tracks.
+
+    Given:
+        A loader built from an `quadrat.managed.Alignments` that names
+        no ``track_dir``, with ``cache_dir=False``.
+    When:
+        It is built.
+    Then:
+        The default managed track directory should hold one entry, and
+        the cache root nothing else.
+    """
+
+    # Arrange
+    corpus = alignment_corpus
+
+    # Act
+    loader.build_training_loader(
+        **arguments(corpus, signals=[managed.Alignments(corpus.bams)], cache_dir=False)
+    )
+
+    # Assert
+    tracks = cache.default_cache_dir("tracks")
+    assert len([name for name in os.listdir(tracks) if "." not in name]) == 1
+    assert os.listdir(os.path.dirname(tracks)) == ["tracks"]
 
 
 def test_build_training_loader_should_raise_file_not_found_error_for_a_missing_scratch_dir(
     alignment_corpus, tmp_path
 ):
-    """Test the refusal of a scratch directory that does not exist, for a pileup.
+    """Test the refusal of a scratch directory that does not exist.
 
     Given:
-        A loader built from an `quadrat.managed.Alignments` with
-        ``cache_dir=False`` and a ``scratch_dir`` with nothing at it.
+        A loader built from an `quadrat.managed.Alignments`, whose
+        tracks are kept elsewhere, with ``cache_dir=False`` and a
+        ``scratch_dir`` with nothing at it.
     When:
         It is built.
     Then:
@@ -3583,11 +3782,11 @@ def test_build_training_loader_should_print_pileup_progress_when_verbose(
 def test_build_training_loader_should_pile_up_into_a_named_track_dir(
     alignment_corpus, tmp_path
 ):
-    """Test that a managed track directory the caller names is used and kept.
+    """Test that a managed track directory a source names is used and kept.
 
     Given:
-        A loader built from an `quadrat.managed.Alignments` with a
-        ``track_dir`` named and ``cache_dir=False``.
+        A loader built from an `quadrat.managed.Alignments` that names
+        a ``track_dir``, with ``cache_dir=False``.
     When:
         It is built.
     Then:
@@ -3603,9 +3802,8 @@ def test_build_training_loader_should_pile_up_into_a_named_track_dir(
     loader.build_training_loader(
         **arguments(
             corpus,
-            signals=[managed.Alignments(corpus.bams)],
+            signals=[managed.Alignments(corpus.bams, track_dir=named)],
             cache_dir=False,
-            track_dir=named,
         )
     )
 
@@ -3616,43 +3814,17 @@ def test_build_training_loader_should_pile_up_into_a_named_track_dir(
     assert not os.path.exists(cache.default_cache_dir("tracks"))
 
 
-@pytest.mark.parametrize("track_dir", [False, True])
-def test_build_training_loader_should_refuse_a_track_dir_before_piling_up(
-    alignment_corpus, track_dir
-):
-    """Test the refusal of a managed track directory that is not one.
-
-    Given:
-        A loader built from an `quadrat.managed.Alignments` with
-        ``track_dir`` ``False``, which is not how scratch is asked for,
-        and ``True``.
-    When:
-        It is built.
-    Then:
-        It should raise `TypeError`, with nothing written under the
-        cache root.
-    """
-
-    # Arrange
-    corpus = alignment_corpus
-    given = arguments(
-        corpus, signals=[managed.Alignments(corpus.bams)], track_dir=track_dir
-    )
-
-    # Act & assert
-    with pytest.raises(TypeError, match="track_dir is a directory"):
-        loader.build_training_loader(**given)
-    assert not os.path.exists(os.path.dirname(cache.default_cache_dir("tracks")))
-
-
+@pytest.mark.parametrize("fill", CACHES, ids=CACHE_IDS)
+@pytest.mark.parametrize("pile_up", managed.PILE_UPS)
 def test_build_training_loader_should_refuse_a_stranded_alignments_inside_a_group(
-    alignment_corpus,
+    alignment_corpus, pile_up, fill
 ):
     """Test the refusal of a stranded pair given inside a larger group.
 
     Given:
         A loader whose signals are one group of a track and a stranded
-        `quadrat.managed.Alignments`.
+        `quadrat.managed.Alignments`, piled up whole or by region,
+        under each choice of ``cache``.
     When:
         It is built.
     Then:
@@ -3663,11 +3835,45 @@ def test_build_training_loader_should_refuse_a_stranded_alignments_inside_a_grou
     # Arrange
     corpus = alignment_corpus
     given = arguments(
-        corpus, signals=[[corpus.tracks[0], managed.Alignments(corpus.bams)]]
+        corpus,
+        signals=[[corpus.tracks[0], managed.Alignments(corpus.bams, pile_up=pile_up)]],
+        cache=fill,
     )
 
     # Act & assert
-    with pytest.raises(ValueError, match="a signal group of its own"):
+    with pytest.raises(
+        ValueError, match="a source of several channels is a signal group of its own"
+    ):
+        loader.build_training_loader(**given)
+    assert not os.path.exists(os.path.dirname(cache.default_cache_dir("tracks")))
+
+
+def test_build_training_loader_should_refuse_a_source_of_several_channels_inside_a_group(
+    corpus,
+):
+    """Test the refusal of any source of several channels given inside a larger group.
+
+    Given:
+        A loader whose signals are one group of a track and a
+        `quadrat.sources.SourceStack` of two tracks.
+    When:
+        It is built.
+    Then:
+        It should raise `ValueError` saying a source of several
+        channels is a group of its own, with nothing written under the
+        cache root.
+    """
+
+    # Arrange
+    pair = sources.SourceStack(
+        [sources.TrackSource(track) for track in corpus.tracks[1:3]]
+    )
+    given = arguments(corpus, signals=[[corpus.tracks[0], pair]])
+
+    # Act & assert
+    with pytest.raises(
+        ValueError, match="a source of several channels is a signal group of its own"
+    ):
         loader.build_training_loader(**given)
     assert not os.path.exists(os.path.dirname(cache.default_cache_dir("tracks")))
 
@@ -3702,42 +3908,55 @@ def test_build_training_loader_should_refuse_a_control_group_before_piling_up_si
     assert not os.path.exists(os.path.dirname(cache.default_cache_dir("tracks")))
 
 
-@pytest.mark.parametrize("scale", [1.0, 1 / 3], ids=["whole", "third"])
-@pytest.mark.parametrize("mode", ["dynamic_cached", "dynamic"])
-def test_build_training_loader_should_yield_the_pileup_stream_in_every_alignment_mode(
-    alignment_corpus, tmp_path, mode, scale
+@pytest.mark.parametrize("scale", [1.0, 1 / 3], ids=["whole-scale", "third-scale"])
+@pytest.mark.parametrize("fill", CACHES, ids=CACHE_IDS)
+@pytest.mark.parametrize("pile_up", managed.PILE_UPS)
+def test_build_training_loader_should_yield_one_stream_however_alignments_are_piled_up_and_cached(
+    alignment_corpus, tmp_path, pile_up, fill, scale
 ):
-    """Test that the three ways of reading alignments draw the same batches.
+    """Test that alignments draw the same batches however they are piled up and cached.
 
     Given:
         Alignments as a stranded signal and a pooled control at a whole
         or a fractional scale, a count floor, and one seed.
     When:
-        A loader is built with ``alignment_mode`` ``"pileup"`` and with
-        each dynamic mode, and two epochs are drawn from each.
+        A loader is built with the alignments piled up whole and an
+        eagerly filled cache, and with each way of piling them up under
+        each choice of ``cache``, and two epochs are drawn from each.
     Then:
         The two streams should hold the same bytes, tensor for tensor,
         and the loaders should keep the same loci.
     """
 
     # Arrange
-    given = alignment_arguments(
-        alignment_corpus,
-        cache_dir=str(tmp_path / "cache"),
-        signals=[
-            managed.Alignments(alignment_corpus.bams, Aggregate(scale_factor=scale))
-        ],
-        controls=[
-            managed.Alignments(
-                alignment_corpus.bams,
-                Aggregate(position="span", unstranded=True, scale_factor=scale),
-            )
-        ],
+    corpus = alignment_corpus
+
+    def given(pile_up, **overrides):
+        return alignment_arguments(
+            corpus,
+            signals=[
+                managed.Alignments(
+                    corpus.bams, Aggregate(scale_factor=scale), pile_up=pile_up
+                )
+            ],
+            controls=[
+                managed.Alignments(
+                    corpus.bams,
+                    Aggregate(position="span", unstranded=True, scale_factor=scale),
+                    pile_up=pile_up,
+                )
+            ],
+            **overrides,
+        )
+
+    piled = loader.build_training_loader(
+        **given("whole", cache_dir=str(tmp_path / "reference"))
     )
-    piled = loader.build_training_loader(**given)
 
     # Act
-    read = loader.build_training_loader(**dict(given, alignment_mode=mode))
+    read = loader.build_training_loader(
+        **given(pile_up, cache=fill, cache_dir=str(tmp_path / "cell"))
+    )
 
     # Assert
     assert read.dataset.n_peaks == piled.dataset.n_peaks
@@ -3746,52 +3965,89 @@ def test_build_training_loader_should_yield_the_pileup_stream_in_every_alignment
     assert stream_bytes(drain(read)) == stream_bytes(drain(piled))
 
 
-@pytest.mark.workers
-def test_build_training_loader_should_yield_the_pileup_stream_from_workers_sharing_one_store(
-    alignment_corpus, tmp_path
-):
-    """Test the cached mode under workers.
+@pytest.fixture(scope="module")
+def shared_store_run(alignment_corpus, tmp_path_factory):
+    """Draw two epochs from alignments read by region into shared stores, under two workers.
 
-    Given:
-        Alignments as a stranded signal and a pooled control, and one
-        seed.
-    When:
-        A loader is built with ``"dynamic_cached"`` and two workers,
-        and two epochs are drawn, beside a ``"pileup"`` loader drawn in
-        process.
-    Then:
-        The two streams should hold the same bytes; there should be two
-        stores, the control's (its one pooled channel) empty when the
-        loader is built, the totals reading only the signal's, and
-        filled by the workers; and each store should hold one record
-        per window it filled, end to end, in the layout
-        `quadrat.dynamic.FilledWindows` states.
+    Answers ``(stores, built, batches, piled)``: the store directories,
+    the control store's window index as the loader was built, the
+    batches drawn, and those of the same alignments piled up whole into
+    an eagerly filled cache and drawn in process.
     """
 
-    # Arrange
-    root = tmp_path / "cache"
-    given = alignment_arguments(alignment_corpus, cache_dir=str(root))
-    piled = loader.build_training_loader(**given)
+    root = tmp_path_factory.mktemp("shared-store") / "cache"
+    piled = loader.build_training_loader(
+        **alignment_arguments(alignment_corpus, cache_dir=str(root))
+    )
     read = loader.build_training_loader(
-        **dict(
-            given, alignment_mode="dynamic_cached", num_workers=2, timeout=WORKER_TIMEOUT
+        **alignment_arguments(
+            alignment_corpus,
+            pile_up="regions",
+            cache="on_draw",
+            cache_dir=str(root),
+            num_workers=2,
+            timeout=WORKER_TIMEOUT,
         )
     )
-    stores = [
-        root / name for name in os.listdir(root) if (root / name / "store.json").exists()
-    ]
+    stores = stores_under(root)
     (control,) = [
         store
         for store in stores
         if json.loads((store / "store.json").read_text())["n_channels"] == 1
     ]
     built = numpy.load(control / "index.npy").copy()
+    return stores, built, drain(read), drain(piled)
+
+
+@pytest.mark.workers
+def test_build_training_loader_should_yield_the_eager_stream_from_workers_sharing_one_store(
+    shared_store_run,
+):
+    """Test a cache filled on draw under workers.
+
+    Given:
+        Alignments as a stranded signal and a pooled control, and one
+        seed.
+    When:
+        A loader is built over the alignments read by region, with
+        ``cache="on_draw"`` and two workers, and two epochs are drawn,
+        beside a loader over the alignments piled up whole into an
+        eagerly filled cache, drawn in process.
+    Then:
+        The two streams should hold the same bytes.
+    """
 
     # Act
-    batches = drain(read)
+    _, _, batches, piled = shared_store_run
 
     # Assert
-    assert stream_bytes(batches) == stream_bytes(drain(piled))
+    assert stream_bytes(batches) == stream_bytes(piled)
+
+
+@pytest.mark.workers
+def test_build_training_loader_should_fill_one_store_per_reader_from_workers(
+    shared_store_run,
+):
+    """Test what workers sharing the stores of a cache filled on draw write.
+
+    Given:
+        Alignments as a stranded signal and a pooled control, and one
+        seed.
+    When:
+        A loader is built over the alignments read by region, with
+        ``cache="on_draw"`` and two workers, and two epochs are drawn.
+    Then:
+        There should be two stores, the control's (its one pooled
+        channel) empty when the loader is built, the totals reading
+        only the signal's, and filled by the workers; and each store
+        should hold one record per window it filled, end to end, in the
+        layout `quadrat.dynamic.FilledWindows` states.
+    """
+
+    # Act
+    stores, built, _, _ = shared_store_run
+
+    # Assert
     assert len(stores) == 2
     assert not built.any()
     for store in stores:
@@ -3811,26 +4067,35 @@ def test_build_training_loader_should_yield_the_pileup_stream_from_workers_shari
 
 
 @pytest.mark.workers
-def test_build_training_loader_should_yield_the_pileup_stream_from_workers_reading_every_draw(
-    alignment_corpus, tmp_path
+def test_build_training_loader_should_yield_the_eager_stream_from_workers_reading_every_draw(
+    alignment_corpus,
 ):
-    """Test the uncached mode under workers.
+    """Test alignments read by region with no cache, under workers.
 
     Given:
         Alignments as a stranded signal and a pooled control, and one
         seed.
     When:
-        A loader is built with ``"dynamic"`` and two workers, and two
-        epochs are drawn, beside a ``"pileup"`` loader drawn in process.
+        A loader is built over the alignments read by region, with
+        ``cache=False`` and two workers, and two epochs are drawn,
+        beside a loader over the alignments piled up whole into an
+        eagerly filled cache, drawn in process.
     Then:
         The two streams should hold the same bytes.
     """
 
     # Arrange
-    given = alignment_arguments(alignment_corpus, cache_dir=False)
-    piled = loader.build_training_loader(**given)
+    piled = loader.build_training_loader(
+        **alignment_arguments(alignment_corpus, cache_dir=False)
+    )
     read = loader.build_training_loader(
-        **dict(given, alignment_mode="dynamic", num_workers=2, timeout=WORKER_TIMEOUT)
+        **alignment_arguments(
+            alignment_corpus,
+            pile_up="regions",
+            cache=False,
+            num_workers=2,
+            timeout=WORKER_TIMEOUT,
+        )
     )
 
     # Act
@@ -3840,29 +4105,30 @@ def test_build_training_loader_should_yield_the_pileup_stream_from_workers_readi
     assert stream_bytes(batches) == stream_bytes(drain(piled))
 
 
+@pytest.mark.parametrize("kind", ["regions", "tracks"])
 def test_build_training_loader_should_write_nothing_when_reading_every_draw(
-    alignment_corpus, tmp_path
+    alignment_corpus, tmp_path, kind
 ):
-    """Test that the uncached dynamic mode writes no file.
+    """Test that a loader with no cache writes no file.
 
     Given:
-        Alignments as signal and control, a named ``cache_dir``,
-        ``track_dir`` and ``scratch_dir``.
+        A signal and a control, as alignments read by region or as
+        tracks, and a named ``cache_dir`` and ``scratch_dir``.
     When:
-        A loader is built with ``alignment_mode="dynamic"`` and drawn
-        from.
+        A loader is built with ``cache=False`` and drawn from.
     Then:
-        None of the three directories nor the cache root should exist.
+        Neither directory nor the cache root should exist.
     """
 
     # Arrange
-    named = {name: tmp_path / name for name in ("cache_dir", "track_dir", "scratch_dir")}
+    named = {name: tmp_path / name for name in ("cache_dir", "scratch_dir")}
 
     # Act
     built = loader.build_training_loader(
-        **alignment_arguments(
+        **source_arguments(
             alignment_corpus,
-            alignment_mode="dynamic",
+            kind,
+            cache=False,
             **{name: str(path) for name, path in named.items()},
         )
     )
@@ -3874,49 +4140,48 @@ def test_build_training_loader_should_write_nothing_when_reading_every_draw(
     assert not os.path.exists(os.path.dirname(cache.default_cache_dir("tracks")))
 
 
-def test_build_training_loader_should_keep_window_stores_and_no_track_when_cached(
-    alignment_corpus, tmp_path
+@pytest.mark.parametrize("kind", ["regions", "tracks"])
+def test_build_training_loader_should_keep_one_store_for_signals_and_one_for_controls_when_filled_on_draw(
+    alignment_corpus, tmp_path, kind
 ):
-    """Test what the cached dynamic mode writes.
+    """Test what a cache filled on draw writes.
 
     Given:
-        Alignments as signal and control, and a named ``cache_dir`` and
-        ``track_dir``.
+        A signal and a control, as alignments read by region or as
+        tracks, and a named ``cache_dir``.
     When:
-        A loader is built with ``alignment_mode="dynamic_cached"`` and
-        drawn from.
+        A loader is built with ``cache="on_draw"`` and drawn from.
     Then:
-        ``cache_dir`` should hold one store for the signal and one for
-        the control, and ``track_dir`` should not exist.
+        ``cache_dir`` should hold one store for the signals and one for
+        the controls and no other entry, so no window cache filled
+        ahead, and the default managed track directory should not
+        exist.
     """
 
     # Arrange
-    root, tracks = tmp_path / "cache", tmp_path / "tracks"
+    root = tmp_path / "cache"
 
     # Act
     built = loader.build_training_loader(
-        **alignment_arguments(
-            alignment_corpus,
-            alignment_mode="dynamic_cached",
-            cache_dir=str(root),
-            track_dir=str(tracks),
-        )
+        **source_arguments(alignment_corpus, kind, cache="on_draw", cache_dir=str(root))
     )
     drain(built, n_epochs=1)
 
     # Assert
-    stores = [name for name in os.listdir(root) if (root / name / "store.json").exists()]
+    stores = stores_under(root)
     assert len(stores) == 2
-    assert not tracks.exists()
+    assert sorted(path for path in root.iterdir() if path.is_dir()) == sorted(stores)
+    assert not os.path.exists(cache.default_cache_dir("tracks"))
 
 
 def test_build_training_loader_should_resume_its_stores_on_a_second_build(
     alignment_corpus, tmp_path, mocker
 ):
-    """Test that a second cached build reads the stores the first filled.
+    """Test that a second build filled on draw reads the stores the first filled.
 
     Given:
-        A cached dynamic loader built and drawn from for two epochs.
+        A loader over alignments read by region, with
+        ``cache="on_draw"``, built and drawn from for two epochs.
     When:
         A second is built with the same arguments and drawn from for
         the same two epochs.
@@ -3930,7 +4195,7 @@ def test_build_training_loader_should_resume_its_stores_on_a_second_build(
     # Arrange
     root = tmp_path / "cache"
     given = alignment_arguments(
-        alignment_corpus, alignment_mode="dynamic_cached", cache_dir=str(root)
+        alignment_corpus, pile_up="regions", cache="on_draw", cache_dir=str(root)
     )
     first = drain(loader.build_training_loader(**given))
     files = {
@@ -3938,7 +4203,7 @@ def test_build_training_loader_should_resume_its_stores_on_a_second_build(
         for name in os.listdir(root)
         for stat in [os.stat(root / name / "sites.bin")]
     }
-    registered = mocker.spy(dynamic, "register_alignments")
+    registered = mocker.spy(managed, "register_alignments")
 
     # Act
     second = drain(loader.build_training_loader(**given))
@@ -3954,17 +4219,17 @@ def test_build_training_loader_should_resume_its_stores_on_a_second_build(
     } == files
 
 
-def test_build_training_loader_should_keep_a_cached_store_in_scratch_when_nothing_persists(
-    alignment_corpus, tmp_path
+@pytest.mark.parametrize("kind", ["regions", "tracks"])
+def test_build_training_loader_should_keep_its_stores_in_scratch_when_nothing_persists(
+    alignment_corpus, tmp_path, kind
 ):
-    """Test the cached dynamic mode with ``cache_dir=False``.
+    """Test a cache filled on draw with ``cache_dir=False``.
 
     Given:
-        Alignments as signal and control, ``cache_dir=False`` and a
-        named ``scratch_dir``.
+        A signal and a control, as alignments read by region or as
+        tracks, ``cache_dir=False`` and a named ``scratch_dir``.
     When:
-        A loader is built with ``alignment_mode="dynamic_cached"`` and
-        drawn from.
+        A loader is built with ``cache="on_draw"`` and drawn from.
     Then:
         Its stores should be in one directory under ``scratch_dir``,
         and nothing should exist under the cache root.
@@ -3976,9 +4241,10 @@ def test_build_training_loader_should_keep_a_cached_store_in_scratch_when_nothin
 
     # Act
     built = loader.build_training_loader(
-        **alignment_arguments(
+        **source_arguments(
             alignment_corpus,
-            alignment_mode="dynamic_cached",
+            kind,
+            cache="on_draw",
             cache_dir=False,
             scratch_dir=str(scratch),
         )
@@ -3987,20 +4253,21 @@ def test_build_training_loader_should_keep_a_cached_store_in_scratch_when_nothin
 
     # Assert
     (made,) = scratch.iterdir()
-    assert len([name for name in made.iterdir() if (name / "store.json").exists()]) == 2
+    assert len(stores_under(made)) == 2
     assert not os.path.exists(os.path.dirname(cache.default_cache_dir("tracks")))
 
 
 def test_build_training_loader_should_remove_its_scratch_store_when_the_build_fails(
     alignment_corpus, tmp_path
 ):
-    """Test that a failed cached build with ``cache_dir=False`` keeps nothing.
+    """Test that a failed build filled on draw with ``cache_dir=False`` keeps nothing.
 
     Given:
-        Alignments as signal and control, ``cache_dir=False``, a named
-        ``scratch_dir`` and a count floor no window meets.
+        Alignments read by region as signal and control,
+        ``cache_dir=False``, a named ``scratch_dir`` and a count floor
+        no window meets.
     When:
-        A loader is built with ``alignment_mode="dynamic_cached"``.
+        A loader is built with ``cache="on_draw"``.
     Then:
         It should raise `ValueError`, and ``scratch_dir`` should be
         empty.
@@ -4015,7 +4282,8 @@ def test_build_training_loader_should_remove_its_scratch_store_when_the_build_fa
         loader.build_training_loader(
             **alignment_arguments(
                 alignment_corpus,
-                alignment_mode="dynamic_cached",
+                pile_up="regions",
+                cache="on_draw",
                 cache_dir=False,
                 scratch_dir=str(scratch),
                 min_counts=10**9,
@@ -4024,84 +4292,41 @@ def test_build_training_loader_should_remove_its_scratch_store_when_the_build_fa
     assert list(scratch.iterdir()) == []
 
 
-@pytest.mark.parametrize(
-    ("overrides", "error", "match"),
-    [
-        ({"alignment_mode": "lazy"}, ValueError, "alignment_mode is one of"),
-        (
-            {"alignment_mode": "dynamic", "controls": ["t0.track.parquet"]},
-            TypeError,
-            "controls holds",
-        ),
-        (
-            {
-                "alignment_mode": "dynamic_cached",
-                "signals": [["t0.track.parquet", "t1.track.parquet"]],
-            },
-            TypeError,
-            "signals holds",
-        ),
-    ],
-    ids=["unknown-mode", "track-control", "track-signal"],
-)
-def test_build_training_loader_should_refuse_what_a_dynamic_mode_cannot_read(
-    alignment_corpus, overrides, error, match
+@pytest.mark.parametrize("fill", ["lazy", "dynamic", True, None])
+def test_build_training_loader_should_raise_value_error_when_cache_is_no_choice_of_cache(
+    alignment_corpus, fill
 ):
-    """Test the refusals the alignment modes add.
+    """Test the refusal of a ``cache`` that is none of the three choices.
 
     Given:
-        An unknown ``alignment_mode``, or a dynamic mode with a channel
-        that is not an `quadrat.managed.Alignments`.
+        A ``cache`` that is neither one of `quadrat.loader.CACHE_FILLS`
+        nor ``False``, over alignments that would be piled up.
     When:
         The loader is built.
     Then:
-        It should raise `ValueError` for the mode, or `TypeError` for
-        the channel, naming what is refused.
+        It should raise `ValueError` naming the choices, with nothing
+        written under the cache root.
     """
 
     # Arrange
-    given = alignment_arguments(alignment_corpus, **overrides)
+    given = alignment_arguments(alignment_corpus, cache=fill)
 
     # Act & assert
-    with pytest.raises(error, match=match):
+    with pytest.raises(ValueError, match="cache is one of 'eager', 'on_draw'"):
         loader.build_training_loader(**given)
+    assert not os.path.exists(os.path.dirname(cache.default_cache_dir("tracks")))
 
 
-def test_build_training_loader_should_refuse_a_stranded_alignments_grouped_in_a_dynamic_mode(
+def test_build_training_loader_should_keep_its_stores_under_the_default_directory(
     alignment_corpus,
 ):
-    """Test the group rule in a dynamic mode.
+    """Test a cache filled on draw with ``cache_dir`` left at its default.
 
     Given:
-        A stranded `quadrat.managed.Alignments` inside a group of two.
+        Alignments read by region as signal and control, and no
+        ``cache_dir``.
     When:
-        The loader is built with ``alignment_mode="dynamic"``.
-    Then:
-        It should raise `ValueError` naming the group, as the pileup
-        mode does.
-    """
-
-    # Arrange
-    channel = managed.Alignments(alignment_corpus.bams)
-    given = alignment_arguments(
-        alignment_corpus, alignment_mode="dynamic", signals=[[channel, channel]]
-    )
-
-    # Act & assert
-    with pytest.raises(ValueError, match="group of its own"):
-        loader.build_training_loader(**given)
-
-
-def test_build_training_loader_should_keep_a_cached_store_under_the_default_directory(
-    alignment_corpus,
-):
-    """Test the cached dynamic mode with ``cache_dir`` left at its default.
-
-    Given:
-        Alignments as signal and control, and no ``cache_dir``.
-    When:
-        A loader is built with ``alignment_mode="dynamic_cached"`` and
-        drawn from.
+        A loader is built with ``cache="on_draw"`` and drawn from.
     Then:
         `quadrat.cache.default_cache_dir` should hold a store for the
         signal and one for the control, and no track should be written.
@@ -4109,7 +4334,7 @@ def test_build_training_loader_should_keep_a_cached_store_under_the_default_dire
 
     # Act
     built = loader.build_training_loader(
-        **alignment_arguments(alignment_corpus, alignment_mode="dynamic_cached")
+        **alignment_arguments(alignment_corpus, pile_up="regions", cache="on_draw")
     )
     drain(built, n_epochs=1)
 
@@ -4124,31 +4349,35 @@ def test_build_training_loader_should_keep_a_cached_store_under_the_default_dire
     assert not os.path.exists(cache.default_cache_dir("tracks"))
 
 
-@pytest.mark.parametrize("mode", ["dynamic_cached", "dynamic"])
+@pytest.mark.parametrize("fill", CACHES, ids=CACHE_IDS)
 def test_build_training_loader_should_refuse_a_control_before_reading_any_alignment(
-    alignment_corpus, tmp_path, mocker, mode
+    alignment_corpus, tmp_path, mocker, fill
 ):
-    """Test that every channel is checked before a dynamic mode reads anything.
+    """Test that every source is prepared before any is read.
 
     Given:
-        A valid signal, and a control counting midpoints with no
-        template-length ceiling.
+        A valid signal read by region, and a control read by region
+        that counts midpoints with no template-length ceiling.
     When:
-        The loader is built in a dynamic mode with a named ``cache_dir``.
+        The loader is built under each choice of ``cache``, with a
+        named ``cache_dir``.
     Then:
         It should raise `ValueError` naming ``max_template_length``,
-        having registered no alignment and made no store.
+        having registered no alignment and made no entry and no store.
     """
 
     # Arrange
-    registered = mocker.spy(dynamic, "register_alignments")
+    registered = mocker.spy(managed, "register_alignments")
     root = tmp_path / "cache"
     given = alignment_arguments(
         alignment_corpus,
-        alignment_mode=mode,
+        pile_up="regions",
+        cache=fill,
         cache_dir=str(root),
         controls=[
-            managed.Alignments(alignment_corpus.bams, Aggregate(position="midpoint"))
+            managed.Alignments(
+                alignment_corpus.bams, Aggregate(position="midpoint"), pile_up="regions"
+            )
         ],
     )
 
@@ -4159,25 +4388,28 @@ def test_build_training_loader_should_refuse_a_control_before_reading_any_alignm
     assert not root.exists()
 
 
-@pytest.mark.parametrize("mode", ["dynamic_cached", "dynamic"])
-def test_build_training_loader_should_start_dynamic_workers_without_forking_the_engine(
-    alignment_corpus, tmp_path, mode
+@pytest.mark.parametrize("fill", ["on_draw", False], ids=CACHE_IDS[1:])
+@pytest.mark.parametrize("kind", ["regions", "tracks"])
+def test_build_training_loader_should_start_workers_that_read_sources_without_forking(
+    alignment_corpus, tmp_path, kind, fill
 ):
-    """Test how a dynamic loader's workers are started.
+    """Test how workers that read the sources are started.
 
     Given:
-        Alignments as signal and control, and two workers.
+        A signal and a control, as alignments read by region or as
+        tracks, and two workers.
     When:
-        The loader is built in a dynamic mode.
+        The loader is built with ``cache="on_draw"`` or ``cache=False``.
     Then:
         Its workers should start by ``forkserver`` or ``spawn``.
     """
 
     # Act
     built = loader.build_training_loader(
-        **alignment_arguments(
+        **source_arguments(
             alignment_corpus,
-            alignment_mode=mode,
+            kind,
+            cache=fill,
             cache_dir=str(tmp_path / "cache"),
             num_workers=2,
         )
@@ -4190,26 +4422,564 @@ def test_build_training_loader_should_start_dynamic_workers_without_forking_the_
     )
 
 
-def test_build_training_loader_should_keep_the_default_start_method_when_piling_up(
-    alignment_corpus, tmp_path
+@pytest.mark.parametrize(
+    ("fill", "num_workers"),
+    [("eager", 2), ("on_draw", 0), (False, 0)],
+    ids=["eager-workers", "on_draw-in-process", "no-cache-in-process"],
+)
+@pytest.mark.parametrize("kind", ["regions", "tracks"])
+def test_build_training_loader_should_name_no_start_method_when_no_worker_reads_a_source(
+    alignment_corpus, tmp_path, kind, fill, num_workers
 ):
-    """Test how a pileup loader's workers are started.
+    """Test how a loader whose workers read no source starts them.
 
     Given:
-        Alignments as signal and control, and two workers.
+        A signal and a control, as alignments read by region or as
+        tracks.
     When:
-        The loader is built in the ``"pileup"`` mode.
+        The loader is built with an eagerly filled cache and two
+        workers, or with ``cache="on_draw"`` or ``cache=False`` and no
+        worker.
     Then:
-        It should name no start method, so its workers start by the
+        It should name no start method, so any worker starts by the
         default.
     """
 
     # Act
     built = loader.build_training_loader(
-        **alignment_arguments(
-            alignment_corpus, cache_dir=str(tmp_path / "cache"), num_workers=2
+        **source_arguments(
+            alignment_corpus,
+            kind,
+            cache=fill,
+            cache_dir=str(tmp_path / "cache"),
+            num_workers=num_workers,
         )
     )
 
     # Assert
     assert built.loader.multiprocessing_context is None
+
+
+@pytest.mark.parametrize("fill", CACHES, ids=CACHE_IDS)
+@pytest.mark.parametrize("kind", ["whole", "regions", "track", "bigwig"])
+def test_build_training_loader_should_yield_one_stream_from_every_source_of_one_signal(
+    alignment_corpus, pooled, tmp_path, kind, fill
+):
+    """Test that sources holding the same signal draw the same batches, cached or not.
+
+    Given:
+        The pooled 5' counts of two alignments, as signal and as
+        control, held four ways: the alignments piled up whole, the
+        alignments read by region, the track piled up from them, and a
+        bigWig of that track; a count floor, and one seed.
+    When:
+        A loader is built over the track with an eagerly filled cache,
+        and over each source under each choice of ``cache``, and two
+        epochs are drawn from each.
+    Then:
+        The two streams should hold the same bytes, tensor for tensor,
+        and the loaders should keep the same loci.
+    """
+
+    # Arrange
+    corpus = alignment_corpus
+    track, _ = pooled
+    given = arguments(
+        corpus,
+        signals=[track],
+        controls=[track],
+        min_counts=1,
+        cache_dir=str(tmp_path / "reference"),
+    )
+    reference = loader.build_training_loader(**given)
+
+    # Act
+    read = loader.build_training_loader(
+        **dict(
+            given,
+            signals=[pooled_channel(kind, corpus, pooled)],
+            controls=[pooled_channel(kind, corpus, pooled)],
+            cache=fill,
+            cache_dir=str(tmp_path / "cell"),
+        )
+    )
+
+    # Assert
+    assert read.dataset.n_peaks == reference.dataset.n_peaks
+    assert read.dataset.n_negatives == reference.dataset.n_negatives
+    assert stream_bytes(drain(read)) == stream_bytes(drain(reference))
+
+
+@pytest.mark.parametrize("fill", ["on_draw", False], ids=CACHE_IDS[1:])
+def test_build_training_loader_should_yield_the_eager_stream_from_tracks_read_as_they_are_drawn(
+    corpus, tmp_path, fill
+):
+    """Test that tracks given as paths draw the same batches without a cache filled ahead.
+
+    Given:
+        The corpus's five tracks as paths, signals grouped one and two
+        and a control pair, a count floor, and one seed.
+    When:
+        A loader is built with an eagerly filled cache, and with
+        ``cache="on_draw"`` or ``cache=False``, and two epochs are
+        drawn from each.
+    Then:
+        The two streams should hold the same bytes, tensor for tensor,
+        and the loaders should keep the same loci.
+    """
+
+    # Arrange
+    given = arguments(
+        corpus, controls=[[corpus.tracks[3], corpus.tracks[4]]], min_counts=1
+    )
+    eager = loader.build_training_loader(
+        **dict(given, cache_dir=str(tmp_path / "eager"))
+    )
+
+    # Act
+    read = loader.build_training_loader(
+        **dict(given, cache=fill, cache_dir=str(tmp_path / "drawn"))
+    )
+
+    # Assert
+    assert read.dataset.n_peaks == eager.dataset.n_peaks
+    assert read.dataset.n_negatives == eager.dataset.n_negatives
+    assert read.dataset.signal_groups == eager.dataset.signal_groups == (1, 2)
+    assert stream_bytes(drain(read)) == stream_bytes(drain(eager))
+
+
+@pytest.mark.parametrize("fill", ["on_draw", False], ids=CACHE_IDS[1:])
+def test_build_training_loader_should_yield_the_eager_stream_from_coverage_read_as_it_is_drawn(
+    peak_spans, tmp_path, mocker, fill
+):
+    """Test that a coverage track draws the same batches read a few windows at a time.
+
+    Given:
+        A coverage track piled up at a scale of a third, from unspliced
+        records or from spliced ones, as the first of two signal
+        channels beside a track of counts, and as the control; a count
+        floor and one seed; a fetch of one batch; and
+        `quadrat.sources.FILTERED_READS` and the spacing of a track
+        source's coverage checkpoints both lowered, so that a build
+        filled ahead reads each contig from one scan and a fetch reads
+        each of its windows forwards from a checkpoint inside the
+        contig.
+    When:
+        A loader is built with an eagerly filled cache, and with
+        ``cache="on_draw"`` or ``cache=False``, and two epochs are
+        drawn from each.
+    Then:
+        The two streams should hold the same bytes, tensor for tensor,
+        and the loaders should keep the same loci.
+    """
+
+    # Arrange
+    corpus, track, _ = peak_spans
+    mocker.patch.object(sources, "FILTERED_READS", 8)
+    mocker.patch.object(sources, "ROW_GROUP_SIZE", 64)
+    given = {
+        "peaks": corpus.peaks,
+        "negatives": None,
+        "sequences": corpus.fasta,
+        "signals": [track, corpus.tracks[0]],
+        "controls": [track],
+        "in_window": IN_WINDOW,
+        "out_window": OUT_WINDOW,
+        "max_jitter": MAX_JITTER,
+        "negative_ratio": 0.0,
+        "min_counts": 1,
+        "random_state": 0,
+        "batch_size": BATCH_SIZE,
+        "fetch_size": BATCH_SIZE,
+        "num_workers": 0,
+        "pin_memory": False,
+    }
+    eager = loader.build_training_loader(
+        **dict(given, cache_dir=str(tmp_path / "eager"))
+    )
+
+    # Act
+    read = loader.build_training_loader(
+        **dict(given, cache=fill, cache_dir=str(tmp_path / "drawn"))
+    )
+
+    # Assert
+    assert read.dataset.n_peaks == eager.dataset.n_peaks > BATCH_SIZE
+    assert stream_bytes(drain(read)) == stream_bytes(drain(eager))
+
+
+@pytest.mark.workers
+@pytest.mark.parametrize("fill", ["on_draw", False], ids=CACHE_IDS[1:])
+def test_build_training_loader_should_yield_the_eager_stream_from_workers_reading_tracks_as_they_are_drawn(
+    corpus, tmp_path, fill
+):
+    """Test tracks read as they are drawn, under workers.
+
+    Given:
+        The corpus's five tracks as paths, signals grouped one and two
+        and a control pair, a count floor, and one seed.
+    When:
+        A loader is built with ``cache="on_draw"`` or ``cache=False``
+        and two workers, and two epochs are drawn, beside a loader with
+        an eagerly filled cache, drawn in process.
+    Then:
+        The two streams should hold the same bytes.
+    """
+
+    # Arrange
+    given = arguments(
+        corpus, controls=[[corpus.tracks[3], corpus.tracks[4]]], min_counts=1
+    )
+    eager = loader.build_training_loader(
+        **dict(given, cache_dir=str(tmp_path / "eager"))
+    )
+    read = loader.build_training_loader(
+        **dict(
+            given,
+            cache=fill,
+            cache_dir=str(tmp_path / "drawn"),
+            num_workers=2,
+            timeout=WORKER_TIMEOUT,
+        )
+    )
+
+    # Act
+    batches = drain(read)
+
+    # Assert
+    assert stream_bytes(batches) == stream_bytes(drain(eager))
+
+
+@pytest.mark.parametrize("fill", ["on_draw", False], ids=CACHE_IDS[1:])
+def test_build_training_loader_should_yield_the_eager_stream_from_sources_of_three_kinds(
+    alignment_corpus, pooled, tmp_path, fill
+):
+    """Test one loader over alignments, a track and a bigWig, read as they are drawn.
+
+    Given:
+        Three signal groups: stranded alignments read by region, a
+        track, and a bigWig; the pooled alignments read by region as
+        the control; a count floor, and one seed.
+    When:
+        A loader is built with an eagerly filled cache, and with
+        ``cache="on_draw"`` or ``cache=False``, and two epochs are
+        drawn from each.
+    Then:
+        Both should group the signal as a pair and two single channels,
+        and the two streams should hold the same bytes, tensor for
+        tensor.
+    """
+
+    # Arrange
+    corpus = alignment_corpus
+    _, bigwig = pooled
+    given = alignment_arguments(
+        corpus,
+        pile_up="regions",
+        signals=[
+            managed.Alignments(corpus.bams, pile_up="regions"),
+            corpus.tracks[0],
+            bigwig,
+        ],
+    )
+    eager = loader.build_training_loader(
+        **dict(given, cache_dir=str(tmp_path / "eager"))
+    )
+
+    # Act
+    read = loader.build_training_loader(
+        **dict(given, cache=fill, cache_dir=str(tmp_path / "drawn"))
+    )
+
+    # Assert
+    assert read.dataset.n_peaks == eager.dataset.n_peaks
+    assert read.dataset.n_negatives == eager.dataset.n_negatives
+    assert read.dataset.signal_groups == eager.dataset.signal_groups == (2, 1, 1)
+    assert stream_bytes(drain(read)) == stream_bytes(drain(eager))
+
+
+@pytest.mark.workers
+@pytest.mark.parametrize("fill", ["on_draw", False])
+def test_build_training_loader_should_draw_from_a_callers_source_in_workers_what_it_draws_from_tracks(
+    corpus, tmp_path, fill
+):
+    """Test a loader over sources of the caller's own, read by worker processes.
+
+    Given:
+        The corpus's tracks, signals grouped one and two and one
+        control, read eagerly in this process; and the same channels
+        each given as a keyed `quadrat.sources.SignalSource` of the
+        test's own that answers what a track source it holds answers,
+        read as windows are drawn.
+    When:
+        A loader is built from the sources with two workers and one
+        seed, and two epochs are drawn from both.
+    Then:
+        The two streams should hold the same bytes, tensor for tensor.
+    """
+
+    # Arrange
+    given = arguments(corpus, controls=[corpus.tracks[3]], min_counts=1)
+    direct = loader.build_training_loader(
+        **dict(given, cache_dir=str(tmp_path / "direct"))
+    )
+    first, second, third, control = (KeyedSource(track) for track in corpus.tracks[:4])
+
+    # Act
+    read = loader.build_training_loader(
+        **dict(
+            given,
+            signals=[first, [second, third]],
+            controls=[control],
+            cache=fill,
+            cache_dir=str(tmp_path / "own"),
+            num_workers=2,
+            timeout=WORKER_TIMEOUT,
+        )
+    )
+    streams = stream_bytes(drain(read)), stream_bytes(drain(direct))
+
+    # Assert
+    assert streams[0] == streams[1]
+
+
+@pytest.mark.parametrize(
+    ("source", "fill", "kept"),
+    [
+        (HeldSource, "eager", False),
+        (HeldSource, False, False),
+        (KeyedSource, "eager", False),
+        (KeyedSource, "eager", True),
+        (KeyedSource, "on_draw", True),
+        (KeyedSource, False, True),
+    ],
+    ids=[
+        "unkeyed-eager-unkept",
+        "unkeyed-no-cache",
+        "keyed-eager-unkept",
+        "keyed-eager-kept",
+        "keyed-on_draw",
+        "keyed-no-cache",
+    ],
+)
+def test_build_training_loader_should_draw_from_a_callers_source_what_it_draws_from_tracks(
+    corpus, tmp_path, source, fill, kept
+):
+    """Test a loader over sources of the caller's own.
+
+    Given:
+        The corpus's tracks, signals grouped one and two and one
+        control; and the same channels each given as a
+        `quadrat.sources.SignalSource` of the test's own that answers
+        what a track source it holds answers, with or without a key,
+        under each choice of ``cache`` that accepts it.
+    When:
+        A loader is built from each, with one seed, and two epochs are
+        drawn from both.
+    Then:
+        The two streams should hold the same bytes, tensor for tensor,
+        and the loaders should keep the same loci.
+    """
+
+    # Arrange
+    given = arguments(corpus, controls=[corpus.tracks[3]], min_counts=1)
+    direct = loader.build_training_loader(
+        **dict(given, cache_dir=str(tmp_path / "direct"))
+    )
+    first, second, third, control = (source(track) for track in corpus.tracks[:4])
+
+    # Act
+    read = loader.build_training_loader(
+        **dict(
+            given,
+            signals=[first, [second, third]],
+            controls=[control],
+            cache=fill,
+            cache_dir=str(tmp_path / "own") if kept else False,
+        )
+    )
+
+    # Assert
+    assert read.dataset.n_peaks == direct.dataset.n_peaks
+    assert read.dataset.n_negatives == direct.dataset.n_negatives
+    assert read.dataset.signal_groups == direct.dataset.signal_groups == (1, 2)
+    assert stream_bytes(drain(read)) == stream_bytes(drain(direct))
+
+
+@pytest.mark.parametrize(
+    ("fill", "kept"),
+    [("eager", True), ("on_draw", True), ("on_draw", False)],
+    ids=["eager-kept", "on_draw-kept", "on_draw-scratch"],
+)
+@pytest.mark.parametrize("label", ["signals", "controls"])
+def test_build_training_loader_should_raise_type_error_when_a_source_to_be_keyed_states_no_key(
+    corpus, tmp_path, label, fill, kept
+):
+    """Test the refusal of a source with no key where what is read from it is kept under one.
+
+    Given:
+        A signal or a control given as a source of the caller's own
+        that states no key, with an eagerly filled cache kept under a
+        ``cache_dir``, or with ``cache="on_draw"``.
+    When:
+        The loader is built.
+    Then:
+        It should raise `TypeError` naming the source's class, keeping
+        no entry, no store and no scratch directory.
+    """
+
+    # Arrange
+    root = tmp_path / "cache"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    given = arguments(
+        corpus,
+        controls=[corpus.tracks[3]],
+        cache=fill,
+        cache_dir=str(root) if kept else False,
+        scratch_dir=str(scratch),
+    )
+    given[label] = [HeldSource(corpus.tracks[0])]
+
+    # Act & assert
+    with pytest.raises(TypeError, match="HeldSource states no key"):
+        loader.build_training_loader(**given)
+    entries = [path for path in root.iterdir() if path.is_dir()] if root.exists() else []
+    assert entries == []
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize("fill", CACHES, ids=CACHE_IDS)
+def test_build_training_loader_should_read_through_what_a_source_prepares(
+    corpus, tmp_path, fill
+):
+    """Test that a source is prepared once and read through what `prepare` answers.
+
+    Given:
+        The corpus's tracks, signals grouped one and two and one
+        control; and the same channels each given as a source that
+        reads nothing itself, and whose ``prepare`` answers the track
+        source that does, under each choice of ``cache``.
+    When:
+        A loader is built from each, with one seed, and two epochs are
+        drawn from both.
+    Then:
+        Each source should have been prepared once, with the loader's
+        reference and ``verbose`` off, and the two streams should hold
+        the same bytes, tensor for tensor.
+    """
+
+    # Arrange
+    given = arguments(corpus, controls=[corpus.tracks[3]], min_counts=1)
+    direct = loader.build_training_loader(
+        **dict(given, cache_dir=str(tmp_path / "direct"))
+    )
+    deferred = [DeferredSource(track) for track in corpus.tracks[:4]]
+
+    # Act
+    read = loader.build_training_loader(
+        **dict(
+            given,
+            signals=[deferred[0], [deferred[1], deferred[2]]],
+            controls=[deferred[3]],
+            cache=fill,
+            cache_dir=str(tmp_path / "deferred"),
+        )
+    )
+    batches = drain(read)
+
+    # Assert
+    assert [source.prepared for source in deferred] == [[(corpus.fasta, False)]] * 4
+    assert stream_bytes(batches) == stream_bytes(drain(direct))
+
+
+def test_build_training_loader_should_refuse_a_source_prepared_as_other_channels(corpus):
+    """Test a source whose `prepare` answers another number of channels.
+
+    Given:
+        A source that says it makes one channel and whose ``prepare``
+        answers a source of two.
+    When:
+        The loader is built.
+    Then:
+        It should raise `ValueError` naming both counts, the groups
+        having been laid out from the count the source stated.
+    """
+
+    # Arrange
+    given = arguments(corpus, signals=[WidenedSource(corpus.tracks[0])], cache_dir=False)
+
+    # Act & assert
+    with pytest.raises(ValueError, match="said it makes 1 channels .* which makes 2"):
+        loader.build_training_loader(**given)
+
+
+@pytest.mark.parametrize("cache", ["eager", "on_draw", False])
+def test_build_training_loader_should_prepare_the_sources_a_stack_holds(
+    alignment_corpus, cache
+):
+    """Test alignments given inside a stack of sources.
+
+    Given:
+        Two unstranded `Alignments` given as one stack, and the same
+        two given as a group of two entries.
+    When:
+        The loader is built over each, under each cache choice.
+    Then:
+        The stack should be read through what each of its sources
+        prepares, and draw the stream the group draws.
+    """
+
+    # Arrange
+    aggregate = Aggregate(unstranded=True)
+    channels = [
+        managed.Alignments(bam, aggregate, pile_up="regions")
+        for bam in alignment_corpus.bams
+    ]
+    shared = alignment_arguments(alignment_corpus, cache=cache)
+    stacked = dict(shared, signals=[sources.SourceStack(channels)])
+    grouped = dict(shared, signals=[channels])
+
+    # Act
+    from_stack = stream_bytes(drain(loader.build_training_loader(**stacked)))
+    from_group = stream_bytes(drain(loader.build_training_loader(**grouped)))
+
+    # Assert
+    assert from_stack == from_group
+
+
+def test_build_training_loader_should_find_the_entry_of_scratch_tracks_again(
+    alignment_corpus, tmp_path, monkeypatch
+):
+    """Test a persisted window cache over tracks piled up into scratch.
+
+    Given:
+        An `quadrat.managed.Alignments` with ``track_dir=False`` and a
+        named ``cache_dir``, with the scratch root named in the
+        environment.
+    When:
+        The loader is built twice.
+    Then:
+        ``cache_dir`` should hold one entry, the second build's tracks
+        being in another scratch directory and keyed as the first's.
+    """
+
+    # Arrange
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("QUADRAT_SCRATCH_DIR", str(scratch))
+    entries = tmp_path / "entries"
+    given = arguments(
+        alignment_corpus,
+        signals=[managed.Alignments(alignment_corpus.bams, track_dir=False)],
+        cache_dir=str(entries),
+    )
+
+    # Act
+    first = stream_bytes(drain(loader.build_training_loader(**given), n_epochs=1))
+    second = stream_bytes(drain(loader.build_training_loader(**given), n_epochs=1))
+
+    # Assert
+    assert first == second
+    assert len([path for path in entries.iterdir() if path.is_dir()]) == 1
+    assert len(list(scratch.iterdir())) == 2
