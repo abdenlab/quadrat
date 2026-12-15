@@ -18,8 +18,11 @@ file it does not hash.
 The source of alignments is `quadrat.managed.Alignments`.
 
 Nothing here needs the ``pileup`` extra. Everything here is
-package-internal: no name carries a ``# public`` marker and none is
-re-exported from `quadrat`.
+package-internal, as the loader that takes sources is: no name carries
+a ``# public`` marker and none is re-exported from `quadrat`. A
+caller's own `SignalSource` is supported all the same, with the
+interface its docstring states, but that interface may change until it
+is published with the loader.
 """
 
 import collections.abc

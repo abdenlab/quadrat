@@ -132,9 +132,10 @@ class Alignments(SignalSource):
     :param aggregate: What the pileup counts, as a `quadrat.Aggregate`.
     :param rasterize: One of `RASTERIZATIONS`, as above.
     :param reader: What reads the alignments' regions under
-        ``"regions"``: a callable taking this `Alignments` and the
-        reference and answering an object whose ``rasterize(chroms,
-        starts, ends)`` answers as `EngineRegions.rasterize` does, or
+        ``"regions"``: a reader class, as `EngineRegions` is, or any
+        callable taking this `Alignments` and the reference and
+        answering a reader, an object whose ``rasterize(chroms,
+        starts, ends)`` answers as `EngineRegions.rasterize` does; or
         ``None`` for `EngineRegions`, which reads with polars-bio
         through this package's engine. The callable and the object
         it answers are both copied into every loader worker that reads
