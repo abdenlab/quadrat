@@ -448,7 +448,7 @@ def batch_digest(batches):
 
 
 def with_workers(built, num_workers, persistent):
-    """Return a loader over a built loader's dataset and sampler, under workers started as the built loader starts its own."""
+    """Return a loader over a built loader's dataset and sampler, under workers started as a built loader with workers starts its own."""
 
     return torch.utils.data.DataLoader(
         built.dataset,
@@ -457,7 +457,7 @@ def with_workers(built, num_workers, persistent):
         num_workers=num_workers,
         persistent_workers=persistent,
         timeout=WORKER_TIMEOUT,
-        multiprocessing_context=built.loader.multiprocessing_context,
+        multiprocessing_context=loader._unforked_context(),
     )
 
 
@@ -2852,8 +2852,8 @@ def test_build_training_loader_should_return_a_dataset_and_sampler_workers_read_
         The dataset and sampler built for one golden sampler
         configuration over the arithmetic corpus, wrapped in a plain
         loader of two workers that persist between epochs or are
-        started again for each, started as the built loader starts its
-        own, as its docstring asks of a loader of the caller's own.
+        started again for each, by ``spawn`` or ``forkserver`` as the
+        built loader's docstring asks of a loader of the caller's own.
     When:
         Two epochs are hashed.
     Then:

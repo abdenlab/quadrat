@@ -488,10 +488,12 @@ def build_training_loader(
         sampler it draws through, whose ``batch_size`` is the batch it
         yields, this rank's under sharding, and whose length is the
         batches it yields per pass. A loader of the caller's own over
-        that dataset must start its workers as this one does, by its
-        ``loader.multiprocessing_context``: any of its workers may read
-        a source, and a worker started by ``fork``, the default on
-        Linux before Python 3.14, can hang there.
+        that dataset should start its workers by ``spawn`` or
+        ``forkserver``, as this one does when it has workers, and must
+        wherever a worker may read a source: with ``cache=False``, or
+        over a store not yet full. A worker started by ``fork``, the
+        default on Linux before Python 3.14, can hang at its first read
+        of a source.
     :raises ValueError: if ``signals`` is ``None`` or empty; for a
         group in ``signals`` or ``controls``
         `quadrat.groups.normalize_signal_groups` refuses; if only one of
