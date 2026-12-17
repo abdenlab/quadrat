@@ -10,6 +10,11 @@ source distribution.
 The last of those spawn a subprocess or a real build, because once
 pytest is running, its plugins and the suite's own modules have already
 populated `sys.modules` and the question cannot be asked.
+
+The refusals of an absent extra or of an ``oxbow`` that is not oxbow2
+are asked of `quadrat._engine.import_on_first_use` itself, in process,
+with the module it is given faked: it is the one seam every deferred
+import goes through, and no public route reaches each refusal.
 """
 
 import ast
@@ -18,13 +23,14 @@ import re
 import shutil
 import sys
 import tarfile
+import types
 import zipfile
 from pathlib import Path
 
 import pytest
 
 import quadrat
-from quadrat import tables
+from quadrat import _engine, tables
 from tests import PROJECT_ROOT, builders, load_build_hook, run_child
 
 # What the ``pileup`` extra installs, by import name, against what the
@@ -342,6 +348,157 @@ class TestDistribution:
         assert result.stdout.startswith(name + " is ")
         assert ("`pileup` extra" in result.stdout) is (name in extra)
 
+    @pytest.mark.parametrize(
+        "members",
+        (
+            {},
+            {"BamFile": print, "read": print},
+            {"events": print},
+            {"BamFile": print, "events": print, "rasterize": print},
+        ),
+        ids=("bare", "py-oxbow", "events-only", "older-oxbow2"),
+    )
+    def test_import_on_first_use_should_name_oxbow2_when_oxbow_is_not_oxbow2(
+        self, members, monkeypatch
+    ):
+        """Test the refusal of an ``oxbow`` module that is py-oxbow's.
+
+        Given:
+            An ``oxbow`` module lacking some of what the reader calls of
+            oxbow2's, as py-oxbow's lacks ``events`` and ``rasterize``
+            and an older oxbow2 may lack ``filter`` or ``union``.
+        When:
+            ``oxbow`` is imported on first use.
+        Then:
+            It should raise `ImportError` naming oxbow2 and where it is
+            built from, never handing back the module that is not it.
+        """
+
+        # Arrange
+        module = types.ModuleType("oxbow")
+        vars(module).update(members)
+        monkeypatch.setitem(sys.modules, "oxbow", module)
+
+        # Act
+        with pytest.raises(ImportError) as raised:
+            _engine.import_on_first_use("oxbow")
+
+        # Assert
+        assert "oxbow2" in str(raised.value)
+        assert _engine.OXBOW2_REPOSITORY in str(raised.value)
+
+    def test_import_on_first_use_should_name_oxbow2_when_oxbow_is_absent(
+        self, monkeypatch
+    ):
+        """Test the refusal when no ``oxbow`` can be imported.
+
+        Given:
+            An interpreter in which ``oxbow`` will not import.
+        When:
+            ``oxbow`` is imported on first use.
+        Then:
+            It should raise `ImportError` naming oxbow2 and where it is
+            built from, and not the ``pileup`` extra.
+        """
+
+        # Arrange
+        monkeypatch.setitem(sys.modules, "oxbow", None)
+
+        # Act
+        with pytest.raises(ImportError) as raised:
+            _engine.import_on_first_use("oxbow")
+
+        # Assert
+        assert "oxbow2" in str(raised.value)
+        assert _engine.OXBOW2_REPOSITORY in str(raised.value)
+        assert "`pileup` extra" not in str(raised.value)
+
+    def test_import_on_first_use_should_not_call_oxbow2_absent_when_it_fails_to_import(
+        self, monkeypatch
+    ):
+        """Test the refusal of an ``oxbow`` that is installed and cannot be imported.
+
+        Given:
+            An ``oxbow`` whose import fails for want of something else,
+            as a broken wheel's or one missing pyarrow's would.
+        When:
+            ``oxbow`` is imported on first use.
+        Then:
+            It should raise `ImportError` naming oxbow2 and the
+            failure, and not say that ``oxbow`` is not installed.
+        """
+
+        # Arrange
+        class Broken:
+            def find_spec(self, name, path=None, target=None):
+                if name == "oxbow":
+                    raise ImportError("no pyarrow", name="pyarrow")
+                return None
+
+        monkeypatch.delitem(sys.modules, "oxbow", raising=False)
+        monkeypatch.setattr(sys, "meta_path", [Broken(), *sys.meta_path])
+
+        # Act
+        with pytest.raises(ImportError) as raised:
+            _engine.import_on_first_use("oxbow")
+
+        # Assert
+        assert "cannot be imported (no pyarrow)" in str(raised.value)
+        assert "is not installed" not in str(raised.value)
+
+    def test_import_on_first_use_should_return_oxbow_when_it_is_oxbow2(
+        self, monkeypatch
+    ):
+        """Test that an ``oxbow`` offering oxbow2's functions is accepted.
+
+        Given:
+            An ``oxbow`` module with every function the reader calls of
+            oxbow2's.
+        When:
+            ``oxbow`` is imported on first use.
+        Then:
+            It should return that module.
+        """
+
+        # Arrange
+        module = types.ModuleType("oxbow")
+        for member in ("BamFile", "events", "filter", "rasterize", "union"):
+            setattr(module, member, lambda *args, **kwargs: None)
+        monkeypatch.setitem(sys.modules, "oxbow", module)
+
+        # Act
+        result = _engine.import_on_first_use("oxbow")
+
+        # Assert
+        assert result is module
+
+    def test_import_on_first_use_should_not_mention_oxbow2_for_a_pileup_module(
+        self, monkeypatch
+    ):
+        """Test that the refusal of an ordinary extra module is unchanged.
+
+        Given:
+            An interpreter in which ``giql``, a ``pileup`` extra
+            module, will not import.
+        When:
+            ``giql`` is imported on first use.
+        Then:
+            It should raise `ImportError` naming ``giql`` and the
+            ``pileup`` extra, and not oxbow2.
+        """
+
+        # Arrange
+        monkeypatch.setitem(sys.modules, "giql", None)
+
+        # Act
+        with pytest.raises(ImportError) as raised:
+            _engine.import_on_first_use("giql")
+
+        # Assert
+        assert str(raised.value).startswith("giql is ")
+        assert "`pileup` extra" in str(raised.value)
+        assert "oxbow2" not in str(raised.value)
+
     @pytest.mark.packaging
     @pytest.mark.parametrize("name", PILEUP_MODULES)
     def test_quadrat_should_import_none_of_the_pileup_engine(self, name):
@@ -375,6 +532,46 @@ class TestDistribution:
 
         # Assert
         assert result.stdout.strip() == "False"
+
+    @pytest.mark.packaging
+    @pytest.mark.parametrize("module", ("quadrat", "quadrat.managed"))
+    def test_quadrat_and_quadrat_managed_should_import_nothing_from_oxbow(self, module):
+        """Test that importing the package or its alignment sources never reaches for oxbow.
+
+        Given:
+            A fresh interpreter whose import system records every
+            module it is asked to find, whether or not oxbow is
+            installed.
+        When:
+            The package, or ``quadrat.managed``, which holds
+            ``OxbowRegions``, is imported.
+        Then:
+            No module named ``oxbow`` nor any submodule of it should
+            have been asked for, so oxbow2 is reached only by a reader
+            that is made.
+        """
+
+        # Arrange
+        program = (
+            "import sys\n"
+            "asked = []\n"
+            "class Recorder:\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        asked.append(name)\n"
+            "        return None\n"
+            "sys.meta_path.insert(0, Recorder())\n"
+            "import {}\n"
+            "print(sorted(name for name in asked "
+            "if name == 'oxbow' or name.startswith('oxbow.')))\n".format(module)
+        )
+
+        # Act
+        result = run_child(
+            [sys.executable, "-c", program], "the child interpreter failed"
+        )
+
+        # Assert
+        assert result.stdout.strip() == "[]"
 
     @pytest.mark.packaging
     def test_quadrat_cache_should_read_tracks_with_figwig_unimportable(self, tmp_path):

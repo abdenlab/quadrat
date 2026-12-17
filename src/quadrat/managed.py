@@ -3,7 +3,8 @@
 Provides `Alignments`, the source of channels stated as the alignments
 they are piled up from; `RASTERIZATIONS`, the ways it rasterizes them;
 `AlignmentRegions`, the source it is read through where it piles up by
-region, and `EngineRegions`, the default reader behind that one;
+region, `EngineRegions`, the default reader behind that one, and
+`OxbowRegions`, a reader through oxbow2;
 `managed_tracks`, which piles an `Alignments` up whole into an entry
 keyed by what decides its contents, or finds the entry already there;
 and `alignments_key`, that key.
@@ -54,7 +55,9 @@ from quadrat.sources import (
     file_stamp,
     rows_answer,
 )
+from quadrat.stores import ProcessLocalHandles
 from quadrat.tables import (
+    COVERAGE_DELTAS,
     MANIFEST_VERSION,
     commit_directory,
     read_manifest,
@@ -89,6 +92,31 @@ _UNPREPARED = (
 #: alignments of its channel; its notes give the figures that set it.
 _REGIONS_PER_QUERY = 256
 
+#: The most zones, windows merged where they overlap, one batch of
+#: `OxbowRegions` holds.
+_OXBOW_ZONES = 1024
+
+#: The most bases the regions of one batch of `OxbowRegions` span, each
+#: zone widened by the reach, summed over its zones: what bounds the
+#: records a batch holds in memory.
+_OXBOW_BASES = 1 << 20
+
+#: The columns of a record `OxbowRegions` reads: its place, and what the
+#: record filter and the position rule read.
+_OXBOW_COLUMNS = (
+    "chrom",
+    "start",
+    "end",
+    "flags",
+    "cigar",
+    "template_length",
+    "mapping_quality",
+)
+
+#: A mapping quality of 255 means "unavailable"; oxbow2 reads it as
+#: null, where the whole pileup compares it as the number.
+_MAPQ_UNAVAILABLE = 255
+
 
 @dataclasses.dataclass(frozen=True)
 class Alignments(SignalSource):
@@ -119,7 +147,9 @@ class Alignments(SignalSource):
     Needs the ``pileup`` extra: under ``"whole"`` wherever its tracks
     are not already under ``track_dir``, as `quadrat.pileup_alignments`
     does, and under ``"regions"`` wherever its reader does, as
-    `EngineRegions` states for the default.
+    `EngineRegions` states for the default; `OxbowRegions` needs
+    oxbow2 in its place, and the extra only for a reference with no
+    usable index that cannot be indexed in place, as it states.
 
     A value: it compares and hashes by its fields, and every field is
     validated when it is constructed. It is not itself read: `prepare`
@@ -137,7 +167,8 @@ class Alignments(SignalSource):
         answering a reader, an object whose ``rasterize(chroms,
         starts, ends)`` answers as `EngineRegions.rasterize` does; or
         ``None`` for `EngineRegions`, which reads with polars-bio
-        through this package's engine. The callable and the object
+        through this package's engine. `OxbowRegions` reads with
+        oxbow2 instead, where it is installed. The callable and the object
         it answers are both copied into every loader worker that reads
         the source, so both must pickle, a callable by reference as a
         class or a module-level function does. What the object opens
@@ -623,6 +654,294 @@ class EngineRegions(object):
         ]
 
 
+class OxbowRegions(ProcessLocalHandles):
+    """Read an `Alignments`' regions with oxbow2, through its kernel.
+
+    A reader behind `AlignmentRegions`, answering what `EngineRegions`
+    answers, to the bit: given as `Alignments`'
+    ``reader`` with ``rasterize="regions"``. It needs oxbow2
+    (abdenlab/oxbow2), which is not yet published and which no extra
+    of this package installs: build it from its repository with maturin
+    and install the wheel. It was checked against oxbow2 at
+    ``c71f543``; oxbow2 is not yet released, and a later revision may
+    change what it is called with. It needs neither the ``pileup`` extra nor
+    this package's engine, and takes no process-wide slot, given a
+    reference whose contig lengths `quadrat.reference.chrom_lengths`
+    reads from its index.
+
+    **A read.** The windows are merged where they overlap into zones,
+    and the zones gathered, in contig and start order, into batches of
+    at most 1,024 zones (`_OXBOW_ZONES`) whose regions span at most
+    1,048,576 bases (`_OXBOW_BASES`), a zone wider than that making a
+    batch of its own, however wide. Each batch is one scan of each
+    alignment, through its index, of the records whose aligned span reaches the batch's zones, each
+    widened by how far a position the aggregate counts can lie from its
+    record: the shifts, or ``max_template_length`` for midpoints. Each
+    record is read once however many zones it reaches. The records the
+    aggregate keeps, as `quadrat.pileup.sql.record_filters` states them,
+    become members by oxbow2's ``events`` under the aggregate's position
+    rule. Counts are oxbow2's ``rasterize`` of the members over the
+    zones at one base a cell, scaled here in ``float64``; coverage is
+    the deltas of the span members themselves, a ``+1`` where one
+    starts and a ``-1`` where it ends, each clamped to its contig's
+    length, unscaled. A batch's records, the records kept, their
+    members and the cells are held in memory at once, so the bounds
+    above limit a batch to a few copies of the records each alignment
+    has reaching its bases, the reach included: the bound is on bases,
+    so what it holds grows with the depth of the alignments, and with
+    their number, as each alignment is read over the same regions.
+
+    Several alignments are pooled, an alignment adding nothing on a
+    contig its header does not name, and a record on a contig the
+    reference does not name is dropped, as from the whole pileup.
+
+    It reads local paths only. Nothing oxbow2 opens is part of its
+    value: the alignments are opened per process at a first read, as
+    `quadrat.stores.ProcessLocalHandles` keeps handles, and dropped by
+    `release` and from its pickle, which holds its alignments, the
+    contigs their headers name and the reference's contig lengths.
+    oxbow2 is imported when it is made, after the refusals that need
+    nothing of it.
+
+    :param alignments: The `Alignments`.
+    :param sequences: The reference, as `quadrat.pileup_alignments`
+        takes it.
+    :raises ValueError: as `EngineRegions` raises it, for midpoints with
+        no ``max_template_length`` or an alignment whose header cannot
+        be read as a BAM's.
+    :raises FileNotFoundError: as `EngineRegions` raises it, for an
+        alignment that does not exist or has no index.
+    :raises ImportError: if no oxbow2 can be imported: none installed,
+        one installed that fails to import, or an ``oxbow`` module
+        lacking a function this reader calls, as py-oxbow's does; naming
+        the repository to build oxbow2 from.
+
+    .. rubric:: Implementation notes
+
+    oxbow2 matches a record by its aligned span, reference skipped by an
+    ``N`` included, so a spliced record whose counted position lies in
+    a window is read however long its intron, with no pass over the
+    alignments to bound the longest record, as `EngineRegions` makes.
+
+    The kernel's depth cells are cut at the zones' edges, so they cannot
+    give a coverage track's deltas, which run from each record's start
+    to its end wherever those lie; the span members can, and do.
+
+    oxbow2 reads a mapping quality of 255 as null, where the whole
+    pileup reads the number; the record filter compares a null as 255.
+    """
+
+    def __init__(self, alignments, sequences):
+        contigs = _region_contigs(alignments)
+        import_on_first_use("oxbow")
+        self.alignments = alignments
+        self._contigs = contigs
+        self._lengths = dict(chrom_lengths(os.fspath(sequences)))
+        self._local = None
+
+    def __repr__(self):
+        return "OxbowRegions({!r})".format(self.alignments)
+
+    def rasterize(self, chroms, starts, ends):
+        """Yield the windows asked for, in batches, each with the rows that answer it.
+
+        As `EngineRegions.rasterize` answers, in batches the class
+        states.
+
+        :raises ValueError: for a record an unspliced ``"span"``
+            refuses, whose aligned span reaches a batch's zones widened
+            by a base. Each reader refuses only a record it reads, and
+            `EngineRegions` reads by start from as far left as the
+            longest record reaches, so it can refuse a record that ends
+            short of every window, which this one never reads: the two
+            may differ in whether a read raises, never in what one
+            that does not raise answers.
+        """
+
+        reach = _reach(self.alignments.aggregate)
+        batch, zones, bases = [], [], 0
+        for asked, zone in _zones(chroms, starts, ends):
+            low = max(0, zone[1] - reach)
+            span = zone[2] + reach - low
+            if batch and (len(zones) == _OXBOW_ZONES or bases + span > _OXBOW_BASES):
+                yield batch, self._piled(zones, reach)
+                batch, zones, bases = [], [], 0
+            batch.extend(asked)
+            zones.append(zone)
+            bases += span
+        if batch:
+            yield batch, self._piled(zones, reach)
+
+    def release(self):
+        """Drop every alignment this process has opened."""
+
+        object.__setattr__(self, "_local", None)
+
+    def _piled(self, zones, reach):
+        """The rows `rasterize` yields for disjoint ``(chrom, start, end)`` zones."""
+
+        aggregate = self.alignments.aggregate
+        channels = [{} for _ in range(self.alignments.n_channels)]
+        zones = [
+            (chrom, max(0, start), min(end, self._lengths[chrom]))
+            for chrom, start, end in zones
+            if chrom in self._lengths
+        ]
+        zones = [zone for zone in zones if zone[1] < zone[2]]
+        records = self._records(zones, reach)
+        if records is None:
+            return channels
+        records = self._kept(records)
+        oxbow = import_on_first_use("oxbow")
+        members = oxbow.events(
+            records,
+            position=aggregate.position,
+            start_shift=aggregate.start_shift,
+            end_shift=aggregate.end_shift,
+            spliced=aggregate.spliced,
+            stranded=not aggregate.unstranded,
+        )
+        if aggregate.signal == COVERAGE_DELTAS:
+            self._deltas(members, channels)
+        else:
+            self._counts(members, zones, channels)
+        return channels
+
+    def _records(self, zones, reach):
+        """The records of every alignment reaching the widened zones, as one table, or ``None``."""
+
+        oxbow = import_on_first_use("oxbow")
+        pyarrow = import_on_first_use("pyarrow")
+        handles = self._handles().setdefault("bams", {})
+        tables = []
+        for path, names in zip(self.alignments.paths, self._contigs):
+            regions = [
+                (chrom, max(0, start - reach), end + reach)
+                for chrom, start, end in zones
+                if chrom in names
+            ]
+            if not regions:
+                continue
+            bam = handles.get(path)
+            if bam is None:
+                bam = handles[path] = oxbow.BamFile(path)
+            tables.append(
+                bam.with_regions(oxbow.union(regions)).read(columns=list(_OXBOW_COLUMNS))
+            )
+        if not tables:
+            return None
+        return pyarrow.concat_tables(tables)
+
+    def _kept(self, records):
+        """The records the aggregate keeps, refusing one an unspliced span cannot cover."""
+
+        oxbow = import_on_first_use("oxbow")
+        pyarrow = import_on_first_use("pyarrow")
+        compute = import_on_first_use("pyarrow.compute")
+        aggregate = self.alignments.aggregate
+        records = oxbow.filter(records, " && ".join(_oxbow_filters(aggregate)))
+        if aggregate.position != "span" or aggregate.spliced:
+            return records
+        # A span from start to end cannot cover a record that skips
+        # reference, which the whole pileup refuses where the record
+        # starts inside its contig; one starting past it adds nothing.
+        names, codes = _labels(records.column("chrom"))
+        lengths = numpy.array(
+            [self._lengths.get(name, -1) for name in names], dtype=numpy.int64
+        )
+        inside = records.column("start").to_numpy() < lengths[codes]
+        cigar = records.column("cigar").combine_chunks()
+        operations = compute.list_flatten(cigar).field("op")
+        if pyarrow.types.is_dictionary(operations.type):
+            # Compared by code, not as one string per operation.
+            skip = operations.dictionary.to_pylist()
+            hits = numpy.isin(
+                operations.indices.to_numpy(zero_copy_only=False),
+                [code for code, op in enumerate(skip) if op == "N"],
+            )
+        else:
+            hits = (
+                compute.equal(operations, "N")
+                .to_numpy(zero_copy_only=False)
+                .astype(bool)
+            )
+        skips = numpy.zeros(len(records), dtype=bool)
+        skips[compute.list_parent_indices(cigar).to_numpy()[hits]] = True
+        refused = skips & inside
+        if refused.any():
+            raise skipped_reference_error(
+                int(refused.sum()),
+                sorted({names[code] for code in codes[refused]}),
+                "no window of {} was read".format(self.alignments),
+            )
+        return records.filter(pyarrow.array(inside))
+
+    def _counts(self, members, zones, channels):
+        """Add the members counted at every base of the zones to ``channels``, scaled."""
+
+        oxbow = import_on_first_use("oxbow")
+        pyarrow = import_on_first_use("pyarrow")
+        aggregate = self.alignments.aggregate
+        held = sorted({chrom for chrom, _, _ in zones})
+        cells, _ = oxbow.rasterize(
+            members,
+            contigs=[(chrom, self._lengths[chrom]) for chrom in held],
+            zones=pyarrow.table(
+                {
+                    "chrom": pyarrow.array(
+                        [zone[0] for zone in zones], pyarrow.string()
+                    ),
+                    "start": pyarrow.array([zone[1] for zone in zones], pyarrow.int64()),
+                    "end": pyarrow.array([zone[2] for zone in zones], pyarrow.int64()),
+                }
+            ),
+            oob="clip",
+            grid={"bin_size": 1},
+            aggregates=["count"],
+            group_by=[] if aggregate.unstranded else ["strand"],
+            empty="omit",
+            # A member past its contig's end, as a shifted position
+            # can be, is cut to it on purpose; the report returns what
+            # was cut or dropped rather than warning of it, and is not
+            # used.
+            report=True,
+        )
+        values = cells.column("count").to_numpy().astype(numpy.float64)
+        values *= aggregate.scale_factor
+        _add_rows(
+            channels,
+            cells,
+            aggregate.unstranded,
+            cells.column("start").to_numpy(),
+            values,
+        )
+
+    def _deltas(self, members, channels):
+        """Add the span members' coverage deltas to ``channels``, clamped to their contigs and unscaled."""
+
+        aggregate = self.alignments.aggregate
+        names, codes = _labels(members.column("chrom"))
+        lengths = numpy.array(
+            [self._lengths.get(name, -1) for name in names], dtype=numpy.int64
+        )[codes]
+        positions = numpy.concatenate(
+            (
+                numpy.minimum(members.column("start").to_numpy(), lengths),
+                numpy.minimum(members.column("end").to_numpy(), lengths),
+            )
+        )
+        deltas = numpy.concatenate((numpy.ones(len(members)), -numpy.ones(len(members))))
+        _add_rows(
+            channels,
+            members,
+            aggregate.unstranded,
+            positions,
+            deltas,
+            repeat=2,
+            summed=True,
+        )
+
+
 class _ScratchTrack(TrackSource):
     """A track piled up into a scratch directory, keyed by what it was piled up from.
 
@@ -803,11 +1122,114 @@ def _zones(chroms, starts, ends, touching=False):
         yield asked, tuple(zone)
 
 
+def _oxbow_filters(aggregate):
+    """The aggregate's record filter, clause for clause as `quadrat.pileup.sql.record_filters` states it, in oxbow2's expression language.
+
+    :returns: A `list` of oxbow2 boolean expressions, as `str`, to be
+        joined with ``&&``.
+    """
+
+    clauses = ["(flags & 4) == 0"]
+    if aggregate.exclude_flags:
+        clauses.append("(flags & {}) == 0".format(aggregate.exclude_flags))
+    if aggregate.require_flags:
+        clauses.append("(flags & {r}) == {r}".format(r=aggregate.require_flags))
+    if aggregate.min_mapq:
+        clause = "mapping_quality >= {}".format(aggregate.min_mapq)
+        if _MAPQ_UNAVAILABLE >= aggregate.min_mapq:
+            clause = "(mapping_quality is null || {})".format(clause)
+        clauses.append(clause)
+    # The language has no abs, so each bound on the template length's
+    # magnitude is written as a two-sided test.
+    if aggregate.min_template_length:
+        clauses.append(
+            "(template_length >= {m} || template_length <= -{m})".format(
+                m=aggregate.min_template_length
+            )
+        )
+    if aggregate.max_template_length is not None:
+        clauses.append(
+            "(template_length <= {m} && template_length >= -{m})".format(
+                m=aggregate.max_template_length
+            )
+        )
+    if aggregate.position == "midpoint":
+        clauses.append("template_length > 0")
+    return clauses
+
+
+def _labels(column):
+    """A string column's distinct values held and each row's code into them, as ``(names, codes)``.
+
+    A dictionary column's dictionary may hold a value more than once,
+    as oxbow2's kernel leaves one concatenated from several tables, and
+    values no row holds, as oxbow2 gives a BAM's every contig its
+    header names, so its codes are mapped onto the distinct values the
+    rows hold.
+    """
+
+    pyarrow = import_on_first_use("pyarrow")
+    if isinstance(column, pyarrow.ChunkedArray):
+        column = column.combine_chunks()
+    if not pyarrow.types.is_dictionary(column.type):
+        column = column.dictionary_encode()
+    # Only the dictionary's entries the rows use are decoded, so the
+    # cost is the rows', not the header's.
+    used, codes = numpy.unique(
+        column.indices.to_numpy(zero_copy_only=False), return_inverse=True
+    )
+    names, distinct = numpy.unique(
+        numpy.asarray(column.dictionary.take(used).to_pylist(), dtype=object).astype(
+            str
+        ),
+        return_inverse=True,
+    )
+    return names.tolist(), distinct.astype(numpy.int64)[codes.ravel()]
+
+
+def _add_rows(channels, table, unstranded, positions, values, repeat=1, summed=False):
+    """Split rows by channel and contig into ``channels``, ascending by position.
+
+    ``table`` gives each row's ``chrom`` and, where not ``unstranded``,
+    its ``strand``, ``+`` the first channel and ``-`` the second;
+    ``positions`` and ``values`` hold ``repeat`` entries a row, one run
+    of rows after another. Where ``summed``, values at one position are
+    added and a sum of zero is dropped; otherwise positions are distinct.
+    """
+
+    names, codes = _labels(table.column("chrom"))
+    channel = numpy.zeros(len(codes), dtype=numpy.int64)
+    if not unstranded and len(codes):
+        strands, strand_codes = _labels(table.column("strand"))
+        channel = (numpy.array(strands, dtype=object) == "-")[strand_codes].astype(
+            numpy.int64
+        )
+    codes = numpy.tile(codes, repeat)
+    channel = numpy.tile(channel, repeat)
+    if not len(codes):
+        return
+    # One sort by channel, contig and position, cut where the first two
+    # change, rather than a pass over every row per channel and contig.
+    order = numpy.lexsort((positions, codes, channel))
+    keys = channel[order] * len(names) + codes[order]
+    for run in numpy.split(order, numpy.flatnonzero(numpy.diff(keys)) + 1):
+        at, value = positions[run].astype(numpy.int64), values[run]
+        if summed:
+            at, inverse = numpy.unique(at, return_inverse=True)
+            value = numpy.bincount(inverse, weights=value, minlength=len(at))
+            kept = value != 0
+            at, value = at[kept], value[kept]
+            if not len(at):
+                continue
+        held = channels[int(channel[run[0]])]
+        held[names[int(codes[run[0]])]] = (at, value.astype(numpy.float64))
+
+
 def _region_contigs(alignments):
     """Return the contigs each alignment's header names, refusing what no read by region can read.
 
-    What `EngineRegions` refuses when it is made, and in this order,
-    before it reads anything.
+    What `EngineRegions` and `OxbowRegions` refuse when they are made,
+    and in this order, before either reads anything.
 
     :param alignments: The `Alignments`.
     :returns: A `tuple`, one `frozenset` of contig names per path.

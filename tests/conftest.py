@@ -503,6 +503,23 @@ def pairs(corpus_factory, pysam):
     return corpus
 
 
+@pytest.fixture
+def oxbow2():
+    """oxbow2's ``oxbow`` module; skips the requesting test where it is absent or py-oxbow's.
+
+    oxbow2 is not a declared dependency, so CI skips every test that
+    requests this; they are run where oxbow2 is built and installed.
+    """
+
+    module = pytest.importorskip("oxbow")
+    # As quadrat._engine._OXBOW2_NAMES, which this module cannot import
+    # before its environment block has run.
+    names = ("BamFile", "events", "filter", "rasterize", "union")
+    if not all(callable(getattr(module, name, None)) for name in names):
+        pytest.skip("oxbow is installed as py-oxbow, or lacks what the reader calls")
+    return module
+
+
 @pytest.fixture(scope="session")
 def spliced_corpus(corpus_factory):
     """Two indexed alignments of `SPLICED_READS` each, over `SPLICED_CONTIGS`.

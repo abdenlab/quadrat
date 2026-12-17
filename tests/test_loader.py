@@ -3960,6 +3960,69 @@ def test_build_training_loader_should_yield_one_stream_however_alignments_are_pi
     assert stream_bytes(drain(read)) == stream_bytes(drain(piled))
 
 
+@pytest.mark.parametrize(
+    "workers",
+    [0, pytest.param(2, marks=pytest.mark.workers)],
+    ids=["in-process", "two-workers"],
+)
+@pytest.mark.parametrize("fill", CACHES, ids=CACHE_IDS)
+def test_build_training_loader_should_yield_one_stream_through_oxbow2_as_through_the_default_reader(
+    alignment_corpus, tmp_path, oxbow2, fill, workers
+):
+    """Test that alignments read by region through oxbow2 draw what the default reader draws.
+
+    Given:
+        Alignments as a stranded signal and as a pooled, scaled coverage
+        control, both read by region, and one seed.
+    When:
+        A loader is built reading them through `quadrat.managed.OxbowRegions`,
+        with the cache warmed, filled or off, in process or under two workers,
+        beside one reading them through the default reader in process,
+        and two epochs are drawn from each.
+    Then:
+        The two streams should hold the same bytes, tensor for tensor,
+        and the loaders should keep the same loci.
+    """
+
+    # Arrange
+    corpus = alignment_corpus
+
+    def given(reader, **overrides):
+        return alignment_arguments(
+            corpus,
+            signals=[
+                managed.Alignments(corpus.bams, rasterize="regions", reader=reader)
+            ],
+            controls=[
+                managed.Alignments(
+                    corpus.bams,
+                    Aggregate(position="span", unstranded=True, scale_factor=1 / 3),
+                    rasterize="regions",
+                    reader=reader,
+                )
+            ],
+            **overrides,
+        )
+
+    default = build(**given(None, cache_dir=str(tmp_path / "default")))
+    extra = {"num_workers": workers, "timeout": WORKER_TIMEOUT} if workers else {}
+
+    # Act
+    read = build(
+        **given(
+            managed.OxbowRegions,
+            cache=fill,
+            cache_dir=str(tmp_path / "oxbow2"),
+            **extra,
+        )
+    )
+
+    # Assert
+    assert read.dataset.n_peaks == default.dataset.n_peaks
+    assert read.dataset.n_negatives == default.dataset.n_negatives
+    assert stream_bytes(drain(read)) == stream_bytes(drain(default))
+
+
 @pytest.fixture(scope="module")
 def shared_store_run(alignment_corpus, tmp_path_factory):
     """Draw two epochs from alignments read by region into shared stores, under two workers.
