@@ -92,6 +92,37 @@ REGION_AGGREGATES = {
     "span": Aggregate(position="span", scale_factor=1 / 3),
 }
 
+#: What a reader by region refuses when it is made, as ``(arrange,
+#: error, match)``: ``arrange`` takes `placed` and a scratch directory
+#: and returns the `Alignments` refused.
+REGION_REFUSALS = {
+    "midpoints-unbounded": (
+        lambda placed, tmp_path: managed.Alignments(
+            placed.bams[0], Aggregate(position="midpoint")
+        ),
+        ValueError,
+        "Reading midpoints by region needs Aggregate.max_template_length",
+    ),
+    "missing-alignment": (
+        lambda placed, tmp_path: managed.Alignments(
+            [placed.bams[0], str(tmp_path / "absent.bam")]
+        ),
+        FileNotFoundError,
+        "No alignment at .*absent.bam",
+    ),
+    "no-index": (
+        lambda placed, tmp_path: managed.Alignments(unindexed(placed, tmp_path)),
+        FileNotFoundError,
+        "needs an index, and .*bare.bam' has none",
+    ),
+    "no-bam": (
+        lambda placed, tmp_path: managed.Alignments(no_bam(placed, tmp_path)),
+        ValueError,
+        "needs a BAM whose header names its contigs, and the header "
+        "of .*garbage.bam' cannot be read as one",
+    ),
+}
+
 #: How long a child is given to reach the lock before the test releases
 #: it, in seconds. Generous, because a spawned child imports the whole
 #: package before it gets there; a child that is late still finds the
@@ -177,6 +208,24 @@ def columns(windows):
         [start for _, start, _ in windows],
         [end for _, _, end in windows],
     )
+
+
+def unindexed(placed, tmp_path):
+    """Return a copy of one of `placed`'s alignments with no index beside it."""
+
+    bare = str(tmp_path / "bare.bam")
+    shutil.copyfile(placed.bams[0], bare)
+    return bare
+
+
+def no_bam(placed, tmp_path):
+    """Return a file of bytes that are no BAM, beside a copy of a real alignment's index."""
+
+    garbage = str(tmp_path / "garbage.bam")
+    with open(garbage, "wb") as handle:
+        handle.write(b"not a bam" * 100)
+    shutil.copyfile(placed.bams[0] + ".bai", garbage + ".bai")
+    return garbage
 
 
 def sorted_sites(parts):
@@ -1716,105 +1765,54 @@ def test_managed_tracks_should_pile_an_entry_up_once_under_concurrent_callers(
 class TestEngineRegions:
     """Tests for `EngineRegions`."""
 
-    def test___init___should_raise_for_midpoints_with_no_template_ceiling(self, placed):
-        """Test that midpoints read by region need a template-length ceiling.
+    @pytest.mark.parametrize(
+        "refusal", REGION_REFUSALS.values(), ids=REGION_REFUSALS.keys()
+    )
+    def test___init___should_refuse_what_no_read_by_region_can_read(
+        self, refusal, placed, tmp_path
+    ):
+        """Test that what no read by region can read is refused when the reader is built.
 
         Given:
-            An aggregate counting midpoints with no
-            ``max_template_length``, and the same with one.
+            Each `Alignments` of `REGION_REFUSALS`: midpoints with no
+            ``max_template_length``, a path with nothing at it, an
+            alignment with no index, and an indexed file that is no BAM.
         When:
-            An `EngineRegions` is built over each.
+            An `EngineRegions` is built over it.
         Then:
-            The first should raise `ValueError` naming
-            ``max_template_length``; the second should be built.
+            It should raise the refusal's error, saying what is wanting.
         """
 
         # Arrange
-        unbounded = managed.Alignments(placed.bams[0], Aggregate(position="midpoint"))
+        arrange, error, match = refusal
+        spec = arrange(placed, tmp_path)
+
+        # Act & assert
+        with pytest.raises(error, match=match):
+            managed.EngineRegions(spec, placed.fasta)
+
+    def test___init___should_build_for_midpoints_with_a_template_ceiling(self, placed):
+        """Test that midpoints with a template-length ceiling can be read by region.
+
+        Given:
+            An aggregate counting midpoints with a
+            ``max_template_length``.
+        When:
+            An `EngineRegions` is built over it.
+        Then:
+            It should be built.
+        """
+
+        # Arrange
         bounded = managed.Alignments(
             placed.bams[0], Aggregate(position="midpoint", max_template_length=400)
         )
 
-        # Act & assert
-        with pytest.raises(
-            ValueError,
-            match="Reading midpoints by region needs Aggregate.max_template_length",
-        ):
-            managed.EngineRegions(unbounded, placed.fasta)
-        assert managed.EngineRegions(bounded, placed.fasta).alignments is bounded
+        # Act
+        reader = managed.EngineRegions(bounded, placed.fasta)
 
-    def test___init___should_raise_for_a_missing_alignment(self, placed, tmp_path):
-        """Test that an alignment that does not exist is refused when the reader is built.
-
-        Given:
-            An `Alignments` of one alignment that exists and one path
-            with nothing at it.
-        When:
-            An `EngineRegions` is built over it.
-        Then:
-            It should raise `FileNotFoundError` naming the missing
-            path.
-        """
-
-        # Arrange
-        absent = str(tmp_path / "absent.bam")
-        spec = managed.Alignments([placed.bams[0], absent])
-
-        # Act & assert
-        with pytest.raises(FileNotFoundError, match="No alignment at .*absent.bam"):
-            managed.EngineRegions(spec, placed.fasta)
-
-    def test___init___should_raise_for_an_alignment_with_no_index(
-        self, placed, tmp_path
-    ):
-        """Test that a read by region needs each alignment's index.
-
-        Given:
-            A copy of an alignment with no index beside it.
-        When:
-            An `EngineRegions` is built over it.
-        Then:
-            It should raise `FileNotFoundError` naming the path and
-            the index it lacks.
-        """
-
-        # Arrange
-        bare = str(tmp_path / "bare.bam")
-        shutil.copyfile(placed.bams[0], bare)
-
-        # Act & assert
-        with pytest.raises(
-            FileNotFoundError, match="needs an index, and .*bare.bam' has none"
-        ):
-            managed.EngineRegions(managed.Alignments(bare), placed.fasta)
-
-    def test___init___should_raise_for_an_alignment_that_is_no_bam(
-        self, placed, tmp_path
-    ):
-        """Test that an indexed file whose header is no BAM's is refused.
-
-        Given:
-            A file of bytes that are no BAM, beside a copy of a real
-            alignment's index.
-        When:
-            An `EngineRegions` is built over it.
-        Then:
-            It should raise `ValueError` naming the path.
-        """
-
-        # Arrange
-        garbage = str(tmp_path / "garbage.bam")
-        with open(garbage, "wb") as handle:
-            handle.write(b"not a bam" * 100)
-        shutil.copyfile(placed.bams[0] + ".bai", garbage + ".bai")
-
-        # Act & assert
-        with pytest.raises(
-            ValueError,
-            match="needs a BAM whose header names its contigs, and the header "
-            "of .*garbage.bam' cannot be read as one",
-        ):
-            managed.EngineRegions(managed.Alignments(garbage), placed.fasta)
+        # Assert
+        assert reader.alignments is bounded
 
     def test_longest_should_span_only_the_records_the_aggregate_counts(
         self, corpus_factory

@@ -482,33 +482,8 @@ class EngineRegions(object):
     """
 
     def __init__(self, alignments, sequences):
-        aggregate = alignments.aggregate
-        if aggregate.position == "midpoint" and aggregate.max_template_length is None:
-            raise ValueError(
-                "Reading midpoints by region needs Aggregate.max_template_length, "
-                "which bounds how far from a window a fragment's record can sit; "
-                "{} gives none. Set it, e.g., to the longest fragment you "
-                "mean to count.".format(alignments)
-            )
-        contigs = []
-        for path in alignments.paths:
-            if not os.path.exists(path):
-                raise FileNotFoundError("No alignment at {!r}.".format(path))
-            if bam_index_path(path) is None:
-                raise FileNotFoundError(
-                    "Reading alignments by region needs an index, and {!r} has "
-                    "none; index it, e.g., with samtools index.".format(path)
-                )
-            names = bam_contigs(path)
-            if names is None:
-                raise ValueError(
-                    "Reading alignments by region needs a BAM whose header "
-                    "names its contigs, and the header of {!r} cannot be read "
-                    "as one.".format(path)
-                )
-            contigs.append(frozenset(names))
         self.alignments = alignments
-        self._contigs = tuple(contigs)
+        self._contigs = _region_contigs(alignments)
         self._lengths = dict(chrom_lengths(os.fspath(sequences)))
         self._longest = None
 
@@ -551,30 +526,26 @@ class EngineRegions(object):
             refuses, whose start lies in a batch's regions.
         """
 
-        aggregate = self.alignments.aggregate
-        above = (
-            abs(aggregate.start_shift)
-            + abs(aggregate.end_shift)
-            + (aggregate.max_template_length if aggregate.position == "midpoint" else 0)
-            + 1
-        )
+        above = _reach(self.alignments.aggregate)
         longest = self.longest()
         share = max(1, _REGIONS_PER_QUERY // len(self.alignments.paths))
-        asked, regions = [], []
-        for place in numpy.lexsort((starts, chroms)).tolist():
-            chrom = str(chroms[place])
-            low = max(0, int(starts[place]) - longest.get(chrom, 0) - above)
-            high = int(ends[place]) + above
-            if regions and regions[-1][0] == chrom and low <= regions[-1][2]:
-                regions[-1][2] = max(regions[-1][2], high)
-            else:
-                if len(regions) == share:
-                    yield asked, self._piled(regions)
-                    asked, regions = [], []
-                regions.append([chrom, low, high])
-            asked.append(place)
-        if asked:
-            yield asked, self._piled(regions)
+        chroms = numpy.asarray(chroms, dtype=str)
+        reached = numpy.array(
+            [longest.get(str(chrom), 0) for chrom in chroms], dtype=numpy.int64
+        )
+        lows = numpy.maximum(
+            0, numpy.asarray(starts, dtype=numpy.int64) - reached - above
+        )
+        highs = numpy.asarray(ends, dtype=numpy.int64) + above
+        batch, regions = [], []
+        for asked, region in _zones(chroms, lows, highs, touching=True):
+            if len(regions) == share:
+                yield batch, self._piled(regions)
+                batch, regions = [], []
+            batch.extend(asked)
+            regions.append(list(region))
+        if batch:
+            yield batch, self._piled(regions)
 
     def _scanned_longest(self):
         """The spans `longest` keeps, by one pass over each alignment."""
@@ -801,6 +772,91 @@ def managed_tracks(alignments, sequences, track_dir, verbose=False):
             shutil.rmtree(staging, ignore_errors=True)
             raise
     return paths
+
+
+def _zones(chroms, starts, ends, touching=False):
+    """Yield ``(asked, zone)``: the windows merged where they overlap, in contig and start order.
+
+    ``asked`` is the merged windows' places in the request and ``zone``
+    their ``(chrom, start, end)``. Where ``touching``, windows that
+    only meet are merged too.
+    """
+
+    chroms = numpy.asarray(chroms, dtype=str)
+    starts = numpy.asarray(starts, dtype=numpy.int64)
+    ends = numpy.asarray(ends, dtype=numpy.int64)
+    asked, zone = [], None
+    for place in numpy.lexsort((starts, chroms)).tolist():
+        chrom, start, end = str(chroms[place]), int(starts[place]), int(ends[place])
+        if (
+            zone is not None
+            and zone[0] == chrom
+            and (start < zone[2] or touching and start == zone[2])
+        ):
+            zone[2] = max(zone[2], end)
+        else:
+            if zone is not None:
+                yield asked, tuple(zone)
+            asked, zone = [], [chrom, start, end]
+        asked.append(place)
+    if zone is not None:
+        yield asked, tuple(zone)
+
+
+def _region_contigs(alignments):
+    """Return the contigs each alignment's header names, refusing what no read by region can read.
+
+    What `EngineRegions` refuses when it is made, and in this order,
+    before it reads anything.
+
+    :param alignments: The `Alignments`.
+    :returns: A `tuple`, one `frozenset` of contig names per path.
+    :raises ValueError: if the aggregate counts midpoints with no
+        ``max_template_length``, so nothing bounds how far from a
+        window a fragment's record can sit; or if an alignment's header
+        cannot be read as a BAM's, which a read by region needs, to
+        know the contigs it may ask for.
+    :raises FileNotFoundError: if an alignment does not exist, or has
+        no index, which a read by region needs.
+    """
+
+    aggregate = alignments.aggregate
+    if aggregate.position == "midpoint" and aggregate.max_template_length is None:
+        raise ValueError(
+            "Reading midpoints by region needs Aggregate.max_template_length, "
+            "which bounds how far from a window a fragment's record can sit; "
+            "{} gives none. Set it, e.g., to the longest fragment you "
+            "mean to count.".format(alignments)
+        )
+    contigs = []
+    for path in alignments.paths:
+        if not os.path.exists(path):
+            raise FileNotFoundError("No alignment at {!r}.".format(path))
+        if bam_index_path(path) is None:
+            raise FileNotFoundError(
+                "Reading alignments by region needs an index, and {!r} has "
+                "none; index it, e.g., with samtools index.".format(path)
+            )
+        names = bam_contigs(path)
+        if names is None:
+            raise ValueError(
+                "Reading alignments by region needs a BAM whose header "
+                "names its contigs, and the header of {!r} cannot be read "
+                "as one.".format(path)
+            )
+        contigs.append(frozenset(names))
+    return tuple(contigs)
+
+
+def _reach(aggregate):
+    """How far, in bases, a position the aggregate counts can lie from its record, plus one."""
+
+    return (
+        abs(aggregate.start_shift)
+        + abs(aggregate.end_shift)
+        + (aggregate.max_template_length if aggregate.position == "midpoint" else 0)
+        + 1
+    )
 
 
 def _is_complete(root, key, paths):
