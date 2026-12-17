@@ -41,6 +41,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -133,8 +134,9 @@ def run_cell(args, name, vcpus, work, cell_args, dataset):
             data = json.load(f)
         if "outcome" in data:
             return data
-    # Docker allows no ``+`` in a container's name, and a loader's has one.
-    container = "qbam-" + name.replace("+", "-")
+    # Docker allows no ``+``, ``[`` or ``]`` in a container's name, and a
+    # loader's may have them.
+    container = "qbam-" + re.sub(r"[+\[\]]", "-", name)
     cmd = [
         "run",
         "--name",
@@ -199,7 +201,8 @@ def run_cell(args, name, vcpus, work, cell_args, dataset):
     data["outcome"] = {
         "exit": code,
         "oom_killed": bool(state.get("OOMKilled")),
-        "ok": code == 0 and data.get("status") == "ok",
+        "ok": code == 0 and data.get("status") in ("ok", "skipped"),
+        "skipped": data.get("status") == "skipped",
         "wall_s": round(time.time() - t0, 1),
     }
     with open(report, "w") as f:
@@ -207,7 +210,7 @@ def run_cell(args, name, vcpus, work, cell_args, dataset):
     o = data["outcome"]
     print(
         "  -> {} exit={} oom={} {} {}".format(
-            "ok" if o["ok"] else "FAILED",
+            ("skipped" if o["skipped"] else "ok") if o["ok"] else "FAILED",
             code,
             o["oom_killed"],
             "{} samples/s".format(data.get("samples_per_s"))

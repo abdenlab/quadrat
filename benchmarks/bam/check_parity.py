@@ -2,15 +2,19 @@
 """Check that every source and cache choice draws the same batches, byte for byte.
 
 For each assay, builds quadrat's loader over the first --channels BAMs as
-each of --loaders (by default every pairing of a ``whole`` or ``regions``
-source with a cache of ``on``, ``warm`` or ``off``, as bam_reader.py
-names them), with one seed and fresh directories, and compares the first
---batches batches of two epochs, every tensor's bytes, against the first
-loader's. The second epoch is where an ``on`` cache serves from its store
-the windows the first drew; the peaks it serves from the store from the
-first epoch on, the totals having read them before it.
-Exits non-zero on any difference; run it before the grid, which does not
-run it itself, so no grid is timed on loaders that disagree.
+each of --loaders (by default every pairing of a ``whole``, ``regions`` or
+``regions[oxbow]`` source with a cache of ``on``, ``warm`` or ``off``, as
+bam_reader.py names them). A loader whose reader cannot be made here, as
+``regions[oxbow]`` without oxbow2, is skipped with the reason. Each is
+built with one seed and fresh directories, and the first --batches
+batches of two epochs, every tensor's bytes, are compared against the
+first loader's. The second epoch is where an ``on`` cache serves from its
+store the windows the first drew; the peaks it serves from the store from
+the first epoch on, the totals having read them before it.
+Exits non-zero on any difference, and where the first loader or every
+other cannot be made here, leaving nothing to compare; run it before the
+grid, which does not run it itself, so no grid is timed on loaders that
+disagree.
 
 With --reference bam (pysam) or polarsbio, also holds the pileup's window cache
 against that reference reader draw for draw over epoch 0's plan, mirrored
@@ -26,17 +30,28 @@ import shutil
 import time
 
 import numpy
-from bam_reader import assay_inputs, build_loader, load_dataset, reference_reader
-from loaders import CACHES, REFERENCES, loader_name
+from bam_reader import (
+    assay_inputs,
+    build_loader,
+    load_dataset,
+    missing_reader,
+    reference_reader,
+)
+from loaders import CACHES, OXBOW_PAIRINGS, REFERENCES, loader_name
 
 #: The loaders compared by default: both ways of piling the BAMs up, under
-#: every cache choice, the default loader first.
-PARITY_LOADERS = ["pileup"] + [
-    "{}+{}".format(source, cache)
-    for source in ("whole", "regions")
-    for cache in CACHES
-    if (source, cache) != ("whole", "warm")
-]
+#: every cache choice, the default loader first, and the regions read
+#: through oxbow2 under every cache choice.
+PARITY_LOADERS = (
+    ["pileup"]
+    + [
+        "{}+{}".format(source, cache)
+        for source in ("whole", "regions")
+        for cache in CACHES
+        if (source, cache) != ("whole", "warm")
+    ]
+    + OXBOW_PAIRINGS
+)
 
 
 def stream(loader, batches, epochs=2):
@@ -210,6 +225,20 @@ def main(argv=None):
     p.add_argument("--draws", type=int, default=2000, help="per reference check")
     args = p.parse_args(argv)
     ds = load_dataset(args.data)
+    loaders = []
+    for name in args.loaders:
+        missing = missing_reader(name)
+        if missing is None:
+            loaders.append(name)
+        else:
+            print("{:<15} skipped: {}".format(name, missing), flush=True)
+    if loaders[:1] != args.loaders[:1] or len(loaders) < min(2, len(args.loaders)):
+        p.exit(
+            1,
+            "nothing to compare: the first loader, {}, and another named "
+            "beside it must be readable here\n".format(args.loaders[0]),
+        )
+    args.loaders = loaders
     for assay in args.assays or list(ds["assays"]):
         check(ds, assay, args.channels, args.batches, args.work, args.loaders)
         if args.reference != "none":
