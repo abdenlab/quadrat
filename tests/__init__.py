@@ -125,6 +125,20 @@ def bigwig_rows(bases, chrom="chr1"):
     return rows
 
 
+# Rows over one contig of 1,000 bases, as a reader of a track will meet
+# them, each a ``(pos, value)``: positions inside the contig, values a
+# track can hold, and duplicates allowed because the format does not
+# forbid them.
+track_rows = st.lists(
+    st.tuples(
+        st.integers(min_value=0, max_value=999),
+        st.floats(min_value=-1e6, max_value=1e6, allow_nan=False, allow_infinity=False),
+    ),
+    min_size=0,
+    max_size=25,
+)
+
+
 @st.composite
 def aggregates(draw):
     """Any record `Aggregate` accepts."""
@@ -611,8 +625,8 @@ def coverage_from_track(paths, chrom_sizes):
     # On call, as `pile_up_spans` imports the package: importing it here
     # at module scope would precede the cache variable `tests.conftest`
     # sets.
-    stores = pytest.importorskip("quadrat.stores")
-    store = stores.TrackStore(paths)
+    sources = pytest.importorskip("quadrat.sources")
+    store = sources.TrackStore(paths)
     return {
         chrom: store.window(chrom, 0, size).numpy().astype(numpy.float64)
         for chrom, size in chrom_sizes.items()

@@ -90,7 +90,7 @@ def normalize_signal_groups(signals):
     .. rubric:: Implementation notes
 
     A single track is refused by type rather than wrapped, for the
-    reason `quadrat.cache.track_list` gives.
+    reason `quadrat.sources.track_list` gives.
     """
 
     if signals is None:

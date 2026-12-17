@@ -83,7 +83,7 @@ def pileup_sql(bam_tables, aggregate, contigs=None, regions=None):
     record so read contributes to holds what the unrestricted query
     holds there wherever every record contributing to it was read, so a
     window whose region reaches every record that can count in it is
-    piled up exactly; `quadrat.dynamic.AlignmentWindows` states the
+    piled up exactly; `quadrat.managed.EngineRegions` states the
     reach. Each region is read through the index, as `_regional_scan`
     states. A table with no region is dropped, as for ``contigs``.
 
@@ -340,7 +340,7 @@ def record_filters(aggregate):
     and under ``"midpoint"`` only a record with a positive template
     length counts. `pileup_sql` filters every branch by them, and a
     reader that has to know which records can count, as
-    `quadrat.dynamic.AlignmentWindows` does, filters by the same ones.
+    `quadrat.managed.EngineRegions` does, filters by the same ones.
 
     :param aggregate: The `quadrat.pileup.Aggregate`.
     :returns: A `list` of SQL boolean expressions, as `str`.

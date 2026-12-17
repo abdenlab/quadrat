@@ -16,8 +16,8 @@ guard. Concurrency is still available through
 `pileup_many`'s ``process`` backend, where each
 worker is a process with a session of its own.
 
-Outside a pileup and a per-window read of alignments by
-`quadrat.dynamic`, which waits for the guard rather than refuse, as
+Outside a pileup and a read of alignments' regions by
+`quadrat.managed.EngineRegions`, which waits for the guard rather than refuse, as
 `exclusive_pileup` states, nothing that registers a table under one of
 the fixed names below takes that guard. Two such registrations of one name
 running at once in one process would bind and drop each other's
@@ -41,24 +41,12 @@ FASTA_TABLE = "quadrat_fasta"
 SIZES_TABLE = "quadrat_chrom_sizes"
 
 
-#: The windows side of the window-grouping join: one contig's windows.
-#: A fixed name rather than a generated one, because within one call
-#: the join runs once per contig and binds exactly one frame under each
-#: side's name at a time. The module docstring says why two calls at
-#: once in one process are unsupported.
-WINDOWS_TABLE = "quadrat_windows"
-
-
-#: The track side of the window-grouping join: every channel's rows on
-#: one contig in a single frame, with the channel carried as a column
-#: the join projects rather than as a registration of its own.
-TRACK_TABLE = "quadrat_track"
-
-
 #: The windows side of the exclusion join: each window's span as a
 #: half-open run of exclusion bins, as `quadrat.rules.Exclusion` bins
-#: it. Fixed for the reason `WINDOWS_TABLE` is, the join running once
-#: per rule.
+#: it. A fixed name rather than a generated one, because within one
+#: call the join runs once per rule and binds exactly one frame under
+#: each side's name at a time. The module docstring says why two calls
+#: at once in one process are unsupported.
 LOCUS_BINS_TABLE = "quadrat_locus_bins"
 
 
@@ -85,7 +73,7 @@ _PILEUP_EXTRA = ("giql", "polars_bio")
 
 
 #: Held for the duration of one pileup, or of one read of an
-#: alignment's regions by `quadrat.dynamic`. Not a queue for pileups: a second
+#: alignment's regions by `quadrat.managed.EngineRegions`. Not a queue for pileups: a second
 #: pileup in the same process is a bug in the caller rather than work to
 #: be scheduled, and blocking would turn a contract violation into a
 #: hang. A read is ordinary work beside a pileup or another read, so a
@@ -189,7 +177,7 @@ def item_list(value):
     are interleaved into one locus order. Nothing is checked here; each
     caller refuses an item in the words its own contract names. A track
     argument answers a single item the other way, for the reason
-    `quadrat.cache.track_list` gives.
+    `quadrat.sources.track_list` gives.
     """
 
     return list(value) if isinstance(value, (list, tuple)) else [value]
@@ -333,7 +321,7 @@ def exclusive_pileup(blocking=False):
 
     :param blocking: Wait for the slot rather than refuse, as
         `threading.Lock.acquire` takes it. A read of alignments' regions
-        by `quadrat.dynamic` waits, for as long as the holder keeps the
+        by `quadrat.managed.EngineRegions` waits, for as long as the holder keeps the
         slot: a read of windows' regions holds it for its queries, the
         scan of every alignment a reader reads for its reach, and a
         pileup of a whole alignment for the pileup. The slot is not
@@ -388,8 +376,8 @@ def import_on_first_use(name):
     except ImportError as error:
         if name in _PILEUP_EXTRA:
             raise ImportError(
-                "{} is needed to build tracks from alignments and to "
-                "join windows against tracks or exclusion lists, and is "
+                "{} is needed to read alignments and to join windows "
+                "against exclusion lists, and is "
                 "not installed. It belongs to quadrat's `pileup` extra: "
                 "install it with `uv sync --all-extras` in a checkout, "
                 'or `pip install "quadrat[pileup]"` once the extra\'s '
@@ -423,9 +411,8 @@ def engine():
     before it consults ``disable``, and the default lock holds a
     `multiprocessing.RLock` whose construction binds this process's
     start method. A caller who had not yet chosen ``fork`` could then
-    no longer choose it, and the residency `quadrat.cache` derives
-    from that choice would be settled by this import rather than by
-    the program. Installing a `threading.RLock` first means
+    no longer choose it: the choice would be settled by this import
+    rather than by the program. Installing a `threading.RLock` first means
     ``tqdm.get_lock`` never reaches the default, so importing the
     engine costs the caller nothing it did not ask for.
 

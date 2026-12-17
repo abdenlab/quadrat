@@ -48,11 +48,11 @@ Nothing the ``pileup`` extra installs is imported at package import
 time, so a caller who only reads tracks by coordinate pays for none of
 it. The extra is the engine, which reads alignments through polars-bio
 and transpiles interval joins with giql, and it is loaded on first use.
-Anything that joins intervals through it needs it, e.g., building
-tracks from alignments, grouping a table of counts by window, or
-joining windows against exclusion lists; reading a track or a
-reference by coordinate does not. `quadrat.cache.group_track` states
-when reading tracks needs it.
+Anything that reads alignments or joins intervals through it needs it,
+e.g., building tracks from alignments, reading alignments by region,
+or joining windows against exclusion lists; reading a track, a bigWig
+or a reference does not, by coordinate or grouped by window.
+`quadrat.cache.group_track` states when reading channels needs it.
 
 Three kinds of signal are declined rather than unbuilt. Splice
 junctions and contact maps are not tracks: a junction is a ``(donor,

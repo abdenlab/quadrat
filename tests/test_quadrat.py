@@ -45,19 +45,19 @@ PILEUP_MODULES = EXTRA_MODULES + DEFERRED_MODULES
 # A public call that reaches each deferred module's first import, for a
 # child interpreter in which that module will not import. Several calls
 # rather than one, because no single entry point reaches them all:
-# grouping needs polars, polars-bio and giql, a sequence read is the
-# one that opens a reference, and opening a bigWig that holds data is
+# an exclusion join needs polars-bio and giql, a sequence read is the
+# one that opens a reference, and reading a bigWig that holds data is
 # the one that needs figwig. ``BIGWIG`` is such a file, which the test
 # writes and names in the child.
 REACHES = {
     "polars": "tables.track_contigs(42)",
     "polars_bio": (
-        "cache.group_track(polars.DataFrame("
-        "{'chrom': ['chr1'], 'sig_start': [0], 'sig_end': [8]}), "
-        "[polars.DataFrame({'chrom': ['chr1'], 'pos': [1], 'value': [1.0]})])"
+        "loci.exclusion_mask(polars.DataFrame("
+        "{'chrom': ['chr1'], 'outer_start': [0], 'outer_end': [8]}), "
+        "[polars.DataFrame({'chrom': ['chr1'], 'start': [2], 'end': [4]})])"
     ),
     "pyfaidx": "stores.SequenceStore('absent.fa').window('chr1', 0, 4)",
-    "figwig": "stores.open_track(BIGWIG)",
+    "figwig": "sources.BigWigSource(BIGWIG).read(['chr1'], [0], [10])",
 }
 REACHES["giql"] = REACHES["polars_bio"]
 
@@ -325,7 +325,7 @@ class TestDistribution:
             "import sys\n"
             "BIGWIG = {!r}\n"
             "sys.modules[{!r}] = None\n"
-            "from quadrat import cache, stores, tables\n"
+            "from quadrat import loci, sources, stores, tables\n"
             "polars = None if {!r} == 'polars' else __import__('polars')\n"
             "try:\n"
             "    {}\n"
@@ -403,7 +403,8 @@ class TestDistribution:
             "windows = polars.DataFrame({{'chrom': ['chr1'], 'sig_start': [0],"
             " 'sig_end': [20]}})\n"
             "cache.group_track(windows, [{track!r}])\n"
-            "cache.window_group_sums(windows, [{track!r}], [1])\n"
+            "from quadrat.sources import as_source\n"
+            "as_source({track!r}).totals(['chr1'], [0], [20])\n"
             "print('figwig' in sys.modules and sys.modules['figwig'] is not None)\n"
         ).format(track=track)
 

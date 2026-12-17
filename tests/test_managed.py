@@ -1,11 +1,15 @@
-"""Tests for tracks the training loader piles up itself.
+"""Tests for alignments as a signal source.
 
 `Alignments` is pinned on what it accepts and refuses, subclassing
-included. `alignments_key` is pinned on each input that moves it,
-`managed_tracks` on piling an entry up once, reusing it, and answering
-what a direct `quadrat.pileup_alignments` call writes, and
-`resolve_alignments` and `managed_track_dir_factory` on the
-specifications and the directory they answer. The loader's own use of
+included, and on being a value. `alignments_key` is pinned on each
+input that moves it, and `managed_tracks` on piling an entry up once,
+reusing it, and answering what a direct `quadrat.pileup_alignments`
+call writes. `Alignments.prepare` is pinned on where it piles the
+alignments up whole and the source it answers over the tracks.
+`EngineRegions` is pinned on what it refuses, the longest spans it
+keeps and the batches it yields, and `AlignmentRegions` on answering,
+byte for byte, what the tracks of the same alignments answer, through
+the default reader and through a caller's own. The loader's own use of
 them is pinned in ``tests/test_loader.py``.
 
 Ordered foundational to derived, so ``pytest -x`` stops at the most
@@ -14,19 +18,22 @@ fundamental failure.
 
 import dataclasses
 import fcntl
+import gc
 import multiprocessing
 import os
 import pathlib
+import pickle
 import shutil
 import time
 
+import numpy
 import polars
 import pytest
 from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 
-from quadrat import Aggregate, managed, pileup_alignments, tables
-from tests import TWO_CONTIGS, aggregates
+from quadrat import Aggregate, cache, managed, pileup_alignments, sources, tables
+from tests import TWO_CONTIGS, aggregates, builders
 
 #: Path names a property draws: short, and safe in every spelling.
 _path_names = st.text(
@@ -40,9 +47,50 @@ _spelled_paths = st.one_of(
     _path_names.map(pathlib.Path),
 )
 
-#: Group layouts as `quadrat.groups.normalize_signal_groups` answers
-#: them: a few groups of a few channels each.
-_group_layouts = st.lists(st.integers(min_value=1, max_value=4), max_size=5)
+#: Records placed by hand over `TWO_CONTIGS`, as `corpus_factory` takes
+#: ``reads``: both strands, records sharing a 5' end, one longer than
+#: the rest, some across a bound of `SEVERAL_CONTIGS`' windows, and
+#: none reaching ``chr1`` from 600 to 800.
+PLACED_READS = (
+    ("a", "chr1", 10, "20M", 0),
+    ("b", "chr1", 15, "20M", 0),
+    ("c", "chr1", 15, "20M", 0),
+    ("d", "chr1", 30, "20M", 16),
+    ("e", "chr1", 100, "20M", 0),
+    ("f", "chr1", 100, "20M", 16),
+    ("g", "chr1", 180, "60M", 0),
+    ("h", "chr1", 225, "20M", 16),
+    ("i", "chr1", 230, "20M", 0),
+    ("j", "chr1", 400, "20M", 16),
+    ("k", "chr1", 900, "20M", 0),
+    ("l", "chr1", 950, "20M", 16),
+    ("m", "chr2", 5, "20M", 0),
+    ("n", "chr2", 240, "20M", 16),
+    ("o", "chr2", 250, "20M", 0),
+    ("p", "chr2", 470, "20M", 16),
+)
+
+#: Windows on one contig, overlapping.
+ONE_CONTIG = (("chr1", 0, 240), ("chr1", 180, 420))
+
+#: Windows on both contigs, in no order, one of them, the third,
+#: holding no record of `PLACED_READS`.
+SEVERAL_CONTIGS = (
+    ("chr2", 260, 500),
+    ("chr1", 0, 240),
+    ("chr1", 600, 800),
+    ("chr2", 0, 240),
+    ("chr1", 180, 420),
+    ("chr1", 760, 1000),
+)
+
+#: The aggregates a read by region is compared with a whole pileup
+#: under: 5' ends pooled, 5' ends per strand, and scaled coverage.
+REGION_AGGREGATES = {
+    "unstranded": Aggregate(unstranded=True),
+    "stranded": Aggregate(),
+    "span": Aggregate(position="span", scale_factor=1 / 3),
+}
 
 #: How long a child is given to reach the lock before the test releases
 #: it, in seconds. Generous, because a spawned child imports the whole
@@ -87,6 +135,100 @@ def pile_up_in_child(bam, fasta, track_dir, queue):
 
     paths = managed.managed_tracks(managed.Alignments(bam), fasta, track_dir)
     queue.put((paths, os.stat(entry_of(paths)).st_ino))
+
+
+@pytest.fixture(scope="module")
+def placed(corpus_factory):
+    """`PLACED_READS` in one indexed alignment, then one whose header names ``chr1`` alone.
+
+    Over `TWO_CONTIGS`, with an indexed reference.
+    """
+
+    pytest.importorskip("polars_bio")
+    corpus = corpus_factory(
+        "managed-placed", TWO_CONTIGS, n_bams=1, index_fasta=True, reads=PLACED_READS
+    )
+    header = builders.alignment_header({"chr1": 1000})
+    corpus.bams.append(
+        builders.write_bam(
+            corpus.path("only-chr1.bam"),
+            [
+                builders.aligned_read(header, "q", "chr1", 12),
+                builders.aligned_read(header, "r", "chr1", 235, flag=16),
+            ],
+            header,
+        )
+    )
+    return corpus
+
+
+@pytest.fixture(scope="module")
+def placed_tracks(tmp_path_factory):
+    """A managed track directory every whole pileup of `placed` shares."""
+
+    return str(tmp_path_factory.mktemp("managed-placed-tracks"))
+
+
+def columns(windows):
+    """Return ``(chrom, start, end)`` windows as the three columns a source reads."""
+
+    return (
+        [chrom for chrom, _, _ in windows],
+        [start for _, start, _ in windows],
+        [end for _, _, end in windows],
+    )
+
+
+def sorted_sites(parts):
+    """Return a read's sites as their dtypes and ``(index, chan, pos, val)`` rows, sorted.
+
+    Parts may split a window's sites and order them freely, so two
+    reads are compared on this.
+    """
+
+    index, pos, val, chan = (
+        numpy.concatenate([part[column] for part in parts])
+        if parts
+        else numpy.empty(0, dtype=dtype)
+        for column, dtype in enumerate(sources.SITE_DTYPES)
+    )
+    order = numpy.lexsort((pos, chan, index))
+    return (
+        [column.dtype for column in (index, pos, val, chan)],
+        list(
+            zip(
+                index[order].tolist(),
+                chan[order].tolist(),
+                pos[order].tolist(),
+                val[order].tolist(),
+            )
+        ),
+    )
+
+
+class FixedRegions:
+    """A region reader answering rows fixed in advance, whatever it is asked.
+
+    Made as `Alignments` makes its ``reader``, so the class is itself
+    the callable an `Alignments` takes. Module-level so it pickles.
+    """
+
+    def __init__(self, alignments, sequences):
+        self.alignments = alignments
+        self.sequences = sequences
+
+    def rasterize(self, chroms, starts, ends):
+        yield (
+            list(range(len(starts))),
+            [
+                {
+                    "chr1": (
+                        numpy.array([5, 10, 300], dtype=numpy.int64),
+                        numpy.array([2.0, 3.0, 7.0]),
+                    )
+                }
+            ],
+        )
 
 
 class TestAlignments:
@@ -241,6 +383,725 @@ class TestAlignments:
         # Act & assert
         assert hash(first) == hash(second)
         assert second in {first}
+
+    @pytest.mark.parametrize("rasterize", ["pileup", "Whole", None, 1])
+    def test___init___should_raise_value_error_when_rasterize_is_unknown(
+        self, rasterize
+    ):
+        """Test the refusal of a way of piling up that is not one of `RASTERIZATIONS`.
+
+        Given:
+            A misspelled name, a miscased one, ``None`` and a number.
+        When:
+            An `Alignments` is built with each as ``rasterize``.
+        Then:
+            It should raise `ValueError` naming the two choices.
+        """
+
+        # Act & assert
+        with pytest.raises(
+            ValueError, match="rasterize is one of 'whole', 'regions', got"
+        ):
+            managed.Alignments("a.bam", rasterize=rasterize)
+
+    def test___init___should_raise_value_error_when_a_reader_is_given_under_whole(self):
+        """Test the refusal of a region reader where no region is read.
+
+        Given:
+            A callable as ``reader``, under the default ``rasterize``.
+        When:
+            An `Alignments` is built.
+        Then:
+            It should raise `ValueError` saying ``"whole"`` reads no
+            region.
+        """
+
+        # Act & assert
+        with pytest.raises(ValueError, match="rasterize='whole' reads none"):
+            managed.Alignments("a.bam", reader=FixedRegions)
+
+    @pytest.mark.parametrize("reader", [7, "engine", ["reader"]])
+    def test___init___should_raise_type_error_when_reader_is_not_callable(self, reader):
+        """Test the refusal of a reader that cannot be called.
+
+        Given:
+            A number, a `str` and a `list` as ``reader``, under
+            ``"regions"``.
+        When:
+            An `Alignments` is built with each.
+        Then:
+            It should raise `TypeError` saying it must be callable or
+            ``None``.
+        """
+
+        # Act & assert
+        with pytest.raises(TypeError, match="callable or None"):
+            managed.Alignments("a.bam", rasterize="regions", reader=reader)
+
+    @pytest.mark.parametrize("track_dir", ["tracks", pathlib.Path("tracks"), False])
+    def test___init___should_raise_value_error_when_a_track_dir_is_given_under_regions(
+        self, track_dir
+    ):
+        """Test the refusal of a place for tracks where none is kept.
+
+        Given:
+            A directory as a `str` and as a `pathlib.Path`, and
+            ``False`` for a scratch one, under ``"regions"``.
+        When:
+            An `Alignments` is built with each as ``track_dir``.
+        Then:
+            It should raise `ValueError` saying ``"regions"`` keeps no
+            track.
+        """
+
+        # Act & assert
+        with pytest.raises(ValueError, match="rasterize='regions' keeps none"):
+            managed.Alignments("a.bam", rasterize="regions", track_dir=track_dir)
+
+    @pytest.mark.parametrize("track_dir", [True, 7, 0, ["tracks"]])
+    def test___init___should_raise_type_error_when_track_dir_is_not_a_directory(
+        self, track_dir
+    ):
+        """Test the refusal of a managed track directory that is not a path.
+
+        Given:
+            ``True``, two numbers, one of them equal to ``False``, and
+            a `list`.
+        When:
+            An `Alignments` is built with each as ``track_dir``.
+        Then:
+            It should raise `TypeError`.
+        """
+
+        # Act & assert
+        with pytest.raises(
+            TypeError, match="track_dir is a directory, None or False, got"
+        ):
+            managed.Alignments("a.bam", track_dir=track_dir)
+
+    @pytest.mark.parametrize(
+        "track_dir, held",
+        [
+            ("tracks", "tracks"),
+            (b"tracks", "tracks"),
+            (pathlib.Path("tracks"), "tracks"),
+            (None, None),
+            (False, False),
+        ],
+        ids=["str", "bytes", "path", "none", "false"],
+    )
+    def test___init___should_hold_a_track_dir_as_a_str_or_as_given(
+        self, track_dir, held
+    ):
+        """Test what ``track_dir`` is held as, in each spelling it accepts.
+
+        Given:
+            A directory as a `str`, `bytes` and `pathlib.Path`, ``None``
+            and ``False``.
+        When:
+            An `Alignments` is built with each.
+        Then:
+            A path should be held as a `str`, and ``None`` and
+            ``False`` as themselves.
+        """
+
+        # Act
+        built = managed.Alignments("a.bam", track_dir=track_dir)
+
+        # Assert
+        assert built.track_dir == held
+        assert type(built.track_dir) is type(held)
+
+    @pytest.mark.parametrize(
+        "aggregate, expected",
+        [
+            (Aggregate(), 2),
+            (Aggregate(unstranded=True), 1),
+            (Aggregate(position="span"), 2),
+            (Aggregate(position="midpoint"), 1),
+        ],
+        ids=["default", "unstranded", "span", "midpoint"],
+    )
+    @pytest.mark.parametrize("rasterize", managed.RASTERIZATIONS)
+    def test_n_channels_should_count_one_channel_unstranded_and_two_stranded(
+        self, aggregate, expected, rasterize
+    ):
+        """Test how many channels an `Alignments` makes, however it piles up.
+
+        Given:
+            A stranded and an unstranded aggregate, by choice and by
+            the position rule's default, under each ``rasterize``.
+        When:
+            The channels of an `Alignments` over several paths are
+            counted.
+        Then:
+            It should count two where the aggregate is stranded and
+            one where it is not, whatever the paths.
+        """
+
+        # Arrange
+        built = managed.Alignments(["a.bam", "b.bam"], aggregate, rasterize=rasterize)
+
+        # Act & assert
+        assert built.n_channels == expected
+
+    def test___eq___should_tell_apart_each_way_of_piling_up(self):
+        """Test that the fields saying how to pile up are compared and hashed.
+
+        Given:
+            One path under the defaults; under ``"regions"``; under
+            ``"regions"`` with a reader; under a named track directory,
+            twice in two spellings; and under a scratch one.
+        When:
+            They are compared and hashed.
+        Then:
+            The two spellings of one directory should be equal and
+            hash alike, and every other pair should differ.
+        """
+
+        # Arrange
+        spelled = managed.Alignments("a.bam", track_dir=pathlib.Path("tracks"))
+        distinct = [
+            managed.Alignments("a.bam"),
+            managed.Alignments("a.bam", rasterize="regions"),
+            managed.Alignments("a.bam", rasterize="regions", reader=FixedRegions),
+            managed.Alignments("a.bam", track_dir="tracks"),
+            managed.Alignments("a.bam", track_dir=False),
+        ]
+
+        # Act & assert
+        assert spelled == distinct[3]
+        assert hash(spelled) == hash(distinct[3])
+        assert len(set(distinct)) == len(distinct)
+        for index, one in enumerate(distinct):
+            for other in distinct[index + 1 :]:
+                assert one != other
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {},
+            {"track_dir": "tracks"},
+            {"track_dir": False},
+            {"rasterize": "regions"},
+            {"rasterize": "regions", "reader": FixedRegions},
+        ],
+        ids=["default", "track-dir", "scratch", "regions", "reader"],
+    )
+    def test___reduce___should_pickle_to_an_equal_value(self, fields):
+        """Test that an `Alignments` crosses a pickle as the value it is.
+
+        Given:
+            An `Alignments` over two paths and an unstranded aggregate,
+            under each way of piling up.
+        When:
+            It is pickled and unpickled.
+        Then:
+            The copy should equal it, hash alike, and still be frozen.
+        """
+
+        # Arrange
+        built = managed.Alignments(
+            ["a.bam", "b.bam"], Aggregate(unstranded=True), **fields
+        )
+
+        # Act
+        copy = pickle.loads(pickle.dumps(built))
+
+        # Assert
+        assert copy == built
+        assert hash(copy) == hash(built)
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            copy.rasterize = "whole"
+
+    def test_prepare_should_answer_a_track_source_over_the_entry_when_unstranded(
+        self, corpus, tmp_path
+    ):
+        """Test what a whole pileup of one channel is read through, and where it is kept.
+
+        Given:
+            An unstranded `Alignments` whose ``track_dir`` names a
+            directory, as a `pathlib.Path`.
+        When:
+            It is prepared.
+        Then:
+            It should answer a `TrackSource` of one channel over the
+            track `managed_tracks` answers for it, in the entry of its
+            key under the named directory.
+        """
+
+        # Arrange
+        track_dir = tmp_path / "tracks"
+        spec = managed.Alignments(
+            corpus.bams, Aggregate(unstranded=True), track_dir=track_dir
+        )
+        key = managed.alignments_key(spec, corpus.fasta)
+
+        # Act
+        prepared = spec.prepare(corpus.fasta)
+
+        # Assert
+        assert type(prepared) is sources.TrackSource
+        assert prepared.n_channels == spec.n_channels == 1
+        assert os.path.dirname(prepared.path) == str(track_dir / key)
+        assert [prepared.path] == managed.managed_tracks(
+            spec, corpus.fasta, str(track_dir)
+        )
+
+    def test_prepare_should_answer_a_stack_of_two_track_sources_when_stranded(
+        self, corpus, tmp_path
+    ):
+        """Test what a whole pileup of a stranded pair is read through.
+
+        Given:
+            A stranded `Alignments` whose ``track_dir`` names a
+            directory.
+        When:
+            It is prepared.
+        Then:
+            It should answer a `SourceStack` of two `TrackSource`s
+            over the tracks `managed_tracks` answers for it, the ``+``
+            one first, in the entry of its key under that directory.
+        """
+
+        # Arrange
+        track_dir = str(tmp_path / "tracks")
+        spec = managed.Alignments(corpus.bams, track_dir=track_dir)
+        key = managed.alignments_key(spec, corpus.fasta)
+
+        # Act
+        prepared = spec.prepare(corpus.fasta)
+
+        # Assert
+        assert type(prepared) is sources.SourceStack
+        assert prepared.n_channels == spec.n_channels == 2
+        assert [type(source) for source in prepared.sources] == [
+            sources.TrackSource,
+            sources.TrackSource,
+        ]
+        paths = [source.path for source in prepared.sources]
+        assert {os.path.dirname(path) for path in paths} == {
+            os.path.join(track_dir, key)
+        }
+        assert paths == managed.managed_tracks(spec, corpus.fasta, track_dir)
+
+    @pytest.mark.parametrize("unstranded", [False, True], ids=["stranded", "unstranded"])
+    def test_prepare_should_answer_a_source_reading_what_a_direct_pileup_holds(
+        self, corpus, tmp_path, unstranded
+    ):
+        """Test that the source prepared reads the tracks of the alignments' pileup.
+
+        Given:
+            Both alignments piled up by `quadrat.pileup_alignments`,
+            stranded and unstranded, and windows over both contigs.
+        When:
+            An `Alignments` over them is prepared and the windows are
+            read through what it answers.
+        Then:
+            The sites and, bit for bit, the totals should be those a
+            `SourceStack` of `TrackSource`s over the pileup's tracks
+            reads, and each window should be the one a `TrackStore`
+            over those tracks reads.
+        """
+
+        # Arrange
+        aggregate = Aggregate(unstranded=unstranded)
+        direct = pileup_alignments(
+            corpus.bams, corpus.fasta, str(tmp_path / "direct"), aggregate=aggregate
+        )
+        expected = sources.SourceStack(
+            [sources.TrackSource(path) for path in direct]
+        ).read(*columns(SEVERAL_CONTIGS))
+        expected_store = sources.TrackStore(direct)
+        spec = managed.Alignments(
+            corpus.bams, aggregate, track_dir=str(tmp_path / "tracks")
+        )
+
+        # Act
+        prepared = spec.prepare(corpus.fasta)
+        actual = prepared.read(*columns(SEVERAL_CONTIGS))
+
+        # Assert
+        assert sorted_sites(actual[0]) == sorted_sites(expected[0])
+        assert len(sorted_sites(actual[0])[1]) > 0
+        assert actual[1].dtype == numpy.float64
+        assert actual[1].tobytes() == expected[1].tobytes()
+        actual_store = sources.TrackStore([prepared])
+        for window in SEVERAL_CONTIGS:
+            assert (
+                actual_store.window(*window).numpy().tobytes()
+                == expected_store.window(*window).numpy().tobytes()
+            )
+
+    def test_prepare_should_pile_up_under_the_default_cache_when_track_dir_is_none(
+        self, corpus
+    ):
+        """Test where the tracks go when the caller names no directory.
+
+        Given:
+            An `Alignments` with no ``track_dir``, the cache root being
+            this test's own.
+        When:
+            It is prepared.
+        Then:
+            Its track should sit in the entry of its key under
+            ``quadrat.cache.default_cache_dir("tracks")``.
+        """
+
+        # Arrange
+        spec = managed.Alignments(corpus.bams[0], Aggregate(unstranded=True))
+        key = managed.alignments_key(spec, corpus.fasta)
+
+        # Act
+        prepared = spec.prepare(corpus.fasta)
+
+        # Assert
+        assert os.path.dirname(prepared.path) == os.path.join(
+            cache.default_cache_dir("tracks"), key
+        )
+        assert os.path.isdir(prepared.path)
+
+    def test_prepare_should_pile_up_under_a_scratch_directory_when_track_dir_is_false(
+        self, corpus, tmp_path, monkeypatch
+    ):
+        """Test that scratch tracks are made under the scratch root, at the pileup, and kept.
+
+        Given:
+            An `Alignments` whose ``track_dir`` is ``False``, with a
+            scratch root named in the environment.
+        When:
+            It is built, and then prepared.
+        Then:
+            Building it should make nothing; preparing it should put
+            its track in the entry of its key inside one directory
+            under the scratch root, which is still there afterwards,
+            and nothing under the default cache.
+        """
+
+        # Arrange
+        root = tmp_path / "scratch"
+        root.mkdir()
+        monkeypatch.setenv("QUADRAT_SCRATCH_DIR", str(root))
+        spec = managed.Alignments(
+            corpus.bams[0], Aggregate(unstranded=True), track_dir=False
+        )
+        key = managed.alignments_key(spec, corpus.fasta)
+        before = list(root.iterdir())
+
+        # Act
+        prepared = spec.prepare(corpus.fasta)
+
+        # Assert
+        assert before == []
+        (scratch,) = root.iterdir()
+        assert os.path.dirname(prepared.path) == str(scratch / key)
+        tables.require_complete(prepared.path)
+        assert not os.path.exists(cache.default_cache_dir("tracks"))
+
+    def test_prepare_should_key_scratch_tracks_by_what_was_piled_up(
+        self, corpus, tmp_path, monkeypatch
+    ):
+        """Test what a cache of tracks piled up into scratch is keyed by.
+
+        Given:
+            A stranded `Alignments` with ``track_dir=False``, prepared
+            twice under a scratch root named in the environment.
+        When:
+            The key of each source answered is asked.
+        Then:
+            The two should be equal although their tracks are in two
+            directories, and hold `alignments_key` and a channel each,
+            so a later run finds what an earlier one kept; and both
+            directories should still be there, each source being read
+            for as long as the process lasts.
+        """
+
+        # Arrange
+        root = tmp_path / "scratch"
+        root.mkdir()
+        monkeypatch.setenv("QUADRAT_SCRATCH_DIR", str(root))
+        alignments = managed.Alignments(corpus.bams[0], track_dir=False)
+        key = managed.alignments_key(alignments, corpus.fasta)
+
+        # Act
+        first = alignments.prepare(corpus.fasta)
+        second = alignments.prepare(corpus.fasta)
+        del first
+        gc.collect()
+
+        # Assert
+        assert [source.key() for source in second.sources] == [key + ":0", key + ":1"]
+        assert alignments.prepare(corpus.fasta).key() == second.key()
+        assert len(list(root.iterdir())) == 3
+
+    def test_prepare_should_remove_its_scratch_directory_when_the_pileup_fails(
+        self, corpus, tmp_path, monkeypatch
+    ):
+        """Test that a scratch directory does not outlive a pileup that fails into it.
+
+        Given:
+            An `Alignments` whose ``track_dir`` is ``False``, a scratch
+            root named in the environment, and a reference holding
+            none of the alignment's contigs, which
+            `quadrat.pileup_alignments` refuses.
+        When:
+            It is prepared.
+        Then:
+            The refusal should be raised, and the scratch root should
+            be empty afterwards.
+        """
+
+        # Arrange
+        root = tmp_path / "scratch"
+        root.mkdir()
+        monkeypatch.setenv("QUADRAT_SCRATCH_DIR", str(root))
+        reference = str(tmp_path / "other.fa")
+        with open(reference, "w") as handle:
+            handle.write(">chrZ\nACGTACGTACGT\n")
+        spec = managed.Alignments(corpus.bams[0], track_dir=False)
+
+        # Act & assert
+        with pytest.raises(ValueError, match="none of the 2 contigs"):
+            spec.prepare(reference)
+        assert list(root.iterdir()) == []
+
+    def test_prepare_should_find_an_entry_without_piling_up_again(
+        self, corpus, tmp_path, mocker
+    ):
+        """Test that preparing equal alignments twice piles them up once.
+
+        Given:
+            An `Alignments` prepared once into a named directory, with
+            `quadrat.pileup_alignments` spied on.
+        When:
+            An equal `Alignments` built anew is prepared.
+        Then:
+            It should answer the same tracks in the same entry
+            directory, which a second pileup would have replaced, and
+            the pileup should have run once.
+        """
+
+        # Arrange
+        track_dir = str(tmp_path / "tracks")
+        spy = mocker.spy(managed, "pileup_alignments")
+        first = managed.Alignments(corpus.bams, track_dir=track_dir).prepare(
+            corpus.fasta
+        )
+        first_paths = [source.path for source in first.sources]
+        inode = os.stat(entry_of(first_paths)).st_ino
+
+        # Act
+        second = managed.Alignments(corpus.bams, track_dir=track_dir).prepare(
+            corpus.fasta
+        )
+
+        # Assert
+        second_paths = [source.path for source in second.sources]
+        assert second_paths == first_paths
+        assert os.stat(entry_of(second_paths)).st_ino == inode
+        assert spy.call_count == 1
+
+    @pytest.mark.parametrize(
+        "given, passed",
+        [({}, False), ({"verbose": True}, True)],
+        ids=["default", "verbose"],
+    )
+    def test_prepare_should_pass_verbose_to_the_pileup(
+        self, corpus, tmp_path, mocker, given, passed
+    ):
+        """Test that ``verbose`` reaches the pileup, and is off unless asked for.
+
+        Given:
+            An `Alignments` with nothing piled up for it, and
+            `quadrat.pileup_alignments` spied on.
+        When:
+            It is prepared with no ``verbose`` and with
+            ``verbose=True``.
+        Then:
+            The pileup should be called once, with ``verbose`` as
+            `False` and as `True`.
+        """
+
+        # Arrange
+        spy = mocker.spy(managed, "pileup_alignments")
+        spec = managed.Alignments(
+            corpus.bams[0], Aggregate(unstranded=True), track_dir=str(tmp_path / "t")
+        )
+
+        # Act
+        spec.prepare(corpus.fasta, **given)
+
+        # Assert
+        assert spy.call_count == 1
+        assert spy.call_args.kwargs["verbose"] is passed
+
+    @pytest.mark.parametrize("unstranded", [False, True], ids=["stranded", "unstranded"])
+    def test_prepare_should_answer_alignment_regions_and_write_nothing_when_by_region(
+        self, corpus, unstranded, mocker
+    ):
+        """Test what an `Alignments` piling up by region is read through.
+
+        Given:
+            An `Alignments` under ``"regions"`` with no reader,
+            stranded and unstranded, and `quadrat.pileup_alignments`
+            spied on.
+        When:
+            It is prepared.
+        Then:
+            It should answer an `AlignmentRegions` over the
+            `Alignments`, read through an `EngineRegions`, with as
+            many channels, keyed by `alignments_key`, naming no
+            contigs; and nothing should be piled up or written under
+            the default cache.
+        """
+
+        # Arrange
+        spy = mocker.spy(managed, "pileup_alignments")
+        spec = managed.Alignments(
+            corpus.bams, Aggregate(unstranded=unstranded), rasterize="regions"
+        )
+
+        # Act
+        prepared = spec.prepare(corpus.fasta)
+
+        # Assert
+        assert type(prepared) is managed.AlignmentRegions
+        assert prepared.alignments is spec
+        assert type(prepared.reader) is managed.EngineRegions
+        assert prepared.n_channels == spec.n_channels == (1 if unstranded else 2)
+        assert prepared.key() == managed.alignments_key(spec, corpus.fasta)
+        assert prepared.contigs() is None
+        assert spy.call_count == 0
+        assert not os.path.exists(cache.default_cache_dir("tracks"))
+
+    def test_prepare_should_read_through_the_reader_its_callable_answers(self):
+        """Test that a caller's reader stands in for the engine's.
+
+        Given:
+            An `Alignments` under ``"regions"`` over a path naming no
+            file, whose ``reader`` answers an object yielding one
+            batch of fixed rows: 2 at base 5, 3 at base 10 and 7 at
+            base 300 of ``chr1``.
+        When:
+            It is prepared, and three windows are read through what it
+            answers, the last on another contig.
+        Then:
+            The source's reader should be the object the callable
+            made from the `Alignments` and the reference, and the
+            read should answer the fixed rows inside each window, as
+            sites and as totals.
+        """
+
+        # Arrange
+        spec = managed.Alignments(
+            "absent.bam",
+            Aggregate(unstranded=True),
+            rasterize="regions",
+            reader=FixedRegions,
+        )
+        windows = (("chr1", 0, 20), ("chr1", 290, 310), ("chr2", 0, 20))
+
+        # Act
+        prepared = spec.prepare("ref.fa")
+        parts, totals = prepared.read(*columns(windows))
+
+        # Assert
+        assert type(prepared) is managed.AlignmentRegions
+        assert type(prepared.reader) is FixedRegions
+        assert prepared.reader.alignments is spec
+        assert prepared.reader.sequences == "ref.fa"
+        assert sorted_sites(parts) == (
+            [numpy.dtype(dtype) for dtype in sources.SITE_DTYPES],
+            [(0, 0, 5, 2.0), (0, 0, 10, 3.0), (1, 0, 10, 7.0)],
+        )
+        assert totals.tolist() == [[5.0], [7.0], [0.0]]
+        assert prepared.totals(*columns(windows)).tobytes() == totals.tobytes()
+
+    def test_prepare_should_raise_type_error_when_the_reader_answers_no_rasterize(
+        self, tmp_path
+    ):
+        """Test a reader factory that answers something that reads no region.
+
+        Given:
+            An `Alignments` read by region whose ``reader`` answers
+            ``None``.
+        When:
+            It is prepared.
+        Then:
+            It should raise `TypeError` naming ``rasterize``, and not leave
+            the first read to fail on a missing attribute.
+        """
+
+        # Arrange
+        built = managed.Alignments("a.bam", rasterize="regions", reader=no_reader)
+
+        # Act & assert
+        with pytest.raises(TypeError, match="an object with a rasterize"):
+            built.prepare(str(tmp_path / "ref.fa"))
+
+    @pytest.mark.parametrize("rasterize", managed.RASTERIZATIONS)
+    def test_read_should_raise_type_error(self, rasterize):
+        """Test that an `Alignments` is not itself read.
+
+        Given:
+            An `Alignments` under each ``rasterize``.
+        When:
+            A window is read from it.
+        Then:
+            It should raise `TypeError` pointing at ``prepare``.
+        """
+
+        # Arrange
+        built = managed.Alignments("a.bam", rasterize=rasterize)
+
+        # Act & assert
+        with pytest.raises(TypeError, match="read through the source its prepare"):
+            built.read(["chr1"], [0], [10])
+
+    @pytest.mark.parametrize("rasterize", managed.RASTERIZATIONS)
+    def test_key_should_raise_type_error(self, rasterize):
+        """Test that an `Alignments` is not itself keyed.
+
+        Given:
+            An `Alignments` under each ``rasterize``.
+        When:
+            Its key is asked.
+        Then:
+            It should raise `TypeError` pointing at ``prepare``, and
+            not at defining a key on a class that cannot be subclassed.
+        """
+
+        # Arrange
+        built = managed.Alignments("a.bam", rasterize=rasterize)
+
+        # Act & assert
+        with pytest.raises(TypeError, match="was keyed itself"):
+            built.key()
+
+    @pytest.mark.parametrize("rasterize", managed.RASTERIZATIONS)
+    def test_release_should_do_nothing_to_the_frozen_value(self, rasterize):
+        """Test that releasing an `Alignments`, which opens nothing, leaves it be.
+
+        Given:
+            An `Alignments` under each ``rasterize``, and an equal one
+            built apart.
+        When:
+            It is released.
+        Then:
+            It should not raise, though the value is frozen, and it
+            should still equal the other.
+        """
+
+        # Arrange
+        built = managed.Alignments("a.bam", rasterize=rasterize)
+        same = managed.Alignments("a.bam", rasterize=rasterize)
+
+        # Act
+        built.release()
+
+        # Assert
+        assert built == same
+        assert hash(built) == hash(same)
 
     def test___init_subclass___should_refuse_a_subclass(self):
         """Test that a subclass cannot bypass the validation readers trust.
@@ -542,6 +1403,42 @@ def test_alignments_key_should_change_with_any_field_of_the_aggregate(
     assert keys[0] != keys[1]
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"track_dir": "elsewhere"},
+        {"track_dir": False},
+        {"rasterize": "regions"},
+        {"rasterize": "regions", "reader": FixedRegions},
+    ],
+    ids=["track-dir", "scratch", "regions", "reader"],
+)
+def test_alignments_key_should_not_change_with_how_the_alignments_are_piled_up(
+    corpus, fields
+):
+    """Test that the key holds what decides the counts, and not how they are reached.
+
+    Given:
+        One alignment under the defaults, and the same under another
+        track directory, a scratch one, ``"regions"``, and
+        ``"regions"`` with a reader.
+    When:
+        Each is keyed.
+    Then:
+        Every key should equal the default's.
+    """
+
+    # Arrange
+    plain = managed.Alignments(corpus.bams[0])
+    other = managed.Alignments(corpus.bams[0], **fields)
+
+    # Act
+    keys = [managed.alignments_key(spec, corpus.fasta) for spec in (plain, other)]
+
+    # Assert
+    assert keys[0] == keys[1]
+
+
 def test_alignments_key_should_raise_file_not_found_error_for_a_missing_alignment(
     corpus, tmp_path
 ):
@@ -816,283 +1713,518 @@ def test_managed_tracks_should_pile_an_entry_up_once_under_concurrent_callers(
     assert first_inode == second_inode
 
 
-def test_resolve_alignments_should_answer_specifications_without_one_unchanged():
-    """Test that specifications with no `Alignments` are not looked at.
+class TestEngineRegions:
+    """Tests for `EngineRegions`."""
 
-    Given:
-        Tracks and group sizes holding no `Alignments`, and ``None``
-        with no group sizes, as two specifications.
-    When:
-        They are resolved with a directory callable that must not be
-        called.
-    Then:
-        Each should be answered as given, in order.
-    """
+    def test___init___should_raise_for_midpoints_with_no_template_ceiling(self, placed):
+        """Test that midpoints read by region need a template-length ceiling.
 
-    # Arrange
-    def track_dir_factory():
-        raise AssertionError("no directory is needed")
+        Given:
+            An aggregate counting midpoints with no
+            ``max_template_length``, and the same with one.
+        When:
+            An `EngineRegions` is built over each.
+        Then:
+            The first should raise `ValueError` naming
+            ``max_template_length``; the second should be built.
+        """
 
-    # Act
-    resolved = managed.resolve_alignments(
-        [(["a", "b", "c"], [1, 2]), (None, None)], "ref.fa", track_dir_factory
-    )
-
-    # Assert
-    assert resolved == [(["a", "b", "c"], [1, 2]), (None, None)]
-
-
-@settings(max_examples=100)
-@given(
-    specifications=st.lists(
-        st.one_of(
-            st.none(),
-            _group_layouts.flatmap(
-                lambda sizes: st.tuples(
-                    st.lists(
-                        st.text(min_size=1, max_size=4),
-                        min_size=sum(sizes),
-                        max_size=sum(sizes),
-                    ),
-                    st.just(sizes),
-                )
-            ),
-        ),
-        max_size=3,
-    )
-)
-def test_resolve_alignments_should_answer_any_specification_without_one_unchanged(
-    specifications,
-):
-    """Test the identity on every specification that holds no `Alignments`.
-
-    Given:
-        Up to three specifications, each ``None`` or any group layout
-        filled with plain track names, and a directory callable that
-        must not be called.
-    When:
-        They are resolved.
-    Then:
-        Each should be answered as given, in order.
-    """
-
-    # Arrange
-    def track_dir_factory():
-        raise AssertionError("no directory is needed")
-
-    given = [
-        (None, None) if spec is None else (list(spec[0]), list(spec[1]))
-        for spec in specifications
-    ]
-
-    # Act
-    resolved = managed.resolve_alignments(given, "ref.fa", track_dir_factory)
-
-    # Assert
-    assert resolved == given
-
-
-def test_resolve_alignments_should_expand_each_alignments_into_its_group(
-    corpus, tmp_path
-):
-    """Test where the tracks of an `Alignments` land and how its group grows.
-
-    Given:
-        A track; a stranded `Alignments` as a group of its own; and a
-        group of a track and an unstranded `Alignments`; and a second
-        specification of the unstranded one alone.
-    When:
-        The two are resolved.
-    Then:
-        The stranded one should become a group of its two tracks, and
-        the unstranded one its single track inside the group that held
-        it, every other track in place, and the second specification
-        its one track.
-    """
-
-    # Arrange
-    track_dir = str(tmp_path / "tracks")
-    stranded = managed.Alignments(corpus.bams[0])
-    unstranded = managed.Alignments(corpus.bams[1], Aggregate(unstranded=True))
-
-    # Act
-    first, second = managed.resolve_alignments(
-        [(["t0", stranded, "t1", unstranded], [1, 1, 2]), ([unstranded], [1])],
-        corpus.fasta,
-        lambda: track_dir,
-    )
-
-    # Assert
-    plus, minus = managed.managed_tracks(stranded, corpus.fasta, track_dir)
-    (pooled,) = managed.managed_tracks(unstranded, corpus.fasta, track_dir)
-    assert first == (["t0", plus, minus, "t1", pooled], [1, 2, 2])
-    assert second == ([pooled], [1])
-
-
-@pytest.mark.parametrize(
-    "group",
-    [
-        ["t0", managed.Alignments("a.bam")],
-        [managed.Alignments("a.bam"), managed.Alignments("b.bam")],
-    ],
-    ids=["with-a-track", "with-another"],
-)
-def test_resolve_alignments_should_raise_for_a_stranded_alignments_in_a_group(group):
-    """Test the refusal of a stranded pair a mirror would not swap with itself.
-
-    Given:
-        A first specification holding an `Alignments` that would be
-        piled up, and a second whose group holds a stranded
-        `Alignments` beside a track, or beside another stranded
-        `Alignments`, with a directory callable that must not be
-        called.
-    When:
-        The two are resolved.
-    Then:
-        It should raise `ValueError` saying a stranded `Alignments` is a
-        group of its own, before anything is piled up for either.
-    """
-
-    # Arrange
-    def track_dir_factory():
-        raise AssertionError("nothing is piled up for a refused specification")
-
-    # Act & assert
-    with pytest.raises(ValueError, match="a signal group of its own"):
-        managed.resolve_alignments(
-            [([managed.Alignments("s.bam")], [1]), (group, [len(group)])],
-            "ref.fa",
-            track_dir_factory,
+        # Arrange
+        unbounded = managed.Alignments(placed.bams[0], Aggregate(position="midpoint"))
+        bounded = managed.Alignments(
+            placed.bams[0], Aggregate(position="midpoint", max_template_length=400)
         )
 
+        # Act & assert
+        with pytest.raises(
+            ValueError,
+            match="Reading midpoints by region needs Aggregate.max_template_length",
+        ):
+            managed.EngineRegions(unbounded, placed.fasta)
+        assert managed.EngineRegions(bounded, placed.fasta).alignments is bounded
 
-def test_managed_track_dir_factory_should_answer_a_named_directory_and_keep_it(tmp_path):
-    """Test that a directory the caller names is used and outlives the block.
+    def test___init___should_raise_for_a_missing_alignment(self, placed, tmp_path):
+        """Test that an alignment that does not exist is refused when the reader is built.
 
-    Given:
-        A managed track directory named as a `pathlib.Path`.
-    When:
-        The block answers it and exits.
-    Then:
-        It should answer the path as a `str`, and the block should
-        remove nothing.
-    """
+        Given:
+            An `Alignments` of one alignment that exists and one path
+            with nothing at it.
+        When:
+            An `EngineRegions` is built over it.
+        Then:
+            It should raise `FileNotFoundError` naming the missing
+            path.
+        """
 
-    # Arrange
-    named = tmp_path / "tracks"
-    named.mkdir()
+        # Arrange
+        absent = str(tmp_path / "absent.bam")
+        spec = managed.Alignments([placed.bams[0], absent])
 
-    # Act
-    with managed.managed_track_dir_factory(named) as track_dir_factory:
-        answered = track_dir_factory()
+        # Act & assert
+        with pytest.raises(FileNotFoundError, match="No alignment at .*absent.bam"):
+            managed.EngineRegions(spec, placed.fasta)
 
-    # Assert
-    assert answered == str(named)
-    assert named.is_dir()
+    def test___init___should_raise_for_an_alignment_with_no_index(
+        self, placed, tmp_path
+    ):
+        """Test that a read by region needs each alignment's index.
+
+        Given:
+            A copy of an alignment with no index beside it.
+        When:
+            An `EngineRegions` is built over it.
+        Then:
+            It should raise `FileNotFoundError` naming the path and
+            the index it lacks.
+        """
+
+        # Arrange
+        bare = str(tmp_path / "bare.bam")
+        shutil.copyfile(placed.bams[0], bare)
+
+        # Act & assert
+        with pytest.raises(
+            FileNotFoundError, match="needs an index, and .*bare.bam' has none"
+        ):
+            managed.EngineRegions(managed.Alignments(bare), placed.fasta)
+
+    def test___init___should_raise_for_an_alignment_that_is_no_bam(
+        self, placed, tmp_path
+    ):
+        """Test that an indexed file whose header is no BAM's is refused.
+
+        Given:
+            A file of bytes that are no BAM, beside a copy of a real
+            alignment's index.
+        When:
+            An `EngineRegions` is built over it.
+        Then:
+            It should raise `ValueError` naming the path.
+        """
+
+        # Arrange
+        garbage = str(tmp_path / "garbage.bam")
+        with open(garbage, "wb") as handle:
+            handle.write(b"not a bam" * 100)
+        shutil.copyfile(placed.bams[0] + ".bai", garbage + ".bai")
+
+        # Act & assert
+        with pytest.raises(
+            ValueError,
+            match="needs a BAM whose header names its contigs, and the header "
+            "of .*garbage.bam' cannot be read as one",
+        ):
+            managed.EngineRegions(managed.Alignments(garbage), placed.fasta)
+
+    def test_longest_should_span_only_the_records_the_aggregate_counts(
+        self, corpus_factory
+    ):
+        """Test that a record the aggregate does not count does not lengthen a contig's span.
+
+        Given:
+            Short records on one contig, none on the other, and one
+            supplementary record spanning most of the first, which the
+            default aggregate excludes.
+        When:
+            A reader under the default aggregate, and one that counts
+            supplementary records, are asked for their longest spans.
+        Then:
+            The first should answer the short records' span and the
+            second the long one's, each for the one contig holding a
+            record.
+        """
+
+        # Arrange
+        pytest.importorskip("polars_bio")
+        corpus = corpus_factory(
+            "managed-longest",
+            TWO_CONTIGS,
+            n_bams=1,
+            index_fasta=True,
+            reads=(
+                ("a", "chr1", 100, "20M", 0),
+                ("b", "chr1", 300, "20M", 16),
+                ("long", "chr1", 10, "900M", 0x800),
+            ),
+        )
+        plain = managed.EngineRegions(managed.Alignments(corpus.bams), corpus.fasta)
+        every = managed.EngineRegions(
+            managed.Alignments(corpus.bams, Aggregate(exclude_flags=0)), corpus.fasta
+        )
+
+        # Act & assert
+        assert plain.longest() == {"chr1": 20}
+        assert every.longest() == {"chr1": 900}
+
+    def test_longest_should_take_the_longest_span_over_every_alignment(self, placed):
+        """Test that the spans are pooled over an `Alignments`' paths, per contig.
+
+        Given:
+            One alignment whose longest record spans 60 bases of
+            ``chr1`` and 20 of ``chr2``, and one holding 20-base
+            records on ``chr1`` alone, in either order.
+        When:
+            A reader over both is asked for its longest spans.
+        Then:
+            It should answer 60 for ``chr1`` and 20 for ``chr2``.
+        """
+
+        # Arrange
+        readers = [
+            managed.EngineRegions(managed.Alignments(paths), placed.fasta)
+            for paths in (placed.bams, placed.bams[::-1])
+        ]
+
+        # Act & assert
+        for reader in readers:
+            assert reader.longest() == {"chr1": 60, "chr2": 20}
+
+    def test_longest_should_keep_its_answer_and_carry_it_into_a_copy(
+        self, placed, tmp_path
+    ):
+        """Test that the pass over the alignments is made once, and not by a later copy.
+
+        Given:
+            A reader over a copied alignment, asked for its longest
+            spans once, then pickled, and the alignment and its index
+            removed.
+        When:
+            The reader and its unpickled copy are asked again.
+        Then:
+            Both should answer what the first call answered, with no
+            alignment left to read.
+        """
+
+        # Arrange
+        path = str(tmp_path / "copy.bam")
+        shutil.copy(placed.bams[0], path)
+        shutil.copy(placed.bams[0] + ".bai", path + ".bai")
+        reader = managed.EngineRegions(managed.Alignments(path), placed.fasta)
+        first = reader.longest()
+        pickled = pickle.dumps(reader)
+        os.remove(path)
+        os.remove(path + ".bai")
+
+        # Act
+        again = reader.longest()
+        copied = pickle.loads(pickled).longest()
+
+        # Assert
+        assert first == {"chr1": 60, "chr2": 20}
+        assert again == first
+        assert copied == first
+
+    @pytest.mark.parametrize(
+        "aggregate", REGION_AGGREGATES.values(), ids=REGION_AGGREGATES.keys()
+    )
+    def test_rasterize_should_yield_every_window_in_exactly_one_batch(
+        self, placed, aggregate
+    ):
+        """Test the batches of a few windows, and the shape of their rows.
+
+        Given:
+            Six windows over both contigs, in no order, and a reader
+            over two alignments, one of whose headers lacks a contig.
+        When:
+            The windows are piled up.
+        Then:
+            It should yield one batch asking for every window's place
+            once, its rows one mapping per channel from contig to
+            ascending ``int64`` positions and as many ``float64``
+            values.
+        """
+
+        # Arrange
+        spec = managed.Alignments(placed.bams, aggregate)
+        reader = managed.EngineRegions(spec, placed.fasta)
+        chroms, starts, ends = columns(SEVERAL_CONTIGS)
+
+        # Act
+        batches = list(
+            reader.rasterize(
+                numpy.asarray(chroms, dtype=str),
+                numpy.asarray(starts, dtype=numpy.int64),
+                numpy.asarray(ends, dtype=numpy.int64),
+            )
+        )
+
+        # Assert
+        ((asked, rows),) = batches
+        assert sorted(asked) == list(range(len(SEVERAL_CONTIGS)))
+        assert len(rows) == spec.n_channels
+        for held in rows:
+            assert set(held) == {"chr1", "chr2"}
+            for positions, values in held.values():
+                assert positions.dtype == numpy.int64
+                assert values.dtype == numpy.float64
+                assert len(positions) == len(values) > 0
+                assert (numpy.diff(positions) > 0).all()
+
+    def test_rasterize_should_yield_several_batches_when_a_query_cannot_hold_the_regions(
+        self, corpus_factory, mocker
+    ):
+        """Test that more regions than a query holds are split among batches.
+
+        Given:
+            Two alignments, and 320 windows 3 kb apart on one contig,
+            too far apart to merge and more than the 256 regions a
+            query holds over all its alignments, with `pileup_sql`
+            spied on.
+        When:
+            The windows are piled up.
+        Then:
+            It should yield more than one batch, every window's place
+            in exactly one, each from one query holding at most 256
+            regions across its alignments.
+        """
+
+        # Arrange
+        pytest.importorskip("polars_bio")
+        corpus = corpus_factory(
+            "managed-batches",
+            {"chr1": 1_000_000},
+            n_bams=2,
+            index_fasta=True,
+            reads=(("a", "chr1", 5010, "20M", 0), ("b", "chr1", 905_100, "20M", 16)),
+        )
+        windows = [("chr1", 5000 + 3000 * i, 5240 + 3000 * i) for i in range(320)]
+        chroms, starts, ends = columns(windows)
+        reader = managed.EngineRegions(managed.Alignments(corpus.bams), corpus.fasta)
+        spy = mocker.spy(managed, "pileup_sql")
+
+        # Act
+        batches = list(
+            reader.rasterize(
+                numpy.asarray(chroms, dtype=str),
+                numpy.asarray(starts, dtype=numpy.int64),
+                numpy.asarray(ends, dtype=numpy.int64),
+            )
+        )
+
+        # Assert
+        assert len(batches) > 1
+        assert sorted(place for asked, _ in batches for place in asked) == list(
+            range(len(windows))
+        )
+        assert spy.call_count == len(batches)
+        for call in spy.call_args_list:
+            regions = call.kwargs["regions"]
+            assert sum(len(spans) for spans in regions.values()) <= 256
 
 
-def test_managed_track_dir_factory_should_remove_a_scratch_directory_on_exit(
-    tmp_path, monkeypatch
-):
-    """Test that a scratch directory is made under the scratch root and removed.
+class TestAlignmentRegions:
+    """Tests for `AlignmentRegions`."""
 
-    Given:
-        No managed track directory, with a scratch root named in the
-        environment.
-    When:
-        The block answers its directory twice, a file is written into
-        it, and the block exits.
-    Then:
-        Both answers should be one directory under the scratch root,
-        and the root should be empty afterwards.
-    """
+    @pytest.mark.parametrize(
+        "windows", [ONE_CONTIG, SEVERAL_CONTIGS], ids=["one-contig", "several-contigs"]
+    )
+    @pytest.mark.parametrize(
+        "aggregate", REGION_AGGREGATES.values(), ids=REGION_AGGREGATES.keys()
+    )
+    def test_read_should_answer_what_the_whole_pileup_answers_bit_for_bit(
+        self, placed, placed_tracks, aggregate, windows
+    ):
+        """Test that nothing read can tell a pileup by region from a whole one.
 
-    # Arrange
-    root = tmp_path / "scratch"
-    root.mkdir()
-    monkeypatch.setenv("QUADRAT_SCRATCH_DIR", str(root))
+        Given:
+            Two alignments, one of whose headers lacks ``chr2``, under
+            5' ends pooled, 5' ends per strand, and scaled coverage;
+            and windows on one contig, and on both in no order, one of
+            them holding nothing.
+        When:
+            The windows are read through the source an `Alignments`
+            prepares under ``"regions"``.
+        Then:
+            The sites and, bit for bit, the totals should be those the
+            source the same `Alignments` prepares under ``"whole"``
+            reads, some site among them, and `totals` should answer
+            the same totals, bit for bit.
+        """
 
-    # Act
-    with managed.managed_track_dir_factory(None) as track_dir_factory:
-        first, second = track_dir_factory(), track_dir_factory()
-        pathlib.Path(first, "entry").write_text("x")
+        # Arrange
+        whole = managed.Alignments(
+            placed.bams, aggregate, track_dir=placed_tracks
+        ).prepare(placed.fasta)
+        expected = whole.read(*columns(windows))
+        by_region = managed.Alignments(
+            placed.bams, aggregate, rasterize="regions"
+        ).prepare(placed.fasta)
 
-    # Assert
-    assert first == second and os.path.dirname(first) == str(root)
-    assert list(root.iterdir()) == []
+        # Act
+        actual = by_region.read(*columns(windows))
+        totals = by_region.totals(*columns(windows))
+
+        # Assert
+        assert sorted_sites(actual[0]) == sorted_sites(expected[0])
+        assert len(sorted_sites(actual[0])[1]) > 0
+        assert actual[1].dtype == numpy.float64
+        assert actual[1].shape == (len(windows), by_region.n_channels)
+        assert actual[1].tobytes() == expected[1].tobytes()
+        assert actual[1].any()
+        assert totals.dtype == numpy.float64
+        assert totals.tobytes() == actual[1].tobytes()
+
+    @pytest.mark.parametrize(
+        "aggregate", REGION_AGGREGATES.values(), ids=REGION_AGGREGATES.keys()
+    )
+    def test_read_should_answer_nothing_for_a_window_holding_no_record(
+        self, placed, aggregate
+    ):
+        """Test the windows no record reaches, read beside ones a record does.
+
+        Given:
+            Windows on both contigs, the third of them reached by no
+            record.
+        When:
+            They are read by region.
+        Then:
+            No site should be answered for the third window, and its
+            totals should be zero in every channel, the other windows
+            holding sites.
+        """
+
+        # Arrange
+        by_region = managed.Alignments(
+            placed.bams[0], aggregate, rasterize="regions"
+        ).prepare(placed.fasta)
+
+        # Act
+        parts, totals = by_region.read(*columns(SEVERAL_CONTIGS))
+
+        # Assert
+        held = {index for index, _, _, _ in sorted_sites(parts)[1]}
+        assert held == {0, 1, 3, 4, 5}
+        assert not totals[2].any()
+
+    @pytest.mark.parametrize(
+        "aggregate", REGION_AGGREGATES.values(), ids=REGION_AGGREGATES.keys()
+    )
+    def test_read_should_answer_nothing_on_a_contig_the_header_lacks(
+        self, placed, aggregate
+    ):
+        """Test windows on a contig the only alignment's header does not name.
+
+        Given:
+            An alignment whose header names ``chr1`` alone, and
+            windows on ``chr2``, alone and beside one on ``chr1``.
+        When:
+            They are read by region.
+        Then:
+            The windows on ``chr2`` should answer no site and zero
+            totals, as a pileup leaves that contig empty, and the one
+            on ``chr1`` its records.
+        """
+
+        # Arrange
+        by_region = managed.Alignments(
+            placed.bams[1], aggregate, rasterize="regions"
+        ).prepare(placed.fasta)
+        lacking = (("chr2", 0, 240), ("chr2", 260, 500))
+
+        # Act
+        alone = by_region.read(*columns(lacking))
+        beside = by_region.read(*columns(lacking + (("chr1", 0, 240),)))
+
+        # Assert
+        assert alone[0] == []
+        assert alone[1].tobytes() == numpy.zeros((2, by_region.n_channels)).tobytes()
+        assert {index for index, _, _, _ in sorted_sites(beside[0])[1]} == {2}
+        assert not beside[1][:2].any()
+        assert beside[1][2].any()
+
+    def test_read_should_raise_for_a_skipping_record_under_an_unspliced_span(
+        self, spliced_corpus
+    ):
+        """Test that an unspliced span refuses a record it reaches that skips reference.
+
+        Given:
+            A window over records that skip reference, read by region
+            under ``"span"`` without ``spliced``.
+        When:
+            The window is read.
+        Then:
+            It should raise `ValueError` naming ``spliced``, as a
+            pileup of the same records refuses them.
+        """
+
+        # Arrange
+        by_region = managed.Alignments(
+            spliced_corpus.bams, Aggregate(position="span"), rasterize="regions"
+        ).prepare(spliced_corpus.fasta)
+
+        # Act & assert
+        with pytest.raises(ValueError, match="spliced"):
+            by_region.read(["chr1"], [0], [700])
+
+    def test_read_should_raise_when_a_readers_batches_miss_a_window(self, tmp_path):
+        """Test a reader whose batches do not hold every window exactly once.
+
+        Given:
+            An `Alignments` read by region through a reader that answers
+            the first window twice and the second never.
+        When:
+            Two windows are read.
+        Then:
+            It should raise `ValueError` naming how many windows were
+            answered other than once, where a missed window would read as
+            zeros.
+        """
+
+        # Arrange
+        source = managed.Alignments(
+            "a.bam", Aggregate(unstranded=True), rasterize="regions", reader=HalfRegions
+        ).prepare(str(tmp_path / "ref.fa"))
+
+        # Act & assert
+        with pytest.raises(ValueError, match="answered 2 of the 2 windows"):
+            source.read(numpy.array(["chr1", "chr1"]), [0, 100], [50, 150])
+
+    def test_release_should_release_the_reader_that_has_one(self, tmp_path):
+        """Test that releasing a source by region reaches its reader.
+
+        Given:
+            An `Alignments` read by region through a reader with a
+            ``release``, and one through a reader with none.
+        When:
+            Each source is released.
+        Then:
+            The first reader's ``release`` should be called once, and the
+            second source should release without raising.
+        """
+
+        # Arrange
+        reference = str(tmp_path / "ref.fa")
+        aggregate = Aggregate(unstranded=True)
+        with_release = managed.Alignments(
+            "a.bam", aggregate, rasterize="regions", reader=HalfRegions
+        ).prepare(reference)
+        without = managed.Alignments(
+            "a.bam", aggregate, rasterize="regions", reader=FixedRegions
+        ).prepare(reference)
+        before = HalfRegions.released
+
+        # Act
+        with_release.release()
+        without.release()
+
+        # Assert
+        assert HalfRegions.released == before + 1
 
 
-def test_managed_track_dir_factory_should_remove_a_scratch_directory_when_the_block_raises(
-    tmp_path, monkeypatch
-):
-    """Test that a scratch directory is removed when the block exits by an exception.
+class HalfRegions(FixedRegions):
+    """A region reader that answers the first window twice and no other."""
 
-    Given:
-        No managed track directory, with a scratch root named in the
-        environment.
-    When:
-        The factory is called, a file is written into its directory,
-        and the block raises.
-    Then:
-        The exception should propagate, and the scratch root should be
-        empty afterwards.
-    """
+    released = 0
 
-    # Arrange
-    root = tmp_path / "scratch"
-    root.mkdir()
-    monkeypatch.setenv("QUADRAT_SCRATCH_DIR", str(root))
+    def rasterize(self, chroms, starts, ends):
+        for asked, rows in super().rasterize(chroms, starts, ends):
+            yield [0, 0], rows
 
-    # Act
-    with pytest.raises(ValueError, match="a failed pileup"):
-        with managed.managed_track_dir_factory(None) as track_dir_factory:
-            pathlib.Path(track_dir_factory(), "partial").write_text("x")
-            raise ValueError("a failed pileup")
-
-    # Assert
-    assert list(root.iterdir()) == []
+    def release(self):
+        type(self).released += 1
 
 
-def test_managed_track_dir_factory_should_make_nothing_when_never_asked(
-    tmp_path, monkeypatch
-):
-    """Test that a block that piles nothing up makes no scratch directory.
+def no_reader(alignments, sequences):
+    """A reader factory that answers nothing."""
 
-    Given:
-        No managed track directory, under a scratch root named in the
-        environment.
-    When:
-        The block is entered and exits without being asked.
-    Then:
-        The scratch root should hold nothing at any point.
-    """
-
-    # Arrange
-    root = tmp_path / "scratch"
-    root.mkdir()
-    monkeypatch.setenv("QUADRAT_SCRATCH_DIR", str(root))
-
-    # Act & assert
-    with managed.managed_track_dir_factory(None):
-        assert list(root.iterdir()) == []
-    assert list(root.iterdir()) == []
-
-
-@pytest.mark.parametrize("track_dir", [False, True, 7, ["tracks"]])
-def test_managed_track_dir_factory_should_raise_type_error_for_a_directory_that_is_not_one(
-    track_dir,
-):
-    """Test the refusal of a managed track directory that is not a path.
-
-    Given:
-        ``False``, ``True``, a number and a `list`.
-    When:
-        A block is entered with each.
-    Then:
-        It should raise `TypeError` on entry.
-    """
-
-    # Act & assert
-    with pytest.raises(TypeError, match="track_dir is a directory or None"):
-        with managed.managed_track_dir_factory(track_dir):
-            pass
+    return None

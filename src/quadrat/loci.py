@@ -27,11 +27,11 @@ from quadrat._engine import (
     require_integer,
     transpile_intervals,
 )
-from quadrat.cache import group_track, require_windows, track_list, window_columns
+from quadrat.cache import group_track, require_windows, window_columns
 from quadrat.reference import chrom_lengths
 from quadrat.rules import as_exclusions, as_jitter
-from quadrat.stores import SequenceStore, open_track
-from quadrat.tables import track_contigs
+from quadrat.sources import TrackSource, as_source, track_list
+from quadrat.stores import SequenceStore
 
 #: The start of a BED line that holds no interval: a comment, or a
 #: track or browser line.
@@ -405,24 +405,27 @@ def require_track_contigs(chroms, tracks, label="signals"):
     Nothing is checked when ``chroms`` or ``tracks`` is empty, there
     being nothing left to disagree, and no track is then resolved.
 
-    A bigWig holds the contigs `quadrat.track_contigs` answers for it,
-    and is refused as a track is.
+    Each track is asked through its source, as
+    `quadrat.sources.SignalSource.contigs` answers: a table and a
+    bigWig hold the contigs `quadrat.track_contigs` answers for them,
+    and a source that cannot say which contigs it holds settles the
+    question as holding one, so nothing is refused beside it.
 
     :param chroms: The contigs the windows to be read are on, as an
         iterable of names.
     :param tracks: The tracks to be read, as
-        `quadrat.cache.track_list` takes them, each of any shape
-        `quadrat.stores.open_track` accepts.
+        `quadrat.sources.track_list` takes them, each of any shape
+        `quadrat.sources.as_source` accepts.
     :param label: The name the caller knows ``tracks`` by, for the
         message.
     :raises ValueError: if no track holds a position on any contig in
-        ``chroms``, or for a track `quadrat.stores.open_track` refuses.
+        ``chroms``, or for a track `quadrat.sources.as_source` refuses.
     :raises TypeError: if ``chroms`` is a single name rather than a
         collection of them, if ``tracks`` is a single track or an
         unordered collection of them, or if a track is of no shape a
         track can take.
     :raises FileNotFoundError: if a track path does not exist.
-    :raises OSError: for a track `quadrat.stores.open_track` cannot read.
+    :raises OSError: for a track `quadrat.sources.as_source` cannot read.
 
     .. rubric:: Implementation notes
 
@@ -443,19 +446,27 @@ def require_track_contigs(chroms, tracks, label="signals"):
     if not chroms or not tracks:
         return
 
-    # A loop of its own: resolved before any is compared, as the
+    # Ahead of the comparison: resolved before any is compared, as the
     # docstring promises.
-    for track in tracks:
-        open_track(track)
+    sources = [as_source(track) for track in tracks]
 
     held = set()
-    for track in tracks:
-        names = track_contigs(track)
+    for source in sources:
+        names = source.contigs()
+        if names is None:
+            return
+        names = set(names)
         if names & chroms:
             return
         held |= names
 
-    paths = [path for path in map(fspath_or_none, tracks) if path is not None]
+    # A track by its path, as a caller gave it, and any other source as
+    # it describes itself; a frame held in memory has no name to give.
+    named = [
+        getattr(source, "path", None) or repr(source)
+        for source in sources
+        if not (isinstance(source, TrackSource) and source.path is None)
+    ]
     raise ValueError(
         "no `{}` track holds a position on any contig the windows are on: "
         "the tracks name {} and the windows name {}. Every window would "
@@ -466,7 +477,7 @@ def require_track_contigs(chroms, tracks, label="signals"):
             label,
             name_list(sorted(held), "no contigs"),
             name_list(sorted(chroms), "no contigs"),
-            name_list(paths, "in-memory frames"),
+            name_list(named, "in-memory frames"),
         )
     )
 
@@ -475,37 +486,39 @@ def extract_signal(windows, tracks, bound_columns=("sig_start", "sig_end")):
     """Return the dense signal of every window, one channel per track.
 
     A position recorded twice in a track is totalled, as
-    `quadrat.stores.TrackStore.window` totals it. A contig a track does
+    `quadrat.sources.TrackStore.window` totals it. A contig a track does
     not hold reads as that channel's zeros, and so does every window
     when the tracks and the windows name their contigs differently:
     nothing here tells that mismatch from an absence of signal. A
     caller who needs it refused applies `require_track_contigs` first.
 
     Needs the ``pileup`` extra where `quadrat.cache.group_track`
-    states it does. Concurrent calls in one process are unsupported,
-    as they are for `quadrat.cache.group_track`.
+    states it does.
 
     :param windows: A `polars.DataFrame` carrying ``chrom`` and the two
         columns ``bound_columns`` names, one row per window, every
         window the same width.
-    :param tracks: One track per channel, in channel order, as
+    :param tracks: One entry per source, in channel order, as
         `quadrat.cache.group_track` takes them, a bigWig among them.
     :param bound_columns: The window's start and end column names. The
         signal is read over the output window and a control over the
         input window.
-    :returns: A `torch.Tensor` of shape ``(len(windows), len(tracks),
-        width)`` and dtype ``float32``, each channel holding per base
-        what `quadrat.stores.TrackStore.window` answers for its track's
+    :returns: A `torch.Tensor` of shape ``(len(windows), channels,
+        width)`` and dtype ``float32``, ``channels`` being the channels
+        the tracks make together, each channel holding per base
+        what `quadrat.sources.TrackStore.window` answers for its track's
         signal. ``width`` is ``0`` for an empty window frame.
     :raises TypeError: if ``windows`` is not a `polars.DataFrame`, if
         ``tracks`` is a single track or an unordered collection of
-        them, or if a track is of no shape a track can take.
+        them, if a track is of no shape a track can take, or if one is
+        a `quadrat.managed.Alignments`, which is read only through what
+        its `quadrat.sources.SignalSource.prepare` answers.
     :raises ValueError: if the windows are not all one non-negative
-        width, or for a track `quadrat.stores.open_track` refuses.
+        width, or for a track `quadrat.sources.as_source` refuses.
     :raises FileNotFoundError: if a track path does not exist, or the
         directory `quadrat.cache.make_scratch_dir` makes a scratch
         directory in by default does not.
-    :raises OSError: for a track `quadrat.stores.open_track` cannot read,
+    :raises OSError: for a track `quadrat.sources.as_source` cannot read,
         or if the grouping's scratch directory, made where
         `quadrat.cache.make_scratch_dir` makes one by default, cannot be
         made or written.
@@ -529,8 +542,8 @@ def extract_signal(windows, tracks, bound_columns=("sig_start", "sig_end")):
     tracks = track_list("extract_signal", "tracks", tracks)
     width = _window_width("extract_signal", windows, bound_columns)
 
-    signal = numpy.zeros((len(windows), len(tracks), width), dtype=numpy.float32)
-    offsets, pos, val, chan, _ = group_track(windows, tracks, bound_columns)
+    offsets, pos, val, chan, n_channels = group_track(windows, tracks, bound_columns)
+    signal = numpy.zeros((len(windows), n_channels, width), dtype=numpy.float32)
     rows = numpy.repeat(numpy.arange(len(windows)), numpy.diff(offsets))
     # `add.at` rather than an assignment: the totalling the docstring
     # promises for a position recorded twice.
@@ -658,7 +671,7 @@ def extract_loci(
     3. its count is within ``min_counts`` and ``max_counts`` as
        `within_counts` decides, the count being the total of signal
        track ``target_idx`` over its output window, which on a track
-       of coverage means what `quadrat.cache.window_group_sums` states.
+       of coverage means what `quadrat.cache.pooled_totals` states.
 
     The first two are the test `readable_windows` makes.
 
@@ -682,8 +695,7 @@ def extract_loci(
     whether or not one is then read. One with no index and nowhere to
     write one is therefore refused, whatever else was asked for, where
     `load_windows` alone would scan it. Concurrent calls in one process
-    are unsupported, as they are for `exclusion_mask` and
-    `extract_signal`.
+    are unsupported, as they are for `exclusion_mask`.
 
     :param loci: The loci, as `load_windows` takes them.
     :param sequences: The reference, as a `str`, `bytes` or
@@ -692,7 +704,7 @@ def extract_loci(
     :param out_window: The output window's width, in bases. Required
         with ``signals`` and without effect otherwise, including on
         which loci are in bounds.
-    :param signals: One track per signal channel, in channel order, as
+    :param signals: One entry per signal source, in channel order, as
         `extract_signal` takes them, a bigWig among them, or ``None`` to
         read no signal.
         Every track is opened before any locus is read, so one that is
@@ -700,7 +712,7 @@ def extract_loci(
         sequence is refused rather than read as no channel, since it
         would answer zero-channel tensors that ``target_idx`` cannot
         name; ``None`` asks for none.
-    :param controls: One track per control channel, in the same form,
+    :param controls: One entry per control source, in the same form,
         or ``None``, an empty sequence refused likewise. This differs
         from `quadrat.loader.build_training_loader`, which reads an
         empty ``controls`` as none.
@@ -710,8 +722,10 @@ def extract_loci(
         ``None`` for no floor.
     :param max_counts: The highest count a kept locus may have, or
         ``None`` for no ceiling.
-    :param target_idx: The signal track the count is taken on, as an
-        index into ``signals``; negative values count from the end.
+    :param target_idx: The signal channel the count is taken on, as an
+        index into the channels ``signals`` make together, which is an
+        index into ``signals`` where each is one channel; negative
+        values count from the end.
     :param summits: Whether loci are centred on their summits, as
         `load_windows` takes it.
     :param alphabet: The residues that get a row, in row order.
@@ -721,13 +735,14 @@ def extract_loci(
     :returns: An `ExtractedLoci`.
     :raises TypeError: if ``signals`` or ``controls`` is a single
         track, an unordered collection of them, or holds a track of no
-        shape `quadrat.stores.open_track` accepts, or for anything
+        shape `quadrat.sources.as_source` accepts or one
+        `extract_signal` refuses by type, or for anything
         `readable_windows` refuses by type.
     :raises ValueError: if ``signals`` or ``controls`` is an empty
         sequence; if ``signals`` is given without ``out_window``;
         if a count threshold is given without ``signals``; if
         ``signals`` is given and ``target_idx`` names none of its
-        tracks; for a track `quadrat.stores.open_track` refuses; for
+        channels; for a track `quadrat.sources.as_source` refuses; for
         anything `load_windows` refuses by
         value; for the one `require_track_contigs` refuses; or for a
         residue `extract_sequences` refuses.
@@ -738,7 +753,7 @@ def extract_loci(
         default does not exist.
     :raises OSError: if the reference cannot otherwise be read, or has
         no index and none can be written beside it, for a track
-        `quadrat.stores.open_track` cannot read, or if the grouping's
+        `quadrat.sources.as_source` cannot read, or if the grouping's
         scratch directory, made where `quadrat.cache.make_scratch_dir`
         makes one by default, cannot be made or written.
     :raises ImportError: if the ``pileup`` extra is needed and not
@@ -754,7 +769,7 @@ def extract_loci(
     """
 
     torch = import_on_first_use("torch")
-    track_sets = {}
+    track_sets, n_channels = {}, {}
     for label, tracks in (("signals", signals), ("controls", controls)):
         if tracks is None:
             continue
@@ -765,8 +780,8 @@ def extract_loci(
                 "track. Pass {0}=None to read none.".format(label)
             )
         # Opened here for the reason the ``signals`` parameter gives.
-        for track in track_sets[label]:
-            open_track(track)
+        track_sets[label] = [as_source(track) for track in track_sets[label]]
+        n_channels[label] = sum(source.n_channels for source in track_sets[label])
     signals, controls = track_sets.get("signals"), track_sets.get("controls")
 
     counting = min_counts is not None or max_counts is not None
@@ -782,10 +797,10 @@ def extract_loci(
             "extract_loci reads signal over the output window: `signals` "
             "needs `out_window`, and none was given."
         )
-    elif not -len(signals) <= target_idx < len(signals):
+    elif not -n_channels["signals"] <= target_idx < n_channels["signals"]:
         raise ValueError(
             "extract_loci counts over one signal track: target_idx {} "
-            "names none of the {} given.".format(target_idx, len(signals))
+            "names none of the {} given.".format(target_idx, n_channels["signals"])
         )
 
     # Ahead of `load_windows`, as the docstring promises. A reference
@@ -827,7 +842,7 @@ def extract_loci(
         margin = as_jitter(max_jitter).margin
         in_width, out_width = in_window + 2 * margin, out_window + 2 * margin
         empty = {
-            label: torch.zeros((0, len(tracks), width), dtype=torch.float32)
+            label: torch.zeros((0, n_channels[label], width), dtype=torch.float32)
             for label, tracks, width in (
                 ("signals", signals, out_width),
                 ("controls", controls, in_width),

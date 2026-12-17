@@ -27,6 +27,8 @@ The extra resolves with `uv` and not yet with pip, because one of its dependenci
 
 A bigWig is the other form a track takes. Wherever the loader, `extract_loci` or `TrackStore` takes a track, it takes a bigWig, told by its first bytes rather than its name and read through [figwig](https://pypi.org/project/figwig/), which the base install brings, only over the windows it needs. Signal converted elsewhere, by `figwig bam2bw` or downloaded from ENCODE, trains without a pileup, and its values reach a batch byte for byte as tangermeme's `extract_loci` reads them. Training from bigWigs alone needs only the base install, given a reference that is indexed or can be; `group_track`, `load_windows` and `extract_loci` state when the `pileup` extra is needed.
 
+Every channel is read through a signal source: a Parquet track, a bigWig, alignments (`quadrat.managed.Alignments`, piled up whole into tracks once, or by region as windows are read), or a caller's own subclass of `quadrat.sources.SignalSource`, whose docstring states the interface; it is supported, but may change until the loader and its sources are published. A path is shorthand for the built-in source of what is at it. The loader takes sources and makes one choice about signal, the same whatever they read from: whether to keep what it reads in a window cache, one memory-mapped store that every worker shares, filled as windows are first read or, through the loader's `warm()`, before training; or to keep none.
+
 ## Development
 
 ```bash

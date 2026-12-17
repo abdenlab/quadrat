@@ -30,7 +30,7 @@ from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 from tangermeme.io import extract_loci as tangermeme_extract_loci
 
-from quadrat import loci
+from quadrat import loci, sources
 from quadrat.rules import Exclusion, Jitter
 from tests import (
     NOT_A_TRACK,
@@ -63,6 +63,14 @@ PEAKS = [
     ("chr1", 930, 940, "peak", 0, "."),  # ordinary, near the end
     ("chr1", 540, 560, "peak", 0, "."),  # inside the excluded region
 ]
+
+
+class UnnamedSource(sources.SignalSource):
+    """A one-channel source that cannot say which contigs it holds."""
+
+    @property
+    def n_channels(self):
+        return 1
 
 
 EXCLUSION = [("chr1", 500, 600)]
@@ -2084,6 +2092,51 @@ def test_require_track_contigs_should_raise_when_no_track_shares_a_contig(corpus
         loci.require_track_contigs(["1", "2"], corpus.tracks)
 
 
+def test_require_track_contigs_should_accept_a_source_that_names_no_contigs(corpus):
+    """Test that a source unable to say what it holds settles the check.
+
+    Given:
+        Tracks naming ``chr1`` and ``chr2`` beside a source whose
+        ``contigs`` answers ``None``, and windows on ``1`` and ``2``.
+    When:
+        The sources are required to share a contig with the windows.
+    Then:
+        It should return without raising, since the source that cannot
+        say which contigs it holds may hold the windows'.
+    """
+
+    # Arrange
+    unknown = sources.SourceStack([UnnamedSource()])
+
+    # Act & assert
+    loci.require_track_contigs(["1", "2"], [*corpus.tracks, unknown])
+
+
+def test_require_track_contigs_should_raise_for_sources_that_name_other_contigs(
+    corpus,
+):
+    """Test the refusal for sources, as for the tracks they read.
+
+    Given:
+        Two tracks as sources naming ``chr1`` and ``chr2``, and windows
+        on ``1`` and ``2``.
+    When:
+        The sources are required to share a contig with the windows.
+    Then:
+        It should raise `ValueError` naming the tracks the sources read.
+    """
+
+    # Arrange
+    read = [sources.as_source(track) for track in corpus.tracks]
+
+    # Act & assert
+    with pytest.raises(
+        ValueError,
+        match=r"The tracks are `\S*t0\.track\.parquet`, `\S*t1\.track\.parquet`\.",
+    ):
+        loci.require_track_contigs(["1", "2"], read)
+
+
 def test_require_track_contigs_should_accept_a_track_of_coverage_deltas(tmp_path):
     """Test that the contig check reads names, whatever a track's values mean.
 
@@ -2963,26 +3016,29 @@ def test_extract_signal_should_raise_when_a_tracks_signal_cannot_be_read(
         loci.extract_signal(windows, [root])
 
 
-def test_extract_signal_should_raise_import_error_when_the_extra_is_absent(
-    corpus, no_engine
-):
-    """Test what reading signal needs that the base install lacks.
+def test_extract_signal_should_read_tracks_when_the_extra_is_absent(corpus, no_engine):
+    """Test that reading signal from tracks needs nothing the base install lacks.
 
     Given:
-        Windows and tracks, in a process where the engine will not
-        import.
+        Windows and tracks of counts, in a process where the engine
+        will not import.
     When:
         The signal is extracted.
     Then:
-        It should raise `ImportError` naming the ``pileup`` extra.
+        It should answer each window's dense signal, as the tracks'
+        own sources read it by coordinate.
     """
 
     # Arrange
     windows = window_frame([("chr1", 105, 135)], ("sig_start", "sig_end"))
 
-    # Act & assert
-    with pytest.raises(ImportError, match="`pileup` extra"):
-        loci.extract_signal(windows, corpus.tracks)
+    # Act
+    signal = loci.extract_signal(windows, corpus.tracks)
+
+    # Assert
+    expected = sources.TrackStore(corpus.tracks).window("chr1", 105, 135)
+    assert signal.shape == (1, len(corpus.tracks), 30)
+    assert signal[0].numpy().tobytes() == expected.numpy().tobytes()
 
 
 @settings(max_examples=25, deadline=None)
@@ -3966,6 +4022,41 @@ def test_extract_loci_should_count_on_the_track_target_idx_names(corpus, engine)
     assert on_first.kept.tolist() == [False]
     assert on_second.kept.tolist() == [True]
     assert on_last.kept.tolist() == on_second.kept.tolist()
+
+
+def test_extract_loci_should_count_on_the_channel_target_idx_names_in_a_wide_source(
+    corpus, engine
+):
+    """Test that ``target_idx`` indexes channels, not entries of ``signals``.
+
+    Given:
+        The two signal tracks of the test above given as one source of
+        two channels, the only entry of ``signals``, and the same
+        floor.
+    When:
+        The locus is extracted counting on channel ``1``, and on the
+        last channel by a negative index.
+    Then:
+        Both should keep the locus, as counting on the second track
+        does, and the signal should hold two channels.
+    """
+
+    # Arrange
+    locus = pandas.DataFrame([("chr1", 955, 975)])
+    arguments = dict(signals=[sources.SourceStack(corpus.tracks)], min_counts=11)
+
+    # Act
+    on_second = loci.extract_loci(
+        locus, corpus.fasta, IN_WINDOW, OUT_WINDOW, target_idx=1, **arguments
+    )
+    on_last = loci.extract_loci(
+        locus, corpus.fasta, IN_WINDOW, OUT_WINDOW, target_idx=-1, **arguments
+    )
+
+    # Assert
+    assert on_second.kept.tolist() == [True]
+    assert on_last.kept.tolist() == [True]
+    assert on_second.signals.shape[1] == 2
 
 
 def test_extract_loci_should_read_controls_over_the_input_window(corpus, engine):

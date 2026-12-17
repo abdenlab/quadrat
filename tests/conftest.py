@@ -49,8 +49,8 @@ from tests import (
 os.environ.setdefault("TQDM_DISABLE", "1")
 
 # The variables that state a budget or a rank count outright, cleared
-# so a developer's or a job's own setting never sizes a test's build or
-# residency; a test that wants one sets it. The allocation SLURM states
+# so a developer's or a job's own setting never sizes a test's read or
+# grouping; a test that wants one sets it. The allocation SLURM states
 # is cleared by the `machine` fixture, for the tests that pin one.
 for _name in (
     "QUADRAT_MEMORY_BUDGET",
@@ -485,6 +485,22 @@ def span_corpus(corpus_factory):
 
     pytest.importorskip("polars_bio")
     return corpus_factory("spans", TWO_CONTIGS, n_bams=2, n_reads=300, index_fasta=True)
+
+
+@pytest.fixture(scope="session")
+def pairs(corpus_factory, pysam):
+    """An indexed reference over `TWO_CONTIGS` and `builders.write_mixed_pairs` on it.
+
+    For the reader of windows' signal and the window cache's store,
+    whose tests read it in ``tests/test_dynamic.py`` and
+    ``tests/test_cache.py``. Skips the requesting test without the
+    ``pileup`` extra.
+    """
+
+    pytest.importorskip("polars_bio")
+    corpus = corpus_factory("dynamic-pairs", TWO_CONTIGS, index_fasta=True)
+    corpus.bams = [builders.write_mixed_pairs(corpus.path("mixed.bam"), TWO_CONTIGS)]
+    return corpus
 
 
 @pytest.fixture(scope="session")

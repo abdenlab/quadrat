@@ -180,10 +180,10 @@ def steps_table(rows, by):
 
 
 def modes_table(rows):
-    """One row per epochs cell: the three alignment modes side by side."""
+    """One row per epochs cell: the loaders, each a source and a cache choice, side by side."""
 
     keys = ["assay", "channels", "vcpus", "workers", "loader"]
-    head = ["assay", "BAMs", "vCPU", "workers", "mode"] + [h for _, h in MODE_COLS]
+    head = ["assay", "channels", "vCPU", "workers", "loader"] + [h for _, h in MODE_COLS]
     out = ["| " + " | ".join(head) + " |", "|---" * len(head) + "|"]
     order = {name: i for i, name in enumerate(LOADER_NAMES)}
     for r in sorted(
@@ -227,7 +227,7 @@ def main(argv=None):
         md += steps_table(swept, "peaks")
     modes = [r for r in rows if r["phase"] == "epochs"]
     if modes:
-        md += ["", "## The three alignment modes", ""]
+        md += ["", "## Sources and cache choices", ""]
         md += modes_table(modes)
     setups = [r for r in rows if r["phase"] == "setup"]
     if setups:

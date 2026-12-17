@@ -1,14 +1,16 @@
 #!/usr/bin/env python
 """Run one benchmark cell, measured, inside a resource-capped container.
 
-A cell is one loader (an alignment mode: pileup, dynamic_cached or
-dynamic; or a reference reader: bam or polarsbio), one assay, one channel count (BAMs) and one phase.
+A cell is one loader (a source and a cache choice, as bam_reader.py names
+them: pileup, dynamic_cached, dynamic, or any <source>+<cache>; or a
+reference reader: bam or polarsbio), one assay, one channel count and one
+phase.
 
 --phase setup   (pileup loader only) builds quadrat's loader from the BAMs
                 with an empty track directory and cache, and reads its first
                 batch: the cost of getting from BAMs to training.
---phase drain   builds the loader (for the pileup loader, a hit on the entry
-                the setup cell left in --work) and drains it: enough warm-up
+--phase drain   builds the loader (for the pileup loader, over the tracks and
+                the stores the setup cell left in --work) and drains it: enough warm-up
                 batches for every worker to hand over its first fetch (at
                 least --warmup), then --seconds or --batches, whichever ends
                 first,
@@ -16,13 +18,14 @@ dynamic; or a reference reader: bam or polarsbio), one assay, one channel count 
 --phase epochs  builds the loader from nothing (fresh directories under
                 --work), then draws one whole epoch, timed, and then draws
                 for --seconds more: setup, first-epoch and steady-state
-                samples/s in one cell, the comparison the three modes are
-                weighed on. The cached mode fills its store in the first
-                epoch and serves from it after.
+                samples/s in one cell, the comparison the loaders are
+                weighed on. An ``on`` cache fills its store in the first
+                epoch and serves from it after; a ``warm`` one fills it in
+                the setup.
 
 The pileup loader's setup cell names its track directory, under --work,
 only so its drain cells can reuse what it piled up. Piling up into the
-scratch directory a call without one uses is the same work.
+default track directory, or into a scratch one, is the same work.
 
 The report goes to --out as JSON, rewritten as the run goes, so a run the
 OOM killer ends leaves its last measurements.
@@ -34,58 +37,58 @@ import os
 import shutil
 import time
 
-from bam_reader import LOADERS, REFERENCES, build_bam_loader, build_loader, load_dataset
+from bam_reader import build_bam_loader, build_loader, load_dataset
+from loaders import REFERENCES, loader_name
 from measure import Recorder
 
+import quadrat.cache
 import quadrat.loader
 
 
 class StepTimer:
     """Time a loader build's setup steps by wrapping what the loader calls.
 
-    `quadrat.loader.build_training_loader` calls these through its own module
-    namespace, so replacing them there times each call without changing it:
+    `quadrat.loader.build_training_loader` calls the first three through its
+    own module namespace, and ``warm()`` calls the store's ``fill``, so
+    replacing them there times each call without changing it:
 
-    pileup   ``resolve_alignments``: DataFusion piling every BAM up into tracks
-    select   ``readable_windows``, and ``window_group_sums`` or, in a dynamic
-             mode, ``_dynamic_windows``: which loci become windows, and the
-             per-peak totals the outlier test reads (in a dynamic mode, also
-             the readers' construction and, cached, the stores' first fill)
-    cache    ``window_cache`` less the selection it runs inside it: grouping
-             the tracks' positions into the window cache
+    pileup   ``_prepared``: each source prepared, which for a ``whole`` source
+             is DataFusion piling every BAM up into tracks
+    select   ``readable_windows`` and ``_drawn_windows``: which loci become
+             windows, the readers' construction, and the per-peak totals the
+             outlier test reads, which also fill the stores with those windows
+    cache    `quadrat.cache.WindowSignalCache.fill`, as a ``warm`` cache's
+             ``warm()`` calls it: the stores filled with every other kept
+             window
     """
 
     NAMES = {
-        "resolve_alignments": "pileup",
-        "readable_windows": "select",
-        "window_group_sums": "select",
-        "_dynamic_windows": "select",
-        "window_cache": "window_cache",
+        (quadrat.loader, "_prepared"): "pileup",
+        (quadrat.loader, "readable_windows"): "select",
+        (quadrat.loader, "_drawn_windows"): "select",
+        (quadrat.cache.WindowSignalCache, "fill"): "cache",
     }
 
     def __init__(self):
         self.seconds = {}
 
     def __enter__(self):
-        module = quadrat.loader
-        self._module, self._saved = module, {}
-        for name, step in self.NAMES.items():
-            original = self._saved[name] = getattr(module, name)
-            setattr(module, name, self._timed(original, step))
+        self._saved = {}
+        for (owner, name), step in self.NAMES.items():
+            original = self._saved[owner, name] = getattr(owner, name)
+            setattr(owner, name, self._timed(original, step))
         return self
 
     def __exit__(self, *exc):
-        for name, original in self._saved.items():
-            setattr(self._module, name, original)
+        for (owner, name), original in self._saved.items():
+            setattr(owner, name, original)
 
     def steps(self, total):
         s = self.seconds
-        select = s.get("select", 0.0)
         out = {
             "pileup": s.get("pileup", 0.0),
-            "select": select,
-            # Selection runs inside window_cache, as its windows factory.
-            "cache": max(0.0, s.get("window_cache", 0.0) - select),
+            "select": s.get("select", 0.0),
+            "cache": s.get("cache", 0.0),
         }
         out["other"] = max(0.0, total - sum(out.values()))
         return {k: round(v, 3) for k, v in out.items()}
@@ -113,7 +116,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--loader", choices=LOADERS + REFERENCES, required=True)
+    p.add_argument("--loader", type=loader_name, required=True)
     p.add_argument("--phase", choices=["setup", "drain", "epochs"], required=True)
     p.add_argument("--assay", required=True)
     p.add_argument("--channels", type=int, required=True)
@@ -165,7 +168,7 @@ def main(argv=None):
                     args.assay,
                     args.channels,
                     workers,
-                    mode=args.loader,
+                    loader=args.loader,
                     cache_dir=cache,
                     track_dir=tracks,
                     verbose=True,
