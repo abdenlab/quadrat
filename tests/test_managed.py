@@ -7,9 +7,11 @@ reusing it, and answering what a direct `quadrat.pileup_alignments`
 call writes. `Alignments.prepare` is pinned on where it piles the
 alignments up whole and the source it answers over the tracks.
 `EngineRegions` is pinned on what it refuses, the longest spans it
-keeps and the batches it yields, and `AlignmentRegions` on answering,
-byte for byte, what the tracks of the same alignments answer, through
-the default reader and through a caller's own. The loader's own use of
+keeps and the batches it yields, `OxbowRegions` on the same refusals,
+its batches and what it needs of oxbow2, and `AlignmentRegions` on
+answering, byte for byte, what the tracks of the same alignments
+answer, through the default reader, through oxbow2 and through a
+caller's own. The loader's own use of
 them is pinned in ``tests/test_loader.py``.
 
 Ordered foundational to derived, so ``pytest -x`` stops at the most
@@ -24,7 +26,9 @@ import os
 import pathlib
 import pickle
 import shutil
+import sys
 import time
+import types
 
 import numpy
 import polars
@@ -33,7 +37,14 @@ from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 
 from quadrat import Aggregate, cache, managed, pileup_alignments, sources, tables
-from tests import TWO_CONTIGS, aggregates, builders
+from tests import (
+    SPLICED_CONTIGS,
+    SPLICED_HEADER,
+    SPLICED_READS,
+    TWO_CONTIGS,
+    aggregates,
+    builders,
+)
 
 #: Path names a property draws: short, and safe in every spelling.
 _path_names = st.text(
@@ -90,6 +101,116 @@ REGION_AGGREGATES = {
     "unstranded": Aggregate(unstranded=True),
     "stranded": Aggregate(),
     "span": Aggregate(position="span", scale_factor=1 / 3),
+}
+
+#: Records of every shape a filter or a rule judges that `PLACED_READS`
+#: lacks, as `builders.aligned_read` takes them after the header: a
+#: mapping quality of 255, which SAM reserves for "unavailable", on
+#: both strands; a placed record flagged unmapped; a secondary, a
+#: duplicate and a failed one; and records near both ends of a contig.
+EXTRA_READS = (
+    ("unavailable", "chr1", 300, "20M", 0, 255),
+    ("unavailable_r", "chr2", 320, "20M", 16, 255),
+    ("unmapped", "chr1", 310, "20M", 4, 30),
+    ("secondary", "chr1", 330, "20M", 0x100, 30),
+    ("duplicate", "chr1", 340, "20M", 0x400 | 16, 30),
+    ("failed", "chr2", 100, "20M", 0x200, 30),
+    ("first", "chr1", 0, "20M", 16, 30),
+    ("last", "chr2", 480, "20M", 0, 30),
+)
+
+#: Records of `SPLICED_READS`' shapes besides them, each across an
+#: intron longer than any of `tiled`'s windows, with a counted end in
+#: one of them: on both strands, and one whose intron starts the record.
+LONG_INTRON_READS = (
+    ("long", "chr1", 40, "10M1500N10M", 0),
+    ("long_r", "chr1", 60, "10M1700N10M", 16),
+    ("leading", "chr1", 400, "5N10M1200N10M", 16),
+)
+
+#: What either reader by region refuses when it is made, as ``(arrange,
+#: error, match)``: ``arrange`` takes `placed` and a scratch directory
+#: and returns the `Alignments` refused.
+REGION_REFUSALS = {
+    "midpoints-unbounded": (
+        lambda placed, tmp_path: managed.Alignments(
+            placed.bams[0], Aggregate(position="midpoint")
+        ),
+        ValueError,
+        "Reading midpoints by region needs Aggregate.max_template_length",
+    ),
+    "missing-alignment": (
+        lambda placed, tmp_path: managed.Alignments(
+            [placed.bams[0], str(tmp_path / "absent.bam")]
+        ),
+        FileNotFoundError,
+        "No alignment at .*absent.bam",
+    ),
+    "no-index": (
+        lambda placed, tmp_path: managed.Alignments(unindexed(placed, tmp_path)),
+        FileNotFoundError,
+        "needs an index, and .*bare.bam' has none",
+    ),
+    "no-bam": (
+        lambda placed, tmp_path: managed.Alignments(no_bam(placed, tmp_path)),
+        ValueError,
+        "needs a BAM whose header names its contigs, and the header "
+        "of .*garbage.bam' cannot be read as one",
+    ),
+}
+
+#: Each case of a read through `OxbowRegions` compared with a whole
+#: pileup, as ``(corpus, aggregate)``: ``"pairs"`` is `placed`'s two
+#: alignments with `builders.write_mixed_pairs` and `EXTRA_READS`
+#: beside them, and ``"spliced"`` the `SPLICED_READS` and
+#: `LONG_INTRON_READS` corpus.
+OXBOW_CASES = {
+    **{name: ("pairs", aggregate) for name, aggregate in REGION_AGGREGATES.items()},
+    "tn5-shifts": ("pairs", Aggregate(start_shift=4, end_shift=-4)),
+    "archr-shifts-pooled": (
+        "pairs",
+        Aggregate(start_shift=4, end_shift=-5, unstranded=True, scale_factor=0.5),
+    ),
+    "three-prime": ("pairs", Aggregate(position="three_prime")),
+    "three-prime-shifted": (
+        "pairs",
+        Aggregate(position="three_prime", start_shift=-3, end_shift=2),
+    ),
+    "midpoint": ("pairs", Aggregate(position="midpoint", max_template_length=200)),
+    "midpoint-bounded": (
+        "pairs",
+        Aggregate(
+            position="midpoint",
+            min_template_length=50,
+            max_template_length=150,
+            scale_factor=2.0,
+        ),
+    ),
+    "min-mapq": ("pairs", Aggregate(min_mapq=30)),
+    "min-mapq-255": ("pairs", Aggregate(min_mapq=255)),
+    "template-bounds": (
+        "pairs",
+        Aggregate(min_template_length=60, max_template_length=150),
+    ),
+    "every-flag": ("pairs", Aggregate(exclude_flags=0, min_mapq=5)),
+    "first-mates": ("pairs", Aggregate(require_flags=0x40, unstranded=True)),
+    "span-filtered": (
+        "pairs",
+        Aggregate(position="span", unstranded=True, min_mapq=20, exclude_flags=0),
+    ),
+    "spliced-span": (
+        "spliced",
+        Aggregate(position="span", spliced=True, scale_factor=1 / 3),
+    ),
+    "spliced-span-pooled": (
+        "spliced",
+        Aggregate(position="span", spliced=True, unstranded=True),
+    ),
+    "spliced-five-prime": ("spliced", Aggregate()),
+    "spliced-three-prime": (
+        "spliced",
+        Aggregate(position="three_prime", unstranded=True),
+    ),
 }
 
 #: How long a child is given to reach the lock before the test releases
@@ -169,6 +290,48 @@ def placed_tracks(tmp_path_factory):
     return str(tmp_path_factory.mktemp("managed-placed-tracks"))
 
 
+@pytest.fixture
+def without_oxbow(monkeypatch):
+    """Make ``import oxbow`` fail for the requesting test, whether or not it is installed."""
+
+    monkeypatch.setitem(sys.modules, "oxbow", None)
+
+
+@pytest.fixture(scope="module")
+def oxbow_corpora(placed, corpus_factory):
+    """The corpora of `OXBOW_CASES`, by name, as ``(alignments, reference)``."""
+
+    header = builders.alignment_header(dict(TWO_CONTIGS))
+    extras = builders.write_bam(
+        placed.path("extras.bam"),
+        [
+            builders.aligned_read(header, name, chrom, pos, cigar, flag, mapq)
+            for name, chrom, pos, cigar, flag, mapq in EXTRA_READS
+        ],
+        header,
+    )
+    mixed = builders.write_mixed_pairs(placed.path("mixed.bam"), TWO_CONTIGS)
+    spliced = corpus_factory(
+        "managed-oxbow-spliced",
+        SPLICED_CONTIGS,
+        n_bams=2,
+        index_fasta=True,
+        header_contigs=SPLICED_HEADER,
+        reads=SPLICED_READS + LONG_INTRON_READS,
+    )
+    return {
+        "pairs": (list(placed.bams) + [mixed, extras], placed.fasta),
+        "spliced": (spliced.bams, spliced.fasta),
+    }
+
+
+@pytest.fixture(scope="module")
+def oxbow_tracks(tmp_path_factory):
+    """A managed track directory every whole pileup of `oxbow_corpora` shares."""
+
+    return str(tmp_path_factory.mktemp("managed-oxbow-tracks"))
+
+
 def columns(windows):
     """Return ``(chrom, start, end)`` windows as the three columns a source reads."""
 
@@ -177,6 +340,49 @@ def columns(windows):
         [start for _, start, _ in windows],
         [end for _, _, end in windows],
     )
+
+
+def tiled(chrom_sizes, width=240, step=150):
+    """Return windows of ``width`` every ``step`` bases over every contig, overlapping, the last ending at its contig's end."""
+
+    windows = []
+    for chrom, size in chrom_sizes.items():
+        starts = list(range(0, size - width, step)) + [size - width]
+        windows += [(chrom, start, start + width) for start in starts]
+    return windows
+
+
+def unindexed(placed, tmp_path):
+    """Return a copy of one of `placed`'s alignments with no index beside it."""
+
+    bare = str(tmp_path / "bare.bam")
+    shutil.copyfile(placed.bams[0], bare)
+    return bare
+
+
+def no_bam(placed, tmp_path):
+    """Return a file of bytes that are no BAM, beside a copy of a real alignment's index."""
+
+    garbage = str(tmp_path / "garbage.bam")
+    with open(garbage, "wb") as handle:
+        handle.write(b"not a bam" * 100)
+    shutil.copyfile(placed.bams[0] + ".bai", garbage + ".bai")
+    return garbage
+
+
+def batches_as_lists(batches):
+    """Return a reader's batches as plain lists, for comparing two reads."""
+
+    return [
+        (
+            list(asked),
+            [
+                {chrom: (p.tolist(), v.tolist()) for chrom, (p, v) in held.items()}
+                for held in rows
+            ],
+        )
+        for asked, rows in batches
+    ]
 
 
 def sorted_sites(parts):
@@ -1716,105 +1922,54 @@ def test_managed_tracks_should_pile_an_entry_up_once_under_concurrent_callers(
 class TestEngineRegions:
     """Tests for `EngineRegions`."""
 
-    def test___init___should_raise_for_midpoints_with_no_template_ceiling(self, placed):
-        """Test that midpoints read by region need a template-length ceiling.
+    @pytest.mark.parametrize(
+        "refusal", REGION_REFUSALS.values(), ids=REGION_REFUSALS.keys()
+    )
+    def test___init___should_refuse_what_no_read_by_region_can_read(
+        self, refusal, placed, tmp_path
+    ):
+        """Test that what no read by region can read is refused when the reader is built.
 
         Given:
-            An aggregate counting midpoints with no
-            ``max_template_length``, and the same with one.
+            Each `Alignments` of `REGION_REFUSALS`: midpoints with no
+            ``max_template_length``, a path with nothing at it, an
+            alignment with no index, and an indexed file that is no BAM.
         When:
-            An `EngineRegions` is built over each.
+            An `EngineRegions` is built over it.
         Then:
-            The first should raise `ValueError` naming
-            ``max_template_length``; the second should be built.
+            It should raise the refusal's error, saying what is wanting.
         """
 
         # Arrange
-        unbounded = managed.Alignments(placed.bams[0], Aggregate(position="midpoint"))
+        arrange, error, match = refusal
+        spec = arrange(placed, tmp_path)
+
+        # Act & assert
+        with pytest.raises(error, match=match):
+            managed.EngineRegions(spec, placed.fasta)
+
+    def test___init___should_build_for_midpoints_with_a_template_ceiling(self, placed):
+        """Test that midpoints with a template-length ceiling can be read by region.
+
+        Given:
+            An aggregate counting midpoints with a
+            ``max_template_length``.
+        When:
+            An `EngineRegions` is built over it.
+        Then:
+            It should be built.
+        """
+
+        # Arrange
         bounded = managed.Alignments(
             placed.bams[0], Aggregate(position="midpoint", max_template_length=400)
         )
 
-        # Act & assert
-        with pytest.raises(
-            ValueError,
-            match="Reading midpoints by region needs Aggregate.max_template_length",
-        ):
-            managed.EngineRegions(unbounded, placed.fasta)
-        assert managed.EngineRegions(bounded, placed.fasta).alignments is bounded
+        # Act
+        reader = managed.EngineRegions(bounded, placed.fasta)
 
-    def test___init___should_raise_for_a_missing_alignment(self, placed, tmp_path):
-        """Test that an alignment that does not exist is refused when the reader is built.
-
-        Given:
-            An `Alignments` of one alignment that exists and one path
-            with nothing at it.
-        When:
-            An `EngineRegions` is built over it.
-        Then:
-            It should raise `FileNotFoundError` naming the missing
-            path.
-        """
-
-        # Arrange
-        absent = str(tmp_path / "absent.bam")
-        spec = managed.Alignments([placed.bams[0], absent])
-
-        # Act & assert
-        with pytest.raises(FileNotFoundError, match="No alignment at .*absent.bam"):
-            managed.EngineRegions(spec, placed.fasta)
-
-    def test___init___should_raise_for_an_alignment_with_no_index(
-        self, placed, tmp_path
-    ):
-        """Test that a read by region needs each alignment's index.
-
-        Given:
-            A copy of an alignment with no index beside it.
-        When:
-            An `EngineRegions` is built over it.
-        Then:
-            It should raise `FileNotFoundError` naming the path and
-            the index it lacks.
-        """
-
-        # Arrange
-        bare = str(tmp_path / "bare.bam")
-        shutil.copyfile(placed.bams[0], bare)
-
-        # Act & assert
-        with pytest.raises(
-            FileNotFoundError, match="needs an index, and .*bare.bam' has none"
-        ):
-            managed.EngineRegions(managed.Alignments(bare), placed.fasta)
-
-    def test___init___should_raise_for_an_alignment_that_is_no_bam(
-        self, placed, tmp_path
-    ):
-        """Test that an indexed file whose header is no BAM's is refused.
-
-        Given:
-            A file of bytes that are no BAM, beside a copy of a real
-            alignment's index.
-        When:
-            An `EngineRegions` is built over it.
-        Then:
-            It should raise `ValueError` naming the path.
-        """
-
-        # Arrange
-        garbage = str(tmp_path / "garbage.bam")
-        with open(garbage, "wb") as handle:
-            handle.write(b"not a bam" * 100)
-        shutil.copyfile(placed.bams[0] + ".bai", garbage + ".bai")
-
-        # Act & assert
-        with pytest.raises(
-            ValueError,
-            match="needs a BAM whose header names its contigs, and the header "
-            "of .*garbage.bam' cannot be read as one",
-        ):
-            managed.EngineRegions(managed.Alignments(garbage), placed.fasta)
+        # Assert
+        assert reader.alignments is bounded
 
     def test_longest_should_span_only_the_records_the_aggregate_counts(
         self, corpus_factory
@@ -2012,6 +2167,433 @@ class TestEngineRegions:
             assert sum(len(spans) for spans in regions.values()) <= 256
 
 
+class TestOxbowRegions:
+    """Tests for `OxbowRegions`."""
+
+    @pytest.mark.parametrize(
+        "refusal", REGION_REFUSALS.values(), ids=REGION_REFUSALS.keys()
+    )
+    def test___init___should_refuse_what_no_read_by_region_can_read_before_importing_oxbow(
+        self, refusal, placed, tmp_path, without_oxbow
+    ):
+        """Test that what no read by region can read is refused, oxbow2 or not.
+
+        Given:
+            Each `Alignments` of `REGION_REFUSALS`, and ``import oxbow``
+            failing.
+        When:
+            An `OxbowRegions` is built over it.
+        Then:
+            It should raise the refusal's error, as `EngineRegions`
+            does, not `ImportError`, so the refusal needs nothing of
+            oxbow2.
+        """
+
+        # Arrange
+        arrange, error, match = refusal
+        spec = arrange(placed, tmp_path)
+
+        # Act & assert
+        with pytest.raises(error, match=match):
+            managed.OxbowRegions(spec, placed.fasta)
+
+    def test___init___should_raise_import_error_naming_oxbow2_when_oxbow_is_absent(
+        self, placed, without_oxbow
+    ):
+        """Test the refusal where oxbow2 is not installed.
+
+        Given:
+            Alignments every refusal accepts, and ``import oxbow``
+            failing.
+        When:
+            An `OxbowRegions` is built over them.
+        Then:
+            It should raise `ImportError` naming the repository to build
+            oxbow2 from.
+        """
+
+        # Arrange
+        spec = managed.Alignments(placed.bams[0])
+
+        # Act & assert
+        with pytest.raises(ImportError, match="github.com/abdenlab/oxbow2"):
+            managed.OxbowRegions(spec, placed.fasta)
+
+    def test___init___should_raise_import_error_naming_oxbow2_when_oxbow_is_py_oxbow(
+        self, placed, monkeypatch
+    ):
+        """Test the refusal where the ``oxbow`` installed is py-oxbow's.
+
+        Given:
+            Alignments every refusal accepts, and an ``oxbow`` module
+            with neither ``events`` nor ``rasterize``, as py-oxbow
+            0.8.3's has.
+        When:
+            An `OxbowRegions` is built over them.
+        Then:
+            It should raise `ImportError` saying the module is
+            py-oxbow's and naming the repository to build oxbow2 from.
+        """
+
+        # Arrange
+        monkeypatch.setitem(sys.modules, "oxbow", types.ModuleType("oxbow"))
+        spec = managed.Alignments(placed.bams[0])
+
+        # Act & assert
+        with pytest.raises(ImportError, match="py-oxbow.*github.com/abdenlab/oxbow2"):
+            managed.OxbowRegions(spec, placed.fasta)
+
+    @pytest.mark.parametrize(
+        "aggregate", REGION_AGGREGATES.values(), ids=REGION_AGGREGATES.keys()
+    )
+    def test_rasterize_should_yield_every_window_in_exactly_one_batch(
+        self, placed, oxbow2, aggregate
+    ):
+        """Test the batches of a few windows, and the shape of their rows.
+
+        Given:
+            Six windows over both contigs, in no order, and a reader
+            over two alignments, one of whose headers lacks a contig.
+        When:
+            The windows are piled up.
+        Then:
+            It should yield one batch asking for every window's place
+            once, its rows one mapping per channel from contig to
+            ascending, distinct ``int64`` positions from the contig's
+            start to its end, a coverage delta's at most at the end,
+            and as many ``float64`` values, none of them zero.
+        """
+
+        # Arrange
+        spec = managed.Alignments(placed.bams, aggregate)
+        reader = managed.OxbowRegions(spec, placed.fasta)
+        chroms, starts, ends = columns(SEVERAL_CONTIGS)
+
+        # Act
+        batches = list(
+            reader.rasterize(
+                numpy.asarray(chroms, dtype=str),
+                numpy.asarray(starts, dtype=numpy.int64),
+                numpy.asarray(ends, dtype=numpy.int64),
+            )
+        )
+
+        # Assert
+        ((asked, rows),) = batches
+        assert sorted(asked) == list(range(len(SEVERAL_CONTIGS)))
+        assert len(rows) == spec.n_channels
+        for held in rows:
+            assert set(held) == {"chr1", "chr2"}
+            for chrom, (positions, values) in held.items():
+                assert positions.dtype == numpy.int64
+                assert values.dtype == numpy.float64
+                assert len(positions) == len(values) > 0
+                assert (numpy.diff(positions) > 0).all()
+                assert 0 <= positions[0] and positions[-1] <= TWO_CONTIGS[chrom]
+                assert (values != 0).all()
+
+    def test_rasterize_should_yield_several_batches_when_one_cannot_hold_the_zones(
+        self, placed, oxbow2
+    ):
+        """Test that more zones than a batch holds are split among batches.
+
+        Given:
+            1,500 windows of one base, one at every base of both
+            contigs, none overlapping another, so 1,500 zones, more than
+            the 1,024 a batch holds.
+        When:
+            The windows are piled up.
+        Then:
+            It should yield more than one batch, every window's place in
+            exactly one, and the rows of all of them together should
+            hold what one read of the contigs' whole lengths holds.
+        """
+
+        # Arrange
+        spec = managed.Alignments(placed.bams[0], Aggregate(unstranded=True))
+        reader = managed.OxbowRegions(spec, placed.fasta)
+        windows = [
+            (chrom, base, base + 1)
+            for chrom, size in TWO_CONTIGS.items()
+            for base in range(size)
+        ]
+        chroms, starts, ends = (numpy.asarray(column) for column in columns(windows))
+        whole = list(
+            reader.rasterize(
+                numpy.array(["chr1", "chr2"]),
+                numpy.array([0, 0]),
+                numpy.array([1000, 500]),
+            )
+        )[0][1][0]
+
+        # Act
+        batches = list(reader.rasterize(chroms, starts, ends))
+
+        # Assert
+        assert len(batches) > 1
+        assert sorted(place for asked, _ in batches for place in asked) == list(
+            range(len(windows))
+        )
+        for chrom, (positions, values) in whole.items():
+            pieces = [rows[0][chrom] for _, rows in batches if chrom in rows[0]]
+            assert (
+                numpy.concatenate([p for p, _ in pieces]).tolist() == positions.tolist()
+            )
+            assert numpy.concatenate([v for _, v in pieces]).tolist() == values.tolist()
+
+    def test_rasterize_should_yield_nothing_when_asked_for_no_window(
+        self, placed, oxbow2
+    ):
+        """Test that a request of no windows makes no batch.
+
+        Given:
+            A reader and empty columns of windows.
+        When:
+            The windows are piled up.
+        Then:
+            It should yield no batch.
+        """
+
+        # Arrange
+        reader = managed.OxbowRegions(
+            managed.Alignments(placed.bams, Aggregate()), placed.fasta
+        )
+
+        # Act
+        batches = list(
+            reader.rasterize(
+                numpy.array([], dtype=str),
+                numpy.array([], dtype=numpy.int64),
+                numpy.array([], dtype=numpy.int64),
+            )
+        )
+
+        # Assert
+        assert batches == []
+
+    def test_rasterize_should_answer_a_window_past_its_contig_as_the_window_cut_to_it(
+        self, placed, oxbow2
+    ):
+        """Test windows reaching before a contig's start or past its end.
+
+        Given:
+            Windows that run past the end of ``chr1`` and of ``chr2``
+            and one that starts below zero, and one wholly past the end
+            of ``chr1``, beside the same windows cut to their contigs.
+        When:
+            Both are piled up.
+        Then:
+            It should ask for every window, answer the same rows for
+            both, hold no position outside a contig, and hold some.
+        """
+
+        # Arrange
+        spec = managed.Alignments(placed.bams, Aggregate(unstranded=True))
+        reader = managed.OxbowRegions(spec, placed.fasta)
+        past = [
+            ("chr1", 900, 1500),
+            ("chr2", 400, 900),
+            ("chr1", -50, 40),
+            ("chr1", 1100, 1200),
+        ]
+        cut = [
+            ("chr1", 900, 1000),
+            ("chr2", 400, 500),
+            ("chr1", 0, 40),
+        ]
+
+        # Act
+        beyond = list(reader.rasterize(*(numpy.asarray(c) for c in columns(past))))
+        inside = list(reader.rasterize(*(numpy.asarray(c) for c in columns(cut))))
+
+        # Assert
+        ((asked, rows),) = beyond
+        assert sorted(asked) == list(range(len(past)))
+        assert batches_as_lists(beyond)[0][1] == batches_as_lists(inside)[0][1]
+        assert rows[0]
+        for chrom, (positions, _) in rows[0].items():
+            assert 0 <= positions[0] and positions[-1] < TWO_CONTIGS[chrom]
+
+    def test_rasterize_should_ask_for_a_window_on_a_contig_the_reference_lacks_and_answer_nothing(
+        self, placed, tmp_path, oxbow2
+    ):
+        """Test windows on, and records of, a contig the reference does not name.
+
+        Given:
+            An alignment whose header names ``chr3``, which the
+            reference lacks, holding records there and on ``chr1``, and
+            windows on both.
+        When:
+            The windows are piled up.
+        Then:
+            It should ask for every window, and answer rows for ``chr1``
+            alone.
+        """
+
+        # Arrange
+        header = builders.alignment_header({**TWO_CONTIGS, "chr3": 400})
+        path = builders.write_bam(
+            str(tmp_path / "extra-contig.bam"),
+            [
+                builders.aligned_read(header, "a", "chr1", 12),
+                builders.aligned_read(header, "b", "chr3", 50),
+                builders.aligned_read(header, "c", "chr3", 60, flag=16),
+            ],
+            header,
+        )
+        reader = managed.OxbowRegions(
+            managed.Alignments(path, Aggregate(unstranded=True)), placed.fasta
+        )
+        windows = [("chr3", 0, 200), ("chr1", 0, 100)]
+
+        # Act
+        ((asked, rows),) = reader.rasterize(
+            *(numpy.asarray(c) for c in columns(windows))
+        )
+
+        # Assert
+        assert sorted(asked) == [0, 1]
+        assert set(rows[0]) == {"chr1"}
+        assert rows[0]["chr1"][0].tolist() == [12]
+
+    def test_rasterize_should_give_a_zone_wider_than_a_batch_holds_a_batch_of_its_own(
+        self, corpus_factory, oxbow2
+    ):
+        """Test that the bound on the bases of a batch splits windows, and keeps a wide one apart.
+
+        Given:
+            A contig of 3 megabases with a record in each of four
+            windows, of 0.6, 0.6 and 1.5 megabases and 40 kilobases:
+            the first two together wider than the 1,048,576 bases a
+            batch holds, and the third wider alone.
+        When:
+            The windows are piled up.
+        Then:
+            It should yield each window in a batch of its own, the
+            first two apart and the widest holding no other, and the
+            rows of the batches together should hold each record's 5'
+            end once.
+        """
+
+        # Arrange
+        sizes = {"chr1": 3_000_000}
+        corpus = corpus_factory(
+            "managed-oxbow-wide",
+            sizes,
+            n_bams=1,
+            index_fasta=True,
+            reads=(
+                ("a", "chr1", 100, "20M", 0),
+                ("b", "chr1", 1_000_000, "20M", 0),
+                ("c", "chr1", 2_000_000, "20M", 0),
+                ("d", "chr1", 2_960_000, "20M", 0),
+            ),
+        )
+        reader = managed.OxbowRegions(
+            managed.Alignments(corpus.bams, Aggregate(unstranded=True)), corpus.fasta
+        )
+        windows = [
+            ("chr1", 0, 600_000),
+            ("chr1", 700_000, 1_300_000),
+            ("chr1", 1_400_000, 2_900_000),
+            ("chr1", 2_950_000, 2_990_000),
+        ]
+
+        # Act
+        batches = list(reader.rasterize(*(numpy.asarray(c) for c in columns(windows))))
+
+        # Assert
+        assert [list(asked) for asked, _ in batches] == [[0], [1], [2], [3]]
+        positions = sorted(
+            position
+            for _, rows in batches
+            for chrom_rows in rows[0].values()
+            for position in chrom_rows[0].tolist()
+        )
+        assert positions == [100, 1_000_000, 2_000_000, 2_960_000]
+
+    def test_rasterize_should_raise_for_a_skipping_record_under_an_unspliced_span(
+        self, spliced_corpus, oxbow2
+    ):
+        """Test that an unspliced span refuses a record it reaches that skips reference.
+
+        Given:
+            A window over records that skip reference, read under
+            ``"span"`` without ``spliced``.
+        When:
+            The window is piled up.
+        Then:
+            It should raise `ValueError` naming ``spliced``, as a pileup
+            of the same records refuses them.
+        """
+
+        # Arrange
+        reader = managed.OxbowRegions(
+            managed.Alignments(spliced_corpus.bams, Aggregate(position="span")),
+            spliced_corpus.fasta,
+        )
+
+        # Act & assert
+        with pytest.raises(ValueError, match="spliced=True"):
+            list(reader.rasterize(numpy.array(["chr1"]), [0], [700]))
+
+    def test___getstate___should_pickle_without_what_oxbow2_opened_and_answer_the_same_after_a_read(
+        self, placed, oxbow2
+    ):
+        """Test that a reader pickles without what it opened, and reads the same after.
+
+        Given:
+            A reader that has read windows, and so opened its
+            alignments.
+        When:
+            It is pickled and unpickled, and the copy reads the same
+            windows.
+        Then:
+            The pickle should hold no oxbow2 data source, and the copy
+            should answer the same batches.
+        """
+
+        # Arrange
+        reader = managed.OxbowRegions(
+            managed.Alignments(placed.bams, Aggregate()), placed.fasta
+        )
+        chroms, starts, ends = (numpy.asarray(c) for c in columns(SEVERAL_CONTIGS))
+        first = batches_as_lists(reader.rasterize(chroms, starts, ends))
+
+        # Act
+        data = pickle.dumps(reader)
+        copied = pickle.loads(data)
+
+        # Assert
+        assert b"BamFile" not in data
+        assert batches_as_lists(copied.rasterize(chroms, starts, ends)) == first
+
+    def test_release_should_let_a_later_read_answer_the_same(self, placed, oxbow2):
+        """Test that a released reader opens its alignments again when it next reads.
+
+        Given:
+            A reader that has read windows.
+        When:
+            It is released, and reads the same windows again.
+        Then:
+            It should answer the same batches.
+        """
+
+        # Arrange
+        reader = managed.OxbowRegions(
+            managed.Alignments(placed.bams, Aggregate()), placed.fasta
+        )
+        chroms, starts, ends = (numpy.asarray(c) for c in columns(SEVERAL_CONTIGS))
+        first = batches_as_lists(reader.rasterize(chroms, starts, ends))
+
+        # Act
+        reader.release()
+        again = batches_as_lists(reader.rasterize(chroms, starts, ends))
+
+        # Assert
+        assert again == first
+
+
 class TestAlignmentRegions:
     """Tests for `AlignmentRegions`."""
 
@@ -2063,6 +2645,152 @@ class TestAlignmentRegions:
         assert actual[1].any()
         assert totals.dtype == numpy.float64
         assert totals.tobytes() == actual[1].tobytes()
+
+    @pytest.mark.parametrize("case", OXBOW_CASES.values(), ids=OXBOW_CASES.keys())
+    def test_read_should_answer_what_the_whole_pileup_answers_bit_for_bit_through_oxbow2(
+        self, oxbow_corpora, oxbow_tracks, oxbow2, case
+    ):
+        """Test that nothing read can tell a pileup by region through oxbow2 from a whole one.
+
+        Given:
+            Alignments pooled into a channel, with a contig one header
+            lacks, under every rule, shift, filter and splice
+            `OXBOW_CASES` holds, and overlapping windows tiling every
+            contig to its end.
+        When:
+            The windows are read through the source an `Alignments`
+            prepares under ``"regions"`` with `OxbowRegions` as its
+            reader.
+        Then:
+            The sites and, bit for bit, the totals should be those the
+            source the same `Alignments` prepares under ``"whole"``
+            reads, some site among them.
+        """
+
+        # Arrange
+        name, aggregate = case
+        paths, reference = oxbow_corpora[name]
+        windows = tiled(SPLICED_CONTIGS if name == "spliced" else TWO_CONTIGS)
+        expected = (
+            managed.Alignments(paths, aggregate, track_dir=oxbow_tracks)
+            .prepare(reference)
+            .read(*columns(windows))
+        )
+        by_region = managed.Alignments(
+            paths, aggregate, rasterize="regions", reader=managed.OxbowRegions
+        ).prepare(reference)
+
+        # Act
+        actual = by_region.read(*columns(windows))
+
+        # Assert
+        assert sorted_sites(actual[0]) == sorted_sites(expected[0])
+        assert len(sorted_sites(actual[0])[1]) > 0
+        assert actual[1].tobytes() == expected[1].tobytes()
+
+    @settings(
+        max_examples=25,
+        deadline=None,
+        suppress_health_check=[
+            HealthCheck.function_scoped_fixture,
+            HealthCheck.too_slow,
+        ],
+    )
+    @given(
+        aggregate=aggregates().filter(
+            lambda aggregate: (
+                aggregate.position != "midpoint"
+                or aggregate.max_template_length is not None
+            )
+        ),
+        windows=st.lists(
+            st.sampled_from(sorted(TWO_CONTIGS)).flatmap(
+                lambda chrom: st.integers(0, TWO_CONTIGS[chrom] - 1).flatmap(
+                    lambda start: st.integers(
+                        start + 1, min(TWO_CONTIGS[chrom], start + 400)
+                    ).map(lambda end: (chrom, start, end))
+                )
+            ),
+            min_size=1,
+            max_size=12,
+        ),
+    )
+    def test_read_should_answer_what_the_whole_pileup_answers_for_any_aggregate_and_windows_through_oxbow2(
+        self, oxbow_corpora, oxbow_tracks, oxbow2, aggregate, windows
+    ):
+        """Test that a pileup by region through oxbow2 matches a whole one wherever it is asked.
+
+        Given:
+            Alignments pooled into a channel, with a contig one header
+            lacks, under any aggregate a read by region accepts, and
+            any windows inside the contigs, overlapping or not.
+        When:
+            The windows are read through the source an `Alignments`
+            prepares under ``"regions"`` with `OxbowRegions` as its
+            reader.
+        Then:
+            The sites and, bit for bit, the totals should be those the
+            source the same `Alignments` prepares under ``"whole"``
+            reads.
+        """
+
+        # Arrange
+        paths, reference = oxbow_corpora["pairs"]
+        expected = (
+            managed.Alignments(paths, aggregate, track_dir=oxbow_tracks)
+            .prepare(reference)
+            .read(*columns(windows))
+        )
+        by_region = managed.Alignments(
+            paths, aggregate, rasterize="regions", reader=managed.OxbowRegions
+        ).prepare(reference)
+
+        # Act
+        actual = by_region.read(*columns(windows))
+
+        # Assert
+        assert sorted_sites(actual[0]) == sorted_sites(expected[0])
+        assert actual[1].tobytes() == expected[1].tobytes()
+
+    def test_read_should_count_a_record_across_a_long_intron_once_through_oxbow2(
+        self, oxbow_corpora, oxbow_tracks, oxbow2
+    ):
+        """Test a spliced record whose intron is longer than any window, read through oxbow2.
+
+        Given:
+            A record across an intron of 1,700 bases whose reverse 5'
+            end lies in a window of 240 bases, far from its start, and
+            windows overlapping it read with it.
+        When:
+            The windows are read by region through `OxbowRegions`.
+        Then:
+            The window's total should count the record once in each
+            of the two alignments, and every window should answer what
+            the whole pileup answers.
+        """
+
+        # Arrange
+        paths, reference = oxbow_corpora["spliced"]
+        aggregate = Aggregate(unstranded=True)
+        # "long_r" starts at 60 and ends at 1,780: its 5' end is 1,779.
+        windows = [("chr1", 1700, 1940), ("chr1", 1600, 1840), ("chr1", 0, 240)]
+        expected = (
+            managed.Alignments(paths, aggregate, track_dir=oxbow_tracks)
+            .prepare(reference)
+            .read(*columns(windows))
+        )
+        by_region = managed.Alignments(
+            paths, aggregate, rasterize="regions", reader=managed.OxbowRegions
+        ).prepare(reference)
+
+        # Act
+        parts, totals = by_region.read(*columns(windows))
+
+        # Assert
+        sites = sorted_sites(parts)[1]
+        assert (0, 0, 79, 2.0) in sites
+        assert totals.tobytes() == expected[1].tobytes()
+        assert sorted_sites(parts) == sorted_sites(expected[0])
 
     @pytest.mark.parametrize(
         "aggregate", REGION_AGGREGATES.values(), ids=REGION_AGGREGATES.keys()

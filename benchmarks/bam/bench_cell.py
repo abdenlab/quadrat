@@ -37,7 +37,7 @@ import os
 import shutil
 import time
 
-from bam_reader import build_bam_loader, build_loader, load_dataset
+from bam_reader import build_bam_loader, build_loader, load_dataset, missing_reader
 from loaders import REFERENCES, loader_name
 from measure import Recorder
 
@@ -150,6 +150,13 @@ def main(argv=None):
         for path in (tracks, cache):
             shutil.rmtree(path, ignore_errors=True)
     workers = 0 if args.phase == "setup" else args.workers
+    missing = missing_reader(args.loader)
+    if missing is not None:
+        # A loader whose reader cannot be made here, as regions[oxbow]
+        # without oxbow2, is recorded as skipped rather than failed.
+        report.update(status="skipped", skipped=missing)
+        rec.save()
+        return
     try:
         t0 = time.perf_counter()
         timer = StepTimer()

@@ -6,6 +6,7 @@ The source is how a channel is given to the loader:
 
 - **`whole`:** a `quadrat.managed.Alignments` piled up genome-wide with DataFusion into Parquet tracks before anything is read, which the loader then reads as tracks.
 - **`regions`:** the same `Alignments` with `rasterize="regions"`: nothing is piled up ahead, and each read piles its windows' regions up from the BAMs through quadrat's engine (polars-bio), with the same SQL the pileup runs.
+- **`regions[oxbow]`:** the same, read through `quadrat.managed.OxbowRegions`, which reads each batch of windows through oxbow2 and its kernel instead of the engine. It needs oxbow2 (abdenlab/oxbow2), built with maturin and installed, which the image does not hold: without it, `check_parity.py` skips these loaders and a cell records itself as skipped. Quote the name in a shell, e.g., `--loaders 'regions[oxbow]+off'`.
 - **`bigwig`:** the bigWigs the manifest lists for the assay, for a dataset that has them.
 
 The cache is the loader's `cache` argument:
@@ -18,9 +19,9 @@ Three pairings keep the names they had as alignment modes: **`pileup`** is `whol
 
 Two reference loaders read every draw per window outside the package: `bam`, the first prototype, which reads with pysam and applies the `Aggregate` rules in Python, and `polarsbio`, which runs one GIQL range query per BAM per window through quadrat's engine. Neither drops outlier peaks. `check_parity.py --reference` holds the pileup against either.
 
-Every pairing of a source and a cache uses the same sampler, `LocusDataset` and `RechunkedLoader`, keeps the same loci (the totals the outlier filter weighs are read from the sources before the first batch), and with one seed draws the same batches as every other pairing over the same signal, byte for byte, which the two reference loaders above need not; `check_parity.py` checks that, for every pairing of `whole` or `regions` with a cache, before anything is timed.
+Every pairing of a source and a cache uses the same sampler, `LocusDataset` and `RechunkedLoader`, keeps the same loci (the totals the outlier filter weighs are read from the sources before the first batch), and with one seed draws the same batches as every other pairing over the same signal, byte for byte, which the two reference loaders above need not; `check_parity.py` checks that, for every pairing of `whole`, `regions` or `regions[oxbow]` with a cache, before anything is timed.
 
-In the `pileup` loader and the `bam` reference, DataFusion runs only in setup and sampling is single-threaded Python in each worker process, so `num_workers` is what moves samples per second. A `regions` source and the `polarsbio` reference run a DataFusion query, which uses several cores, for every read from the BAMs: every fetch in `dynamic`, every miss in `dynamic_cached`, and every window in `polarsbio`, in each worker. Their rates move with the vCPUs as well as the workers. A cell measures one of three phases:
+In the `pileup` loader and the `bam` reference, DataFusion runs only in setup and sampling is single-threaded Python in each worker process, so `num_workers` is what moves samples per second. A `regions` source read through the default reader and the `polarsbio` reference run a DataFusion query, which uses several cores, for every read from the BAMs: every fetch in `dynamic`, every miss in `dynamic_cached`, and every window in `polarsbio`, in each worker. Their rates move with the vCPUs as well as the workers. A `regions[oxbow]` source runs no query; how its rate moves with the vCPUs is for its cells to say. A cell measures one of three phases:
 
 - **Setup** (`pileup` only): seconds and peak memory from BAMs to the first batch.
 - **Drain:** samples per second and peak memory over a fixed time, after a warm-up long enough for every worker to hand over its first fetch.

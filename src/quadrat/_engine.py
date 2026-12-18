@@ -64,12 +64,24 @@ EXCLUSION_BINS_TABLE = "quadrat_exclusion_bins"
 #: exists to prevent.
 BAM_TABLE_PREFIX = "quadrat_bam"
 
+#: Where oxbow2 is built from, for `quadrat.managed.OxbowRegions`. Its
+#: distribution is named ``oxbow``, as py-oxbow's on PyPI is, and it is
+#: not yet published, so no extra installs it.
+OXBOW2_REPOSITORY = "https://github.com/abdenlab/oxbow2"
+
 
 #: Modules the ``pileup`` extra installs rather than the base install.
 #: Named here so a failed import can state the remedy instead of only
-#: the module. Every other module `import_on_first_use` reaches is a
-#: hard dependency and wants a different sentence.
+#: the module. ``oxbow`` and the ``pyarrow`` it brings have their own
+#: message; every other module `import_on_first_use` reaches is a hard
+#: dependency and wants a different sentence.
 _PILEUP_EXTRA = ("giql", "polars_bio")
+
+#: What `quadrat.managed.OxbowRegions` calls of oxbow2's ``oxbow``
+#: module, by which it is told from py-oxbow's, which lacks ``events``
+#: and ``rasterize``, and from an oxbow2 lacking one of them, rather
+#: than by version.
+_OXBOW2_NAMES = ("BamFile", "events", "filter", "rasterize", "union")
 
 
 #: Held for the duration of one pileup, or of one read of an
@@ -363,17 +375,34 @@ def import_on_first_use(name):
     reaches here with the module genuinely absent -- and a bare
     ``ModuleNotFoundError`` raised from the middle of a pileup names
     neither the extra nor the remedy. Everything else reached through
-    here is a hard dependency, so its absence means an incomplete
-    environment rather than a minimal one, and the second message
-    below says so.
+    here but ``oxbow`` and the ``pyarrow`` oxbow2 brings is a hard
+    dependency, so its absence means an incomplete environment rather
+    than a minimal one, and the last message below says so.
+
+    ``oxbow`` is another case: oxbow2, which no extra installs yet,
+    under a distribution name it shares with py-oxbow. ``pyarrow`` is
+    reached only after ``oxbow`` has imported, and oxbow2 needs it, so
+    it is never found absent here. A module of that
+    name lacking any of `_OXBOW2_NAMES` is py-oxbow's, or an oxbow2
+    without a function the reader calls, and is refused as oxbow2's
+    absence is, naming `OXBOW2_REPOSITORY`; the names are checked, not
+    what they are called with.
 
     One accessor rather than one per library. One-line functions
     differing only in a module name would be a parallel surface.
     """
 
     try:
-        return importlib.import_module(name)
+        module = importlib.import_module(name)
     except ImportError as error:
+        if name == "oxbow":
+            raise ImportError(
+                _oxbow2_missing(
+                    "is not installed"
+                    if isinstance(error, ModuleNotFoundError) and error.name == name
+                    else "is installed and cannot be imported ({})".format(error)
+                )
+            ) from error
         if name in _PILEUP_EXTRA:
             raise ImportError(
                 "{} is needed to read alignments and to join windows "
@@ -392,6 +421,20 @@ def import_on_first_use(name):
             "importable, so this environment is incomplete rather than "
             "minimal. Reinstall the package.".format(name)
         ) from error
+    lacking = [
+        member
+        for member in (_OXBOW2_NAMES if name == "oxbow" else ())
+        if not callable(getattr(module, member, None))
+    ]
+    if lacking:
+        raise ImportError(
+            _oxbow2_missing(
+                "is installed as a module with no {}: py-oxbow, which "
+                "shares its name, or an oxbow2 that lacks what the reader "
+                "calls".format(" or ".join(lacking))
+            )
+        )
+    return module
 
 
 def engine():
@@ -507,3 +550,15 @@ def sql_string(value):
     """
 
     return "'{}'".format(str(value).replace("'", "''"))
+
+
+def _oxbow2_missing(found):
+    """The refusal of an ``oxbow`` module that is not oxbow2's, saying what was ``found``."""
+
+    return (
+        "oxbow2 is needed to read alignments by region through "
+        "OxbowRegions, and `oxbow` {}. oxbow2 is not yet published; "
+        "build it from {} with maturin (its `python` directory) and "
+        "install the wheel, in place of py-oxbow where both would be "
+        "installed.".format(found, OXBOW2_REPOSITORY)
+    )

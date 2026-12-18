@@ -7,7 +7,9 @@ loader's cache choices. A loader is named by the two, ``<source>+<cache>``:
 - the source is one of `loaders.SOURCES`: ``whole``, each BAM a
   `quadrat.managed.Alignments` under the assay's `quadrat.pileup.Aggregate`,
   piled up genome-wide into tracks before anything is read; ``regions``,
-  the same alignments piled up by region as windows are read; or
+  the same alignments piled up by region as windows are read, through the
+  package's default reader, or ``regions[oxbow]``, through
+  `quadrat.managed.OxbowRegions`, which needs oxbow2; or
   ``bigwig``, the bigWigs the manifest lists for the assay;
 - the cache is one of `loaders.CACHES`: ``on``, each window kept at its
   first read in a store every worker shares; ``warm``, the same store
@@ -40,9 +42,9 @@ import re
 
 import numpy
 import torch
-from loaders import CACHES, loader_spec
+from loaders import CACHES, READERS, REFERENCES, loader_spec, source_spec
 
-from quadrat._engine import engine, transpile_intervals
+from quadrat._engine import engine, import_on_first_use, transpile_intervals
 from quadrat.alignments import register_alignments
 from quadrat.cache import joint_windows
 from quadrat.dataset import LocusDataset
@@ -55,7 +57,7 @@ from quadrat.loader import (
     sample_nbytes,
 )
 from quadrat.loci import readable_windows
-from quadrat.managed import Alignments
+from quadrat.managed import Alignments, OxbowRegions
 from quadrat.pileup import Aggregate
 from quadrat.rules import as_jitter
 from quadrat.sampling import PeakNegativeMixSampler
@@ -376,15 +378,32 @@ def assay_sources(ds, assay, channels, source, track_dir=None):
             )
         return listed[:channels]
     bams, aggregate = assay_inputs(ds, assay, channels)
+    kind, reader = source_spec(source)
     return [
         Alignments(
             paths=b,
             aggregate=aggregate,
-            rasterize=source,
-            track_dir=track_dir if source == "whole" else None,
+            rasterize=kind,
+            reader={None: None, "oxbow": OxbowRegions}[reader],
+            track_dir=track_dir if kind == "whole" else None,
         )
         for b in bams
     ]
+
+
+def missing_reader(loader):
+    """Why the reader a loader's name gives cannot be made here, or ``None`` where it can."""
+
+    if loader in REFERENCES:
+        return None
+    _, reader = source_spec(loader_spec(loader)[0])
+    if reader is None:
+        return None
+    try:
+        import_on_first_use(READERS[reader])
+    except ImportError as error:
+        return str(error)
+    return None
 
 
 def build_loader(
